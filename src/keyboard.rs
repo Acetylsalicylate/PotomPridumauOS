@@ -1,0 +1,131 @@
+use crate::io::inb;
+use crate::pic;
+use crate::vga::VgaWriter;
+
+static mut LEFT_SHIFT: bool = false;
+static mut RIGHT_SHIFT: bool = false;
+static mut CAPS_LOCK: bool = false;
+
+const SCANCODE_TO_ASCII: [u8; 128] = {
+    let mut table = [0u8; 128];
+    table[0x02] = b'1'; table[0x03] = b'2'; table[0x04] = b'3';
+    table[0x05] = b'4'; table[0x06] = b'5'; table[0x07] = b'6';
+    table[0x08] = b'7'; table[0x09] = b'8'; table[0x0A] = b'9';
+    table[0x0B] = b'0'; table[0x0C] = b'-'; table[0x0D] = b'=';
+    table[0x0E] = 0x08; table[0x0F] = b'\t';
+    table[0x10] = b'q'; table[0x11] = b'w'; table[0x12] = b'e';
+    table[0x13] = b'r'; table[0x14] = b't'; table[0x15] = b'y';
+    table[0x16] = b'u'; table[0x17] = b'i'; table[0x18] = b'o';
+    table[0x19] = b'p'; table[0x1A] = b'['; table[0x1B] = b']';
+    table[0x1C] = b'\n';
+    table[0x1E] = b'a'; table[0x1F] = b's'; table[0x20] = b'd';
+    table[0x21] = b'f'; table[0x22] = b'g'; table[0x23] = b'h';
+    table[0x24] = b'j'; table[0x25] = b'k'; table[0x26] = b'l';
+    table[0x27] = b';'; table[0x28] = b'\''; table[0x29] = b'`';
+    table[0x2B] = b'\\';
+    table[0x2C] = b'z'; table[0x2D] = b'x'; table[0x2E] = b'c';
+    table[0x2F] = b'v'; table[0x30] = b'b'; table[0x31] = b'n';
+    table[0x32] = b'm'; table[0x33] = b','; table[0x34] = b'.';
+    table[0x35] = b'/'; table[0x39] = b' ';
+    table
+};
+
+const SCANCODE_TO_ASCII_SHIFTED: [u8; 128] = {
+    let mut table = [0u8; 128];
+    table[0x02] = b'!'; table[0x03] = b'@'; table[0x04] = b'#';
+    table[0x05] = b'$'; table[0x06] = b'%'; table[0x07] = b'^';
+    table[0x08] = b'&'; table[0x09] = b'*'; table[0x0A] = b'(';
+    table[0x0B] = b')'; table[0x0C] = b'_'; table[0x0D] = b'+';
+    table[0x0E] = 0x08; table[0x0F] = b'\t';
+    table[0x10] = b'Q'; table[0x11] = b'W'; table[0x12] = b'E';
+    table[0x13] = b'R'; table[0x14] = b'T'; table[0x15] = b'Y';
+    table[0x16] = b'U'; table[0x17] = b'I'; table[0x18] = b'O';
+    table[0x19] = b'P'; table[0x1A] = b'{'; table[0x1B] = b'}';
+    table[0x1C] = b'\n';
+    table[0x1E] = b'A'; table[0x1F] = b'S'; table[0x20] = b'D';
+    table[0x21] = b'F'; table[0x22] = b'G'; table[0x23] = b'H';
+    table[0x24] = b'J'; table[0x25] = b'K'; table[0x26] = b'L';
+    table[0x27] = b':'; table[0x28] = b'"'; table[0x29] = b'~';
+    table[0x2B] = b'|';
+    table[0x2C] = b'Z'; table[0x2D] = b'X'; table[0x2E] = b'C';
+    table[0x2F] = b'V'; table[0x30] = b'B'; table[0x31] = b'N';
+    table[0x32] = b'M'; table[0x33] = b'<'; table[0x34] = b'>';
+    table[0x35] = b'?'; table[0x39] = b' ';
+    table
+};
+
+fn is_alpha_scancode(scancode: u8) -> bool {
+    matches!(scancode, 0x10..=0x19 | 0x1E..=0x26 | 0x2C..=0x32)
+}
+
+fn scancode_to_char(scancode: u8) -> Option<u8> {
+    if scancode >= 128 {
+        return None;
+    }
+    let shift_held = unsafe { LEFT_SHIFT || RIGHT_SHIFT };
+    let caps = unsafe { CAPS_LOCK };
+    let ch = if is_alpha_scancode(scancode) {
+        if shift_held ^ caps {
+            SCANCODE_TO_ASCII_SHIFTED[scancode as usize]
+        } else {
+            SCANCODE_TO_ASCII[scancode as usize]
+        }
+    } else if shift_held {
+        SCANCODE_TO_ASCII_SHIFTED[scancode as usize]
+    } else {
+        SCANCODE_TO_ASCII[scancode as usize]
+    };
+    if ch == 0 { None } else { Some(ch) }
+}
+
+struct UnsafeVga {
+    inner: core::cell::UnsafeCell<Option<VgaWriter>>,
+}
+
+unsafe impl Sync for UnsafeVga {}
+
+impl UnsafeVga {
+    const fn new() -> Self {
+        Self { inner: core::cell::UnsafeCell::new(None) }
+    }
+
+    unsafe fn set(&self, vga: VgaWriter) {
+        unsafe { *self.inner.get() = Some(vga) };
+    }
+
+    unsafe fn get(&self) -> &mut VgaWriter {
+        unsafe { (*self.inner.get()).as_mut().unwrap() }
+    }
+}
+
+static GLOBAL_VGA: UnsafeVga = UnsafeVga::new();
+
+pub unsafe fn set_vga(vga: VgaWriter) {
+    unsafe { GLOBAL_VGA.set(vga) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn keyboard_handler_inner() {
+    let scancode = unsafe { inb(0x60) };
+    if scancode & 0x80 != 0 {
+        match scancode & 0x7F {
+            0x2A => unsafe { LEFT_SHIFT = false },
+            0x36 => unsafe { RIGHT_SHIFT = false },
+            _ => {}
+        }
+    } else {
+        match scancode {
+            0x2A => unsafe { LEFT_SHIFT = true },
+            0x36 => unsafe { RIGHT_SHIFT = true },
+            0x3A => unsafe { CAPS_LOCK = !CAPS_LOCK },
+            _ => {
+                if let Some(ch) = scancode_to_char(scancode) {
+                    let vga = unsafe { GLOBAL_VGA.get() };
+                    vga.write_byte(ch);
+                    vga.update_cursor();
+                }
+            }
+        }
+    }
+    unsafe { pic::eoi(1) }
+}

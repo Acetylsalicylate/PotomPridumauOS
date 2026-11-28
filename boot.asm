@@ -27,7 +27,7 @@ pdpt_table:
 pd_table:
     resb 4096
 stack_bottom:
-    resb 16384                      ; 16 КБ for stack
+    resb 16384                      ; 16 Kb for stack
 stack_top:
 
 section .rodata
@@ -48,6 +48,8 @@ extern kernel_main
 
 _start:
     mov esp, stack_top
+    mov edi, ebx                    ; multiboot2 info pointer in RDI (first arg for System V ABI)
+    mov esi, eax                    ; multiboot2 magic in RSI (second arg for System V ABI)
 
     ; setting table (identity map first 1 Gb for 2 Mb)
     mov eax, pdpt_table
