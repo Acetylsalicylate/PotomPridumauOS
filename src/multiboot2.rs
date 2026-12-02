@@ -193,20 +193,28 @@ pub fn tag_as_basic_meminfo(tag: &TagHeader) -> Option<&BasicMemInfoTag> {
 
 /// Iterate over entries in a type 6 (memory map) tag.
 pub fn tag_memory_map_entries(tag: &TagHeader) -> Option<MemoryMapIter> {
-    if tag.typ != 6 || (tag.size as usize) < core::mem::size_of::<MemoryMapTag>() {
+    let tag_size = tag.size as usize;
+    let header_size = core::mem::size_of::<MemoryMapTag>();
+    if tag.typ != 6 || tag_size < header_size {
         return None;
     }
 
     let mmap = unsafe { &*(tag as *const TagHeader as *const MemoryMapTag) };
     let base = tag as *const TagHeader as usize;
+    let entry_size = mmap.entry_size as usize;
+    let entries_size = tag_size - header_size;
+    if entry_size < core::mem::size_of::<MemoryMapEntry>() || entries_size % entry_size != 0 {
+        return None;
+    }
 
     Some(MemoryMapIter {
-        current: base + core::mem::size_of::<MemoryMapTag>(),
-        end: base + (mmap.size as usize),
-        entry_size: mmap.entry_size as usize,
+        current: base.checked_add(header_size)?,
+        end: base.checked_add(tag_size)?,
+        entry_size,
     })
 }
 
+#[derive(Clone)]
 pub struct MemoryMapIter {
     current: usize,
     end: usize,
@@ -217,13 +225,15 @@ impl Iterator for MemoryMapIter {
     type Item = &'static MemoryMapEntry;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.entry_size < core::mem::size_of::<MemoryMapEntry>()
-            || self.current + self.entry_size > self.end
-        {
+        if self.entry_size < core::mem::size_of::<MemoryMapEntry>() {
+            return None;
+        }
+        let next = self.current.checked_add(self.entry_size)?;
+        if next > self.end {
             return None;
         }
         let entry = unsafe { &*(self.current as *const MemoryMapEntry) };
-        self.current += self.entry_size;
+        self.current = next;
         Some(entry)
     }
 }

@@ -1,12 +1,14 @@
 use core::fmt::Write;
 
+use crate::mem::{self, FrameAllocatorError, PhysicalMemoryRegion};
 use crate::multiboot2::{
     MemoryMapEntry, MultibootInfo, MultibootInfoError, tag_as_basic_meminfo, tag_as_str,
     tag_memory_map_entries,
 };
 use crate::vga::VgaWriter;
+use crate::vm::{self, VirtualMemoryError};
 
-const LEGACY_LOW_MEMORY_END: u64 = 0x9FC00;
+const LEGACY_LOW_MEMORY_END: u64 = 0x100000;
 
 unsafe extern "C" {
     static _kernel_start: u8;
@@ -20,8 +22,26 @@ struct MemoryRange {
     label: &'static str,
 }
 
-pub fn multiboot2_info(addr: usize, vga: &mut VgaWriter) -> Result<(), MultibootInfoError> {
-    let info = unsafe { MultibootInfo::try_from_addr(addr)? };
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InitError {
+    InvalidMultibootInfo(MultibootInfoError),
+    MissingMemoryMap,
+    InvalidMemoryMap,
+    PhysicalMemory(FrameAllocatorError),
+    VirtualMemory(VirtualMemoryError),
+    AllocatorSelfCheckFailed,
+    VirtualMemorySelfCheckFailed,
+}
+
+pub fn multiboot2_info(addr: usize, vga: &mut VgaWriter) -> Result<(), InitError> {
+    let info =
+        unsafe { MultibootInfo::try_from_addr(addr) }.map_err(InitError::InvalidMultibootInfo)?;
+    let reserved_ranges = reserved_memory_ranges(addr, info.total_size());
+    let physical_regions = reserved_ranges.map(|range| PhysicalMemoryRegion {
+        start: range.start,
+        end: range.end,
+    });
+    let mut allocator_initialized = false;
 
     for tag in info.tags() {
         match tag.typ {
@@ -45,30 +65,81 @@ pub fn multiboot2_info(addr: usize, vga: &mut VgaWriter) -> Result<(), Multiboot
                 }
             }
             6 => {
-                if let Some(entries) = tag_memory_map_entries(tag) {
-                    write_memory_map(entries, addr, info.total_size(), vga);
+                let entries = tag_memory_map_entries(tag).ok_or(InitError::InvalidMemoryMap)?;
+                if !allocator_initialized {
+                    let allocator_entries =
+                        tag_memory_map_entries(tag).ok_or(InitError::InvalidMemoryMap)?;
+                    let initial_free_frames =
+                        mem::init_physical_allocator(allocator_entries, &physical_regions)
+                            .map_err(InitError::PhysicalMemory)?;
+                    // Verify that an allocated frame can be returned without changing the count.
+                    let probe_frame = mem::allocate_frame().map_err(InitError::PhysicalMemory)?;
+                    mem::free_frame(probe_frame).map_err(InitError::PhysicalMemory)?;
+                    let probe_block = mem::allocate_block(2).map_err(InitError::PhysicalMemory)?;
+                    if probe_block.frame_count() != 4
+                        || probe_block.start_address() % (mem::FRAME_SIZE as u64 * 4) != 0
+                    {
+                        return Err(InitError::AllocatorSelfCheckFailed);
+                    }
+                    mem::free_block(probe_block).map_err(InitError::PhysicalMemory)?;
+                    let free_frames = mem::free_frame_count().map_err(InitError::PhysicalMemory)?;
+                    if free_frames != initial_free_frames {
+                        return Err(InitError::AllocatorSelfCheckFailed);
+                    }
+                    vm::initialize().map_err(InitError::VirtualMemory)?;
+
+                    let vm_free_frames =
+                        mem::free_frame_count().map_err(InitError::PhysicalMemory)?;
+                    let probe_frame = mem::allocate_frame().map_err(InitError::PhysicalMemory)?;
+                    let probe_virtual_address = 0xFFFF_8000_0000_0000;
+                    vm::map_page(
+                        probe_virtual_address,
+                        probe_frame,
+                        vm::PageFlags::KERNEL_READ_WRITE,
+                    )
+                    .map_err(InitError::VirtualMemory)?;
+                    let translated =
+                        vm::translate(probe_virtual_address).map_err(InitError::VirtualMemory)?;
+                    let unmapped =
+                        vm::unmap_page(probe_virtual_address).map_err(InitError::VirtualMemory)?;
+                    mem::free_frame(probe_frame).map_err(InitError::PhysicalMemory)?;
+                    if translated != probe_frame
+                        || unmapped != probe_frame
+                        || mem::free_frame_count().map_err(InitError::PhysicalMemory)?
+                            != vm_free_frames
+                    {
+                        return Err(InitError::VirtualMemorySelfCheckFailed);
+                    }
+
+                    let _ = writeln!(
+                        vga,
+                        "Physical frame allocator: {} free frames ({} KiB each)",
+                        free_frames,
+                        mem::FRAME_SIZE / 1024
+                    );
+                    let _ = writeln!(vga, "Virtual memory manager: 4-level paging active");
+                    allocator_initialized = true;
                 }
+                write_memory_map(entries, &reserved_ranges, vga);
             }
             _ => {}
         }
     }
 
+    if !allocator_initialized {
+        return Err(InitError::MissingMemoryMap);
+    }
+
     Ok(())
 }
 
-fn write_memory_map(
-    entries: impl Iterator<Item = &'static MemoryMapEntry>,
-    info_addr: usize,
-    info_size: usize,
-    vga: &mut VgaWriter,
-) {
+fn reserved_memory_ranges(info_addr: usize, info_size: usize) -> [MemoryRange; 3] {
     let kernel_start = core::ptr::addr_of!(_kernel_start) as u64;
     let kernel_end = core::ptr::addr_of!(_kernel_end) as u64;
     let info_start = info_addr as u64;
     let info_end = info_start.saturating_add(info_size as u64);
 
-    // These ranges must not be handed to a future physical memory allocator.
-    let reserved_ranges = [
+    [
         MemoryRange {
             start: 0,
             end: LEGACY_LOW_MEMORY_END,
@@ -84,8 +155,14 @@ fn write_memory_map(
             end: info_end,
             label: "Used (Multiboot2 information)",
         },
-    ];
+    ]
+}
 
+fn write_memory_map(
+    entries: impl Iterator<Item = &'static MemoryMapEntry>,
+    reserved_ranges: &[MemoryRange],
+    vga: &mut VgaWriter,
+) {
     let _ = writeln!(vga, "Memory Map:");
     for entry in entries {
         let entry_start = entry.base_addr;

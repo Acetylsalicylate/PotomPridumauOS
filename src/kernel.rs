@@ -34,9 +34,9 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
     }
 
     let mut vga = VgaWriter::new();
-    if init::multiboot2_info(multiboot_info_addr, &mut vga).is_err() {
+    if let Err(error) = init::multiboot2_info(multiboot_info_addr, &mut vga) {
         vga.set_color(Color::White, Color::Red);
-        let _ = writeln!(vga, "ERROR: Invalid Multiboot2 information structure");
+        let _ = writeln!(vga, "ERROR: Kernel initialization failed: {:?}", error);
         halt();
     }
 
