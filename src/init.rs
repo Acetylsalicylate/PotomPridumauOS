@@ -1,5 +1,8 @@
+use alloc::alloc::{alloc, dealloc};
+use core::alloc::Layout;
 use core::fmt::Write;
 
+use crate::heap::{self, HeapError};
 use crate::mem::{self, FrameAllocatorError, PhysicalMemoryRegion};
 use crate::multiboot2::{
     MemoryMapEntry, MultibootInfo, MultibootInfoError, tag_as_basic_meminfo, tag_as_str,
@@ -29,8 +32,10 @@ pub enum InitError {
     InvalidMemoryMap,
     PhysicalMemory(FrameAllocatorError),
     VirtualMemory(VirtualMemoryError),
+    Heap(HeapError),
     AllocatorSelfCheckFailed,
     VirtualMemorySelfCheckFailed,
+    HeapSelfCheckFailed,
 }
 
 pub fn multiboot2_info(addr: usize, vga: &mut VgaWriter) -> Result<(), InitError> {
@@ -111,6 +116,9 @@ pub fn multiboot2_info(addr: usize, vga: &mut VgaWriter) -> Result<(), InitError
                         return Err(InitError::VirtualMemorySelfCheckFailed);
                     }
 
+                    heap::initialize().map_err(InitError::Heap)?;
+                    check_heap_allocator()?;
+
                     let _ = writeln!(
                         vga,
                         "Physical frame allocator: {} free frames ({} KiB each)",
@@ -118,6 +126,11 @@ pub fn multiboot2_info(addr: usize, vga: &mut VgaWriter) -> Result<(), InitError
                         mem::FRAME_SIZE / 1024
                     );
                     let _ = writeln!(vga, "Virtual memory manager: 4-level paging active");
+                    let _ = writeln!(
+                        vga,
+                        "Heap allocator: initialized ({} MiB virtual capacity)",
+                        heap::HEAP_CAPACITY / (1024 * 1024)
+                    );
                     allocator_initialized = true;
                 }
                 write_memory_map(entries, &reserved_ranges, vga);
@@ -130,6 +143,32 @@ pub fn multiboot2_info(addr: usize, vga: &mut VgaWriter) -> Result<(), InitError
         return Err(InitError::MissingMemoryMap);
     }
 
+    Ok(())
+}
+
+fn check_heap_allocator() -> Result<(), InitError> {
+    let layout = Layout::from_size_align(5000, 4096).map_err(|_| InitError::HeapSelfCheckFailed)?;
+    let allocation = unsafe { alloc(layout) };
+    if allocation.is_null() {
+        return Err(InitError::HeapSelfCheckFailed);
+    }
+
+    let aligned = (allocation as usize) % layout.align() == 0;
+    unsafe { allocation.write_bytes(0xA5, layout.size()) };
+    let contents_valid =
+        (0..layout.size()).all(|index| unsafe { allocation.add(index).read_volatile() == 0xA5 });
+    unsafe { dealloc(allocation, layout) };
+    if !aligned || !contents_valid {
+        return Err(InitError::HeapSelfCheckFailed);
+    }
+
+    let small_layout =
+        Layout::from_size_align(64, 16).map_err(|_| InitError::HeapSelfCheckFailed)?;
+    let allocation = unsafe { alloc(small_layout) };
+    if allocation.is_null() {
+        return Err(InitError::HeapSelfCheckFailed);
+    }
+    unsafe { dealloc(allocation, small_layout) };
     Ok(())
 }
 

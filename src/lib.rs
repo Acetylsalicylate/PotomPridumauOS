@@ -1,6 +1,9 @@
 #![no_std]
 #![allow(non_snake_case)]
 
+extern crate alloc;
+
+pub mod heap;
 mod idt;
 mod init;
 mod io;
