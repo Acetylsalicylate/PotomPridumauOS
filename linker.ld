@@ -4,6 +4,8 @@ ENTRY(_start)
 SECTIONS
 {
     . = 1M;
+    /* Export the loaded kernel image bounds for physical memory-map reporting. */
+    _kernel_start = .;
 
     .text ALIGN(4K) :
     {
@@ -26,6 +28,7 @@ SECTIONS
         *(COMMON)
         *(.bss .bss.*)
     }
+    _kernel_end = .;
 
     /DISCARD/ :
     {

@@ -5,7 +5,8 @@ x86_64 architecture. The name is temporary.
 
 At the moment, the kernel is loaded by GRUB2 into 64-bit Long Mode, initializes
 the text-mode VGA driver, PIC controllers, and the IDT, and supports keyboard
-input.
+input. During startup it also validates and parses the Multiboot2 boot
+information and displays the memory map.
 
 ## Features
 
@@ -19,6 +20,9 @@ input.
 - PIC remapping;
 - interrupt descriptor table (IDT);
 - CPU exception handlers;
+- Multiboot2 boot-information validation and tag parsing;
+- memory-map reporting with low-memory, kernel, and boot-information
+  reservations;
 - basic implementations of `memcpy`, `memmove`, `memset`, `memcmp`, and `bcmp`.
 
 ## Project Structure
@@ -28,12 +32,34 @@ input.
 - `grub.cfg` — GRUB bootloader configuration;
 - `src/lib.rs` — kernel module declarations;
 - `src/kernel.rs` — kernel entry point and panic handler;
+- `src/is_ok.rs` — Multiboot2 boot magic and information-address checks;
+- `src/init.rs` — boot-information initialization and memory-map reporting;
+- `src/multiboot2.rs` — validated Multiboot2 information and tag parser;
 - `src/io.rs` — port input and output;
 - `src/vga.rs` — VGA text-mode output;
 - `src/pic.rs` — PIC configuration and control;
 - `src/idt.rs` — interrupt descriptor table and handlers;
 - `src/keyboard.rs` — keyboard scancode handling;
 - `src/mem.rs` — basic memory utility functions.
+
+## Multiboot2 Memory Map
+
+The kernel checks the Multiboot2 boot magic and the alignment of the boot
+information address before parsing the information header and tags. Invalid
+headers or malformed tag lists stop kernel startup with an error.
+
+The displayed memory map overlays occupied ranges on the ranges reported by
+GRUB. If a reported range includes any of these areas, the output splits it at
+the reservation boundaries and does not label those parts as available:
+
+- `[0x00000000, 0x0009FC00)` — legacy low memory;
+- the loaded kernel image — bounded by `_kernel_start` and `_kernel_end` in
+  `linker.ld`;
+- the Multiboot2 information structure — its bootloader-provided address and
+  total size.
+
+These labels describe the startup memory map; they do not yet implement a
+physical memory allocator.
 
 ## Requirements
 

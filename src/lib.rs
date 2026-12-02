@@ -2,9 +2,12 @@
 #![allow(non_snake_case)]
 
 mod idt;
+mod init;
 mod io;
+mod is_ok;
 mod kernel;
 mod keyboard;
 mod mem;
+mod multiboot2;
 mod pic;
 mod vga;
