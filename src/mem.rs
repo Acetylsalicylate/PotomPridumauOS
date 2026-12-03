@@ -223,6 +223,39 @@ pub fn is_frame_allocated(address: u64) -> Result<bool, FrameAllocatorError> {
     Ok(ALLOCATED_ORDER[frame].load(Ordering::Relaxed) == 1)
 }
 
+pub(crate) fn block_is_free_or_coalesced(
+    address: u64,
+    order: u8,
+) -> Result<bool, FrameAllocatorError> {
+    if address % FRAME_SIZE as u64 != 0 {
+        return Err(FrameAllocatorError::UnalignedAddress);
+    }
+    if address >= MAX_MANAGED_PHYSICAL_ADDRESS {
+        return Err(FrameAllocatorError::AddressOutOfRange);
+    }
+    if order > MAX_BUDDY_ORDER {
+        return Err(FrameAllocatorError::InvalidOrder);
+    }
+
+    let frame = (address / FRAME_SIZE as u64) as usize;
+    let block_frames = 1usize << order;
+    if frame % block_frames != 0 {
+        return Err(FrameAllocatorError::MisalignedBlockAddress);
+    }
+
+    let _lock = AllocatorLock::acquire();
+    if !INITIALIZED.load(Ordering::Acquire) {
+        return Err(FrameAllocatorError::NotInitialized);
+    }
+
+    for candidate_order in order..=MAX_BUDDY_ORDER {
+        if is_free_block(candidate_order, frame >> candidate_order) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Return a block previously allocated by `allocate_block`.
 pub fn free_block(block: FrameBlock) -> Result<(), FrameAllocatorError> {
     let address = block.start_address;

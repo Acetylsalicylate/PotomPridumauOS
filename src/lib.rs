@@ -13,5 +13,6 @@ mod keyboard;
 pub mod mem;
 mod multiboot2;
 mod pic;
+mod timer;
 mod vga;
 pub mod vm;

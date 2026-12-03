@@ -77,20 +77,8 @@ pub fn multiboot2_info(addr: usize, vga: &mut VgaWriter) -> Result<(), InitError
                     let initial_free_frames =
                         mem::init_physical_allocator(allocator_entries, &physical_regions)
                             .map_err(InitError::PhysicalMemory)?;
-                    // Verify that an allocated frame can be returned without changing the count.
-                    let probe_frame = mem::allocate_frame().map_err(InitError::PhysicalMemory)?;
-                    mem::free_frame(probe_frame).map_err(InitError::PhysicalMemory)?;
-                    let probe_block = mem::allocate_block(2).map_err(InitError::PhysicalMemory)?;
-                    if probe_block.frame_count() != 4
-                        || probe_block.start_address() % (mem::FRAME_SIZE as u64 * 4) != 0
-                    {
-                        return Err(InitError::AllocatorSelfCheckFailed);
-                    }
-                    mem::free_block(probe_block).map_err(InitError::PhysicalMemory)?;
+                    check_physical_allocator(initial_free_frames)?;
                     let free_frames = mem::free_frame_count().map_err(InitError::PhysicalMemory)?;
-                    if free_frames != initial_free_frames {
-                        return Err(InitError::AllocatorSelfCheckFailed);
-                    }
                     vm::initialize().map_err(InitError::VirtualMemory)?;
 
                     let vm_free_frames =
@@ -105,11 +93,24 @@ pub fn multiboot2_info(addr: usize, vga: &mut VgaWriter) -> Result<(), InitError
                     .map_err(InitError::VirtualMemory)?;
                     let translated =
                         vm::translate(probe_virtual_address).map_err(InitError::VirtualMemory)?;
+                    if vm::map_page(
+                        probe_virtual_address,
+                        probe_frame,
+                        vm::PageFlags::KERNEL_READ_WRITE,
+                    ) != Err(VirtualMemoryError::AlreadyMapped)
+                        || vm::translate(probe_virtual_address + 0xABC) != Ok(probe_frame + 0xABC)
+                    {
+                        return Err(InitError::VirtualMemorySelfCheckFailed);
+                    }
                     let unmapped =
                         vm::unmap_page(probe_virtual_address).map_err(InitError::VirtualMemory)?;
                     mem::free_frame(probe_frame).map_err(InitError::PhysicalMemory)?;
                     if translated != probe_frame
                         || unmapped != probe_frame
+                        || vm::translate(probe_virtual_address)
+                            != Err(VirtualMemoryError::NotMapped)
+                        || vm::unmap_page(probe_virtual_address)
+                            != Err(VirtualMemoryError::NotMapped)
                         || mem::free_frame_count().map_err(InitError::PhysicalMemory)?
                             != vm_free_frames
                     {
@@ -131,6 +132,7 @@ pub fn multiboot2_info(addr: usize, vga: &mut VgaWriter) -> Result<(), InitError
                         "Heap allocator: initialized ({} MiB virtual capacity)",
                         heap::HEAP_CAPACITY / (1024 * 1024)
                     );
+                    let _ = writeln!(vga, "Memory self-tests: passed");
                     allocator_initialized = true;
                 }
                 write_memory_map(entries, &reserved_ranges, vga);
@@ -143,6 +145,60 @@ pub fn multiboot2_info(addr: usize, vga: &mut VgaWriter) -> Result<(), InitError
         return Err(InitError::MissingMemoryMap);
     }
 
+    Ok(())
+}
+
+fn check_physical_allocator(expected_free_frames: usize) -> Result<(), InitError> {
+    let frame = mem::allocate_frame().map_err(InitError::PhysicalMemory)?;
+    if !mem::is_frame_allocated(frame).map_err(InitError::PhysicalMemory)?
+        || mem::free_frame(frame + 1) != Err(FrameAllocatorError::UnalignedAddress)
+    {
+        return Err(InitError::AllocatorSelfCheckFailed);
+    }
+
+    mem::free_frame(frame).map_err(InitError::PhysicalMemory)?;
+    if mem::is_frame_allocated(frame).map_err(InitError::PhysicalMemory)?
+        || mem::free_frame(frame) != Err(FrameAllocatorError::FrameNotAllocated)
+        || mem::allocate_block(u8::MAX) != Err(FrameAllocatorError::InvalidOrder)
+    {
+        return Err(InitError::AllocatorSelfCheckFailed);
+    }
+
+    let mut frames = [0u64; 32];
+    for frame in &mut frames {
+        *frame = mem::allocate_frame().map_err(InitError::PhysicalMemory)?;
+    }
+    let mut buddy_start = None;
+    for first in 0..frames.len() {
+        for second in first + 1..frames.len() {
+            let first_index = frames[first] / mem::FRAME_SIZE as u64;
+            let second_index = frames[second] / mem::FRAME_SIZE as u64;
+            if first_index ^ 1 == second_index {
+                let start = frames[first].min(frames[second]);
+                buddy_start = Some(buddy_start.map_or(start, |current: u64| current.min(start)));
+            }
+        }
+    }
+    for frame in frames {
+        mem::free_frame(frame).map_err(InitError::PhysicalMemory)?;
+    }
+
+    let expected_start = buddy_start.ok_or(InitError::AllocatorSelfCheckFailed)?;
+    if !mem::block_is_free_or_coalesced(expected_start, 1).map_err(InitError::PhysicalMemory)? {
+        return Err(InitError::AllocatorSelfCheckFailed);
+    }
+    let merged = mem::allocate_block(1).map_err(InitError::PhysicalMemory)?;
+    mem::free_block(merged).map_err(InitError::PhysicalMemory)?;
+
+    let block = mem::allocate_block(2).map_err(InitError::PhysicalMemory)?;
+    if block.frame_count() != 4 || block.start_address() % (mem::FRAME_SIZE as u64 * 4) != 0 {
+        return Err(InitError::AllocatorSelfCheckFailed);
+    }
+    mem::free_block(block).map_err(InitError::PhysicalMemory)?;
+
+    if mem::free_frame_count().map_err(InitError::PhysicalMemory)? != expected_free_frames {
+        return Err(InitError::AllocatorSelfCheckFailed);
+    }
     Ok(())
 }
 

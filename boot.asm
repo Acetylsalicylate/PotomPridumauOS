@@ -112,11 +112,12 @@ long_mode_start:
     hlt
     jmp .hang
 
-; ─── Keyboard IRQ stub (IRQ1 = INT 33) ──────────────────────────────────────
-global keyboard_isr_stub
 extern keyboard_handler_inner
+extern timer_handler_inner
 
-keyboard_isr_stub:
+%macro irq_stub 2
+global %1
+%1:
     push rax
     push rbx
     push rcx
@@ -133,8 +134,14 @@ keyboard_isr_stub:
     push r14
     push r15
 
+    ; Align the temporary call stack without losing the interrupted stack pointer.
+    mov rax, rsp
+    and rsp, -16
+    sub rsp, 16
+    mov [rsp], rax
     cld
-    call keyboard_handler_inner
+    call %2
+    mov rsp, [rsp]
 
     pop r15
     pop r14
@@ -153,6 +160,11 @@ keyboard_isr_stub:
     pop rax
 
     iretq
+%endmacro
+
+; IRQ1 is the keyboard; IRQ0 is the PIT timer.
+irq_stub keyboard_isr_stub, keyboard_handler_inner
+irq_stub timer_isr_stub, timer_handler_inner
 
 ; ─── Default IRQ stub (sends EOI to PIC1 and returns) ───────────────────────
 global default_irq_stub

@@ -78,6 +78,7 @@ unsafe extern "C" {
     fn isr_stub_13();
     fn isr_stub_14();
     fn keyboard_isr_stub();
+    fn timer_isr_stub();
     fn default_irq_stub();
     fn default_isr_stub();
 }
@@ -106,6 +107,7 @@ pub unsafe fn init() {
         IDT.0[13].set_handler(isr_stub_13 as *const () as usize);
         IDT.0[14].set_handler(isr_stub_14 as *const () as usize);
         IDT.0[33].set_handler(keyboard_isr_stub as *const () as usize);
+        IDT.0[32].set_handler(timer_isr_stub as *const () as usize);
 
         idt_load();
     }

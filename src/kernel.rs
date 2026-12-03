@@ -6,11 +6,13 @@ use crate::idt;
 use crate::io::inb;
 use crate::keyboard;
 use crate::pic;
+use crate::timer::{self, DEFAULT_FREQUENCY_HZ, TimerError};
 use crate::vga::{Color, ColorCode, VgaWriter};
 use crate::{init, is_ok};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) -> ! {
+    unsafe { asm!("cli", options(nomem, nostack)) };
     if !is_ok::multiboot_magic(multiboot_magic) {
         let mut vga = VgaWriter::new();
         vga.set_color(Color::White, Color::Red);
@@ -52,9 +54,25 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
         pic::remap();
         idt::init();
     }
+    if timer::initialize(0) != Err(TimerError::InvalidFrequency) {
+        vga.set_color(Color::White, Color::Red);
+        let _ = writeln!(vga, "ERROR: PIT rejected an invalid frequency.");
+        halt();
+    }
+    if let Err(error) = timer::initialize(DEFAULT_FREQUENCY_HZ) {
+        vga.set_color(Color::White, Color::Red);
+        let _ = writeln!(vga, "ERROR: PIT initialization failed: {:?}", error);
+        halt();
+    }
+    if timer::initialize(DEFAULT_FREQUENCY_HZ) != Err(TimerError::AlreadyInitialized) {
+        vga.set_color(Color::White, Color::Red);
+        let _ = writeln!(vga, "ERROR: PIT allowed duplicate initialization.");
+        halt();
+    }
 
     vga.set_color(Color::LightGreen, Color::Black);
     let _ = writeln!(vga, "IDT loaded. PIC remapped. Keyboard enabled.");
+    let _ = writeln!(vga, "PIT timer configured at {} Hz.", DEFAULT_FREQUENCY_HZ);
     let _ = writeln!(vga, "Caps Lock and Shift modifiers are supported.");
     let _ = writeln!(vga);
     vga.set_color(Color::White, Color::Black);
@@ -68,6 +86,14 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
         }
         asm!("sti", options(nomem, nostack));
     }
+
+    timer::wait_until_ticks(3);
+    let mut timer_status = VgaWriter::at(24, 0, ColorCode::new(Color::LightGreen, Color::Black));
+    let _ = writeln!(
+        timer_status,
+        "Timer self-test passed ({} ticks).",
+        timer::ticks()
+    );
 
     loop {
         unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) }

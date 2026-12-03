@@ -23,7 +23,8 @@ pub unsafe fn remap() {
         io_wait();
         outb(PIC2_DATA, 0x01);
         io_wait();
-        outb(PIC1_DATA, 0xFD);
+        // Unmask IRQ0 (PIT timer) and IRQ1 (keyboard); mask other master IRQs.
+        outb(PIC1_DATA, 0xFC);
         outb(PIC2_DATA, 0xFF);
     }
 }
