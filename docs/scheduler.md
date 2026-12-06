@@ -1,0 +1,79 @@
+# Kernel Task Scheduler
+
+The scheduler implementation is in
+[`src/scheduler.rs`](../src/scheduler.rs). It provides preemptive kernel tasks,
+an MLFQ-style priority policy, CPU affinity, and SMP scheduling points.
+
+## MLFQ policy
+
+The scheduler has four priority levels. New tasks start at the highest
+priority. The allotments are 1, 2, 4, and 8 scheduler ticks for levels 0
+through 3. A task that consumes its allotment is demoted one level, up to the
+lowest-priority level.
+
+Runnable tasks are considered in priority order. Every 500 scheduling
+interrupts, runnable tasks below the top level are promoted by one level to
+avoid indefinite starvation. This is a compact MLFQ policy, not a complete
+implementation of Windows scheduling: it has no user/kernel priority classes,
+priority boosts, wait queues, or blocking/yield system calls.
+
+The scheduler currently scans a fixed task table rather than maintaining
+separate queue data structures. At each scheduling interrupt it selects the
+best eligible runnable task.
+
+## Creating tasks
+
+The public API is `scheduler::spawn`. A task entry is a plain Rust function
+with return type `!`, because there is no exit or join API yet.
+
+```rust
+fn background_worker() -> ! {
+    loop {
+        // Do bounded work, then allow interrupts to preempt the task.
+    }
+}
+
+let affinity = scheduler::online_cpu_mask();
+let task_id = scheduler::spawn(background_worker, affinity)?;
+```
+
+The affinity argument is a bit mask: bit `n` permits execution on logical CPU
+`n`. `online_cpu_mask()` returns the CPUs registered with the scheduler. A
+mask with no online CPU is rejected. The returned `TaskId` exposes its table
+index through `index()`.
+
+There are eight CPU context slots and 32 task slots total. The first eight task
+slots are reserved for per-CPU boot/idle contexts, leaving at most 24 spawned
+tasks. Each spawned task has an 8 KiB stack and a saved 512-byte FPU/SSE
+context. Tasks are kernel-mode only and have no independent page tables.
+
+## SMP and load distribution
+
+The SMP boot path in `src/smp.rs` reads the Multiboot2 ACPI RSDP, locates the
+MADT, enables the local APIC, and starts available application processors.
+Scheduling interrupts on the bootstrap processor send fixed IPIs to online
+APs; each CPU then makes its own scheduling decision. The implementation is
+limited to eight logical CPUs and legacy xAPIC IDs representable in the
+destination field.
+
+When a task is eligible on multiple CPUs, the scheduler prefers the CPU on
+which it last ran to retain cache locality. It counts assigned tasks per CPU
+and, when a CPU is more than one task busier than the least-loaded CPU, favors
+tasks pinned to that CPU rather than taking additional shared-affinity tasks.
+Tasks whose affinity pins them to one CPU cannot be moved elsewhere.
+
+This is a simple task-count balancing heuristic. It does not measure CPU
+utilization, task runtime, cache topology, or NUMA locality. CPUs without
+usable ACPI/APIC support are not started; boot continues on the CPUs that did
+come online.
+
+## Synchronization and lifecycle limits
+
+Scheduler state is protected by a global spinlock with local interrupts
+disabled while held. Register CPUs before enabling scheduling interrupts.
+`spawn` makes a task runnable; it will be selected at a later scheduling point.
+
+The current API does not support task blocking, voluntary yielding, task
+termination, priorities supplied by callers, or per-CPU run queues. Every
+spawned task must continue running indefinitely. Keep task work safe to
+preempt, and avoid holding unrelated locks across long operations.
