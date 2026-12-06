@@ -1,0 +1,327 @@
+use core::arch::asm;
+use core::cell::UnsafeCell;
+use core::hint::spin_loop;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+pub const MAX_CPUS: usize = 8;
+const MAX_TASKS: usize = 32;
+const STACK_WORDS: usize = 1024;
+const LEVELS: usize = 4;
+const QUANTA: [u8; LEVELS] = [1, 2, 4, 8];
+const AGING_TICKS: u64 = 500;
+const UNUSED: u8 = 0;
+const RUNNABLE: u8 = 1;
+const RUNNING: u8 = 2;
+const NO_TASK: usize = usize::MAX;
+
+pub type TaskEntry = fn() -> !;
+
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct FpuState([u8; 512]);
+
+impl FpuState {
+    const fn new() -> Self {
+        let mut bytes = [0; 512];
+        bytes[0] = 0x7F;
+        bytes[1] = 0x03;
+        bytes[24] = 0x80;
+        bytes[25] = 0x1F;
+        Self(bytes)
+    }
+}
+
+#[repr(C)]
+pub(crate) struct SwitchContext {
+    pub(crate) stack: usize,
+    pub(crate) fpu_state: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TaskId(usize);
+
+impl TaskId {
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SchedulerError {
+    NotInitialized,
+    InvalidAffinity,
+    CapacityReached,
+}
+
+#[derive(Clone, Copy)]
+struct Task {
+    state: u8,
+    level: u8,
+    quantum_left: u8,
+    last_cpu: usize,
+    affinity: u64,
+    saved_stack: usize,
+    stack: [u64; STACK_WORDS],
+    fpu_state: FpuState,
+}
+
+impl Task {
+    const fn new() -> Self {
+        Self {
+            state: UNUSED,
+            level: (LEVELS - 1) as u8,
+            quantum_left: 0,
+            last_cpu: NO_TASK,
+            affinity: 0,
+            saved_stack: 0,
+            stack: [0; STACK_WORDS],
+            fpu_state: FpuState::new(),
+        }
+    }
+
+    fn initialize_context(&mut self, entry: TaskEntry) {
+        let stack_end = self.stack.as_mut_ptr() as usize + core::mem::size_of_val(&self.stack);
+        let stack_top = (stack_end & !0xF).saturating_sub(8);
+        let context = (stack_top - 18 * core::mem::size_of::<u64>()) as *mut u64;
+        unsafe {
+            for index in 0..15 {
+                context.add(index).write(0);
+            }
+            context.add(15).write(entry as usize as u64);
+            context.add(16).write(0x08);
+            context.add(17).write(0x202);
+        }
+        self.saved_stack = context as usize;
+        self.state = RUNNABLE;
+        self.level = 0;
+        self.quantum_left = QUANTA[0];
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Cpu {
+    online: bool,
+    current: usize,
+}
+
+impl Cpu {
+    const fn new() -> Self {
+        Self {
+            online: false,
+            current: NO_TASK,
+        }
+    }
+}
+
+struct SchedulerState {
+    initialized: bool,
+    ticks: u64,
+    online_mask: u64,
+    tasks: [Task; MAX_TASKS],
+    cpus: [Cpu; MAX_CPUS],
+}
+
+impl SchedulerState {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            ticks: 0,
+            online_mask: 0,
+            tasks: [Task::new(); MAX_TASKS],
+            cpus: [Cpu::new(); MAX_CPUS],
+        }
+    }
+}
+
+struct SharedState(UnsafeCell<SchedulerState>);
+
+unsafe impl Sync for SharedState {}
+
+static STATE: SharedState = SharedState(UnsafeCell::new(SchedulerState::new()));
+static LOCKED: AtomicBool = AtomicBool::new(false);
+
+struct SchedulerLock {
+    restore_interrupts: bool,
+}
+
+impl SchedulerLock {
+    fn acquire() -> Self {
+        let flags: usize;
+        unsafe {
+            asm!("pushfq; pop {}; cli", out(reg) flags, options(nomem));
+        }
+        while LOCKED
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            spin_loop();
+        }
+        Self {
+            restore_interrupts: flags & (1 << 9) != 0,
+        }
+    }
+}
+
+impl Drop for SchedulerLock {
+    fn drop(&mut self) {
+        LOCKED.store(false, Ordering::Release);
+        if self.restore_interrupts {
+            unsafe { asm!("sti", options(nomem, nostack)) };
+        }
+    }
+}
+
+fn state_mut() -> &'static mut SchedulerState {
+    // Every access is serialized by SchedulerLock with local interrupts disabled.
+    unsafe { &mut *STATE.0.get() }
+}
+
+/// Initialize the scheduler and register a CPU's boot context as its idle task.
+pub(crate) fn register_cpu(cpu: usize) -> Result<(), SchedulerError> {
+    if cpu >= MAX_CPUS {
+        return Err(SchedulerError::InvalidAffinity);
+    }
+    let _lock = SchedulerLock::acquire();
+    let state = state_mut();
+    if state.cpus[cpu].online {
+        return Ok(());
+    }
+
+    state.initialized = true;
+    state.online_mask |= 1 << cpu;
+    let boot_task = &mut state.tasks[cpu];
+    boot_task.state = RUNNING;
+    boot_task.level = (LEVELS - 1) as u8;
+    boot_task.quantum_left = QUANTA[LEVELS - 1];
+    boot_task.affinity = 1 << cpu;
+    boot_task.last_cpu = cpu;
+    state.cpus[cpu] = Cpu {
+        online: true,
+        current: cpu,
+    };
+    Ok(())
+}
+
+/// Add a kernel task; each affinity bit selects a logical CPU.
+pub fn spawn(entry: TaskEntry, affinity: u64) -> Result<TaskId, SchedulerError> {
+    let _lock = SchedulerLock::acquire();
+    let state = state_mut();
+    if !state.initialized {
+        return Err(SchedulerError::NotInitialized);
+    }
+    let affinity = affinity & state.online_mask;
+    if affinity == 0 {
+        return Err(SchedulerError::InvalidAffinity);
+    }
+
+    let index = (MAX_CPUS..MAX_TASKS)
+        .find(|&index| state.tasks[index].state == UNUSED)
+        .ok_or(SchedulerError::CapacityReached)?;
+    let task = &mut state.tasks[index];
+    task.affinity = affinity;
+    task.last_cpu = NO_TASK;
+    task.initialize_context(entry);
+    Ok(TaskId(index))
+}
+
+/// Called by the interrupt stubs; returns the stack pointer for the next task.
+pub(crate) fn timer_switch(cpu: usize, saved_stack: usize, fpu_saved: *const u8) -> SwitchContext {
+    let _lock = SchedulerLock::acquire();
+    let state = state_mut();
+    if !state.initialized || cpu >= MAX_CPUS || !state.cpus[cpu].online {
+        return SwitchContext {
+            stack: saved_stack,
+            fpu_state: fpu_saved as usize,
+        };
+    }
+
+    state.ticks = state.ticks.wrapping_add(1);
+    let current = state.cpus[cpu].current;
+    if current >= MAX_TASKS {
+        return SwitchContext {
+            stack: saved_stack,
+            fpu_state: fpu_saved as usize,
+        };
+    }
+
+    let running = &mut state.tasks[current];
+    running.saved_stack = saved_stack;
+    unsafe {
+        core::ptr::copy_nonoverlapping(fpu_saved, running.fpu_state.0.as_mut_ptr(), 512);
+    }
+    running.state = RUNNABLE;
+    running.quantum_left = running.quantum_left.saturating_sub(1);
+    if running.quantum_left == 0 {
+        running.level = (running.level as usize + 1).min(LEVELS - 1) as u8;
+        running.quantum_left = QUANTA[running.level as usize];
+    }
+
+    if state.ticks % AGING_TICKS == 0 {
+        for task in &mut state.tasks {
+            if task.state == RUNNABLE && task.level > 0 {
+                task.level -= 1;
+                task.quantum_left = QUANTA[task.level as usize];
+            }
+        }
+    }
+
+    let loads = core_loads(state);
+    let minimum_load = (0..MAX_CPUS)
+        .filter(|&index| state.cpus[index].online)
+        .map(|index| loads[index])
+        .min()
+        .unwrap_or(0);
+    let overloaded = loads[cpu] > minimum_load.saturating_add(1);
+    let mut best: Option<(usize, (u8, u8, usize))> = None;
+
+    for (index, task) in state.tasks.iter().enumerate() {
+        if task.state != RUNNABLE || task.affinity & (1 << cpu) == 0 {
+            continue;
+        }
+        if overloaded && task.affinity != 1 << cpu {
+            continue;
+        }
+        let score = (
+            task.level,
+            u8::from(task.last_cpu != cpu),
+            task.quantum_left as usize,
+        );
+        if best.is_none_or(|(_, current_score)| score < current_score) {
+            best = Some((index, score));
+        }
+    }
+
+    let Some((next, _)) = best else {
+        let task = &mut state.tasks[current];
+        task.state = RUNNING;
+        return SwitchContext {
+            stack: saved_stack,
+            fpu_state: task.fpu_state.0.as_ptr() as usize,
+        };
+    };
+    let task = &mut state.tasks[next];
+    task.state = RUNNING;
+    task.last_cpu = cpu;
+    task.quantum_left = task.quantum_left.max(1);
+    state.cpus[cpu].current = next;
+    SwitchContext {
+        stack: task.saved_stack,
+        fpu_state: task.fpu_state.0.as_ptr() as usize,
+    }
+}
+
+fn core_loads(state: &SchedulerState) -> [usize; MAX_CPUS] {
+    let mut loads = [0; MAX_CPUS];
+    for task in &state.tasks {
+        if task.state != UNUSED && task.last_cpu < MAX_CPUS {
+            loads[task.last_cpu] += 1;
+        }
+    }
+    loads
+}
+
+/// Return a bit mask of CPUs currently registered with the scheduler.
+pub fn online_cpu_mask() -> u64 {
+    let _lock = SchedulerLock::acquire();
+    state_mut().online_mask
+}

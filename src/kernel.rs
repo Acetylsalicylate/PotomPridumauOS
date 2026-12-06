@@ -7,6 +7,8 @@ use crate::idt;
 use crate::io::inb;
 use crate::keyboard;
 use crate::pic;
+use crate::scheduler;
+use crate::smp;
 use crate::timer::{self, DEFAULT_FREQUENCY_HZ, TimerError};
 use crate::vga::{Color, ColorCode, VgaWriter};
 use crate::{init, is_ok};
@@ -102,8 +104,36 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
         halt();
     }
 
+    let cpu_count = match smp::initialize(multiboot_info_addr) {
+        Ok(count) => {
+            debug::log(
+                Level::Info,
+                format_args!("SMP initialized with {} CPUs", count),
+            );
+            count
+        }
+        Err(error) => {
+            debug::log(
+                Level::Warn,
+                format_args!(
+                    "SMP setup incomplete ({:?}); continuing on available CPUs",
+                    error
+                ),
+            );
+            if let Err(register_error) = scheduler::register_cpu(0) {
+                debug::log(
+                    Level::Error,
+                    format_args!("scheduler initialization failed: {:?}", register_error),
+                );
+                halt();
+            }
+            smp::online_count().max(1)
+        }
+    };
+
     vga.set_color(Color::LightGreen, Color::Black);
     let _ = writeln!(vga, "IDT loaded. PIC remapped. Keyboard enabled.");
+    let _ = writeln!(vga, "MLFQ scheduler online on {} CPU(s).", cpu_count);
     let _ = writeln!(vga, "PIT timer configured at {} Hz.", DEFAULT_FREQUENCY_HZ);
     let _ = writeln!(vga, "Caps Lock and Shift modifiers are supported.");
     let _ = writeln!(vga, "PageUp/PageDown scroll console history.");

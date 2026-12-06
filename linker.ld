@@ -11,6 +11,7 @@ SECTIONS
     {
         KEEP(*(.multiboot2))
         *(.text .text.*)
+        KEEP(*(.ap_trampoline))
     }
 
     .rodata ALIGN(4K) :

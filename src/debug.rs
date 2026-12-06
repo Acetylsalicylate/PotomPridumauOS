@@ -5,6 +5,7 @@ use crate::serial::{self, SerialWriter};
 #[derive(Clone, Copy)]
 pub enum Level {
     Info,
+    Warn,
     Error,
     Panic,
     Exception,
@@ -14,6 +15,7 @@ impl Level {
     const fn label(self) -> &'static str {
         match self {
             Self::Info => "INFO",
+            Self::Warn => "WARN",
             Self::Error => "ERROR",
             Self::Panic => "PANIC",
             Self::Exception => "EXCEPTION",

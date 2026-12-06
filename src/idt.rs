@@ -67,6 +67,7 @@ unsafe extern "C" {
     static exception_stub_table: [usize; 32];
     fn keyboard_isr_stub();
     fn timer_isr_stub();
+    fn schedule_isr_stub();
     fn default_irq_stub();
     fn default_isr_stub();
 }
@@ -75,7 +76,7 @@ pub unsafe fn init() {
     unsafe {
         for i in 0..IDT_SIZE {
             IDT.0[i].set_handler(default_isr_stub as *const () as usize);
-       }
+        }
         for i in 32..48 {
             IDT.0[i].set_handler(default_irq_stub as *const () as usize);
         }
@@ -85,9 +86,14 @@ pub unsafe fn init() {
         }
         IDT.0[33].set_handler(keyboard_isr_stub as *const () as usize);
         IDT.0[32].set_handler(timer_isr_stub as *const () as usize);
+        IDT.0[64].set_handler(schedule_isr_stub as *const () as usize);
 
         idt_load();
     }
+}
+
+pub unsafe fn load() {
+    unsafe { idt_load() };
 }
 
 #[unsafe(no_mangle)]

@@ -12,6 +12,13 @@ header_start:
     dd MB2_LEN
     dd MB2_CHECKSUM
 
+    ; Request ACPI RSDP tags so the kernel can discover local APIC processors.
+    dw 1
+    dw 1                            ; optional, so systems without ACPI can still boot
+    dd 16
+    dd 14
+    dd 15
+
     ; nessesary ending tag
     dw 0                            ; type = 0
     dw 0                            ; flags = 0
@@ -77,6 +84,8 @@ _start:
     ; enabling PAE (CR4.PAE)
     mov eax, cr4
     or eax, 1 << 5
+    or eax, 1 << 9
+    or eax, 1 << 10
     mov cr4, eax
 
     ; enabling Long Mode (EFER.LME)
@@ -87,6 +96,8 @@ _start:
 
     ; enabling Paging (CR0.PG)
     mov eax, cr0
+    and eax, ~(1 << 2)             ; clear CR0.EM
+    or eax, 1 << 1                 ; set CR0.MP
     or eax, 1 << 31
     mov cr0, eax
 
@@ -104,6 +115,7 @@ long_mode_start:
     mov gs, ax
 
     mov rsp, stack_top              ; guarantee an aligned 64-bit stack
+    fninit
     cld
     call kernel_main
 
@@ -114,6 +126,7 @@ long_mode_start:
 
 extern keyboard_handler_inner
 extern timer_handler_inner
+extern schedule_handler_inner
 
 %macro irq_stub 2
 global %1
@@ -137,10 +150,12 @@ global %1
     ; Align the temporary call stack without losing the interrupted stack pointer.
     mov rax, rsp
     and rsp, -16
-    sub rsp, 16
+    sub rsp, 528
     mov [rsp], rax
+    fxsave64 [rsp + 16]
     cld
     call %2
+    fxrstor64 [rsp + 16]
     mov rsp, [rsp]
 
     pop r15
@@ -164,7 +179,59 @@ global %1
 
 ; IRQ1 is the keyboard; IRQ0 is the PIT timer.
 irq_stub keyboard_isr_stub, keyboard_handler_inner
-irq_stub timer_isr_stub, timer_handler_inner
+
+%macro scheduling_irq_stub 2
+global %1
+%1:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov rdi, rsp
+    and rsp, -16
+    sub rsp, 528
+    fxsave64 [rsp + 16]
+    lea rsi, [rsp + 16]
+    mov rdx, rsp
+    cld
+    call %2
+    mov rax, [rsp]
+    mov rdx, [rsp + 8]
+    fxrstor64 [rdx]
+    mov rsp, rax
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    iretq
+%endmacro
+
+scheduling_irq_stub timer_isr_stub, timer_handler_inner
+scheduling_irq_stub schedule_isr_stub, schedule_handler_inner
 
 ; ─── Default IRQ stub (sends EOI to PIC1 and returns) ───────────────────────
 global default_irq_stub
@@ -280,3 +347,88 @@ exception_stub_table:
     dq isr_stub_20, isr_stub_21, isr_stub_22, isr_stub_23
     dq isr_stub_24, isr_stub_25, isr_stub_26, isr_stub_27
     dq isr_stub_28, isr_stub_29, isr_stub_30, isr_stub_31
+
+; APs receive SIPIs with vector 8 and execute this copied page at 0x8000.
+section .ap_trampoline align=16
+bits 16
+global ap_trampoline_start
+global ap_trampoline_end
+global ap_trampoline_cr3
+global ap_trampoline_stack
+global ap_trampoline_entry
+global ap_trampoline_apic_id
+ap_trampoline_start:
+    cli
+    xor ax, ax
+    mov ds, ax
+    mov ss, ax
+    mov sp, 0x7000
+    lgdt [0x8000 + ap_gdt_descriptor - ap_trampoline_start]
+    mov eax, cr0
+    or eax, 1
+    mov cr0, eax
+    jmp dword 0x18:(0x8000 + ap_protected_mode - ap_trampoline_start)
+
+bits 32
+ap_protected_mode:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov ss, ax
+    mov eax, cr4
+    or eax, 1 << 5
+    or eax, 1 << 9
+    or eax, 1 << 10
+    mov cr4, eax
+    mov eax, [0x8000 + ap_trampoline_cr3 - ap_trampoline_start]
+    mov cr3, eax
+    mov ecx, 0xC0000080
+    rdmsr
+    or eax, 1 << 8
+    wrmsr
+    mov eax, cr0
+    and eax, ~(1 << 2)
+    or eax, 1 << 1
+    or eax, 1 << 31
+    mov cr0, eax
+    jmp 0x08:(0x8000 + ap_long_mode - ap_trampoline_start)
+
+bits 64
+ap_long_mode:
+    mov ax, 0x10
+    mov ds, ax
+    mov es, ax
+    mov fs, ax
+    mov gs, ax
+    mov ss, ax
+    mov rsp, [abs 0x8000 + ap_trampoline_stack - ap_trampoline_start]
+    fninit
+    mov edi, [abs 0x8000 + ap_trampoline_apic_id - ap_trampoline_start]
+    mov rax, [abs 0x8000 + ap_trampoline_entry - ap_trampoline_start]
+    call rax
+.halt:
+    cli
+    hlt
+    jmp .halt
+
+align 8
+ap_gdt:
+    dq 0
+    dq 0x00AF9A000000FFFF
+    dq 0x00CF92000000FFFF
+    dq 0x00CF9A000000FFFF
+    dq 0x00CF92000000FFFF
+ap_gdt_end:
+ap_gdt_descriptor:
+    dw ap_gdt_end - ap_gdt - 1
+    dd 0x8000 + ap_gdt - ap_trampoline_start
+align 8
+ap_trampoline_cr3:
+    dd 0
+ap_trampoline_stack:
+    dq 0
+ap_trampoline_entry:
+    dq 0
+ap_trampoline_apic_id:
+    dd 0
+ap_trampoline_end:

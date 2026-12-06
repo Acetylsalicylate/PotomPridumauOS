@@ -39,7 +39,7 @@ $(ISO): $(KERNEL) grub.cfg
 	grub-mkrescue -o $@ $(ISO_DIR)
 
 run: $(ISO)
-	qemu-system-x86_64 -cdrom $(ISO)
+	qemu-system-x86_64 -smp 4 -cdrom $(ISO)
 
 clean:
 	$(CARGO) clean

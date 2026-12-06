@@ -58,7 +58,35 @@ pub fn wait_until_ticks(target: u64) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn timer_handler_inner() {
+pub extern "C" fn timer_handler_inner(
+    saved_stack: usize,
+    fpu_saved: *const u8,
+    output: *mut crate::scheduler::SwitchContext,
+) {
     TICKS.fetch_add(1, Ordering::Relaxed);
     unsafe { pic::eoi(0) };
+    crate::smp::broadcast_schedule_ipi();
+    let context = crate::scheduler::timer_switch(0, saved_stack, fpu_saved);
+    unsafe { output.write(context) };
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn schedule_handler_inner(
+    saved_stack: usize,
+    fpu_saved: *const u8,
+    output: *mut crate::scheduler::SwitchContext,
+) {
+    let Some(cpu) = crate::smp::current_cpu_index() else {
+        crate::smp::eoi_local();
+        unsafe {
+            output.write(crate::scheduler::SwitchContext {
+                stack: saved_stack,
+                fpu_state: fpu_saved as usize,
+            })
+        };
+        return;
+    };
+    crate::smp::eoi_local();
+    let context = crate::scheduler::timer_switch(cpu, saved_stack, fpu_saved);
+    unsafe { output.write(context) };
 }
