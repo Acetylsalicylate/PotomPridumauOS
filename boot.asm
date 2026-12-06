@@ -180,15 +180,9 @@ global default_isr_stub
 default_isr_stub:
     iretq
 
-; ─── CPU Exception ISR stubs ────────────────────────────────────────────────
-; Each stub pushes the vector number into RDI (first arg for System V ABI)
-; and calls the Rust exception_handler_inner(vector: u64)
-
 extern exception_handler_inner
 
-%macro isr_no_err_stub 1
-global isr_stub_%1
-isr_stub_%1:
+%macro PUSH_EXCEPTION_REGISTERS 0
     push rax
     push rbx
     push rcx
@@ -204,29 +198,43 @@ isr_stub_%1:
     push r13
     push r14
     push r15
-
-    mov rdi, %1              ; vector number as first argument
-    call exception_handler_inner
-
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rbp
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rbx
-    pop rax
-    iretq
 %endmacro
 
-; Exceptions without error code
+%macro CALL_EXCEPTION_HANDLER 0
+    ; Pass an aligned stack to Rust while preserving the original exception frame.
+    mov rax, rsp
+    and rsp, -16
+    sub rsp, 16
+    mov [rsp], rax
+    cld
+    call exception_handler_inner
+    ud2
+%endmacro
+
+%macro isr_no_err_stub 1
+global isr_stub_%1
+isr_stub_%1:
+    PUSH_EXCEPTION_REGISTERS
+    mov rdi, %1
+    xor esi, esi
+    mov rdx, [rsp + 120]     ; interrupted RIP
+    mov rcx, [rsp + 128]     ; interrupted CS
+    mov r8, [rsp + 136]      ; interrupted RFLAGS
+    CALL_EXCEPTION_HANDLER
+%endmacro
+
+%macro isr_err_stub 1
+global isr_stub_%1
+isr_stub_%1:
+    PUSH_EXCEPTION_REGISTERS
+    mov rdi, %1
+    mov rsi, [rsp + 120]     ; CPU-pushed exception error code
+    mov rdx, [rsp + 128]     ; interrupted RIP
+    mov rcx, [rsp + 136]     ; interrupted CS
+    mov r8, [rsp + 144]      ; interrupted RFLAGS
+    CALL_EXCEPTION_HANDLER
+%endmacro
+
 isr_no_err_stub 0
 isr_no_err_stub 1
 isr_no_err_stub 2
@@ -235,89 +243,40 @@ isr_no_err_stub 4
 isr_no_err_stub 5
 isr_no_err_stub 6
 isr_no_err_stub 7
-
-; Exception 8 (Double Fault) has an error code, but we just discard it
-global isr_stub_8
-isr_stub_8:
-    ; CPU pushes error code on stack before the interrupt frame
-    ; We pop it off so our generic handler works
-    add rsp, 8               ; discard error code
-    push rax
-    push rbx
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push rbp
-    push r8
-    push r9
-    push r10
-    push r11
-    push r12
-    push r13
-    push r14
-    push r15
-    mov rdi, 8
-    call exception_handler_inner
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rbp
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rbx
-    pop rax
-    iretq
-
-; Exceptions 10-14 push error codes
-%macro isr_err_stub 1
-global isr_stub_%1
-isr_stub_%1:
-    add rsp, 8               ; discard error code
-    push rax
-    push rbx
-    push rcx
-    push rdx
-    push rsi
-    push rdi
-    push rbp
-    push r8
-    push r9
-    push r10
-    push r11
-    push r12
-    push r13
-    push r14
-    push r15
-    mov rdi, %1
-    call exception_handler_inner
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rbp
-    pop rdi
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rbx
-    pop rax
-    iretq
-%endmacro
-
+isr_err_stub 8
 isr_err_stub 10
 isr_err_stub 11
 isr_err_stub 12
 isr_err_stub 13
 isr_err_stub 14
+isr_err_stub 17
+isr_err_stub 21
+isr_err_stub 29
+isr_err_stub 30
+
+isr_no_err_stub 9
+isr_no_err_stub 15
+isr_no_err_stub 16
+isr_no_err_stub 18
+isr_no_err_stub 19
+isr_no_err_stub 20
+isr_no_err_stub 22
+isr_no_err_stub 23
+isr_no_err_stub 24
+isr_no_err_stub 25
+isr_no_err_stub 26
+isr_no_err_stub 27
+isr_no_err_stub 28
+isr_no_err_stub 31
+
+section .rodata align=8
+global exception_stub_table
+exception_stub_table:
+    dq isr_stub_0, isr_stub_1, isr_stub_2, isr_stub_3
+    dq isr_stub_4, isr_stub_5, isr_stub_6, isr_stub_7
+    dq isr_stub_8, isr_stub_9, isr_stub_10, isr_stub_11
+    dq isr_stub_12, isr_stub_13, isr_stub_14, isr_stub_15
+    dq isr_stub_16, isr_stub_17, isr_stub_18, isr_stub_19
+    dq isr_stub_20, isr_stub_21, isr_stub_22, isr_stub_23
+    dq isr_stub_24, isr_stub_25, isr_stub_26, isr_stub_27
+    dq isr_stub_28, isr_stub_29, isr_stub_30, isr_stub_31

@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+mod debug;
 pub mod heap;
 mod idt;
 mod init;
@@ -13,6 +14,7 @@ mod keyboard;
 pub mod mem;
 mod multiboot2;
 mod pic;
+mod serial;
 mod timer;
 mod vga;
 pub mod vm;

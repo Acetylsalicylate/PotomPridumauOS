@@ -2,6 +2,7 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::panic::PanicInfo;
 
+use crate::debug::{self, Level};
 use crate::idt;
 use crate::io::inb;
 use crate::keyboard;
@@ -13,7 +14,16 @@ use crate::{init, is_ok};
 #[unsafe(no_mangle)]
 pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) -> ! {
     unsafe { asm!("cli", options(nomem, nostack)) };
+    debug::initialize();
+    debug::log(
+        Level::Info,
+        format_args!(
+            "kernel entry: multiboot magic=0x{:08X}, info=0x{:X}",
+            multiboot_magic, multiboot_info_addr
+        ),
+    );
     if !is_ok::multiboot_magic(multiboot_magic) {
+        debug::log(Level::Error, format_args!("invalid Multiboot2 magic"));
         let mut vga = VgaWriter::new();
         vga.set_color(Color::White, Color::Red);
         let _ = writeln!(
@@ -25,6 +35,10 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
     }
 
     if !is_ok::multiboot_info_addr(multiboot_info_addr) {
+        debug::log(
+            Level::Error,
+            format_args!("invalid Multiboot2 information address"),
+        );
         let mut vga = VgaWriter::new();
         vga.set_color(Color::White, Color::Red);
         let _ = writeln!(
@@ -37,10 +51,15 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
 
     let mut vga = VgaWriter::new();
     if let Err(error) = init::multiboot2_info(multiboot_info_addr, &mut vga) {
+        debug::log(
+            Level::Error,
+            format_args!("memory and heap initialization failed: {:?}", error),
+        );
         vga.set_color(Color::White, Color::Red);
         let _ = writeln!(vga, "ERROR: Kernel initialization failed: {:?}", error);
         halt();
     }
+    debug::log(Level::Info, format_args!("memory self-tests completed"));
 
     vga.enable_cursor();
     vga.set_color(Color::LightGreen, Color::Black);
@@ -54,17 +73,30 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
         pic::remap();
         idt::init();
     }
+    debug::log(Level::Info, format_args!("IDT loaded and PIC remapped"));
     if timer::initialize(0) != Err(TimerError::InvalidFrequency) {
+        debug::log(
+            Level::Error,
+            format_args!("PIT accepted an invalid zero frequency"),
+        );
         vga.set_color(Color::White, Color::Red);
         let _ = writeln!(vga, "ERROR: PIT rejected an invalid frequency.");
         halt();
     }
     if let Err(error) = timer::initialize(DEFAULT_FREQUENCY_HZ) {
+        debug::log(
+            Level::Error,
+            format_args!("PIT initialization failed: {:?}", error),
+        );
         vga.set_color(Color::White, Color::Red);
         let _ = writeln!(vga, "ERROR: PIT initialization failed: {:?}", error);
         halt();
     }
     if timer::initialize(DEFAULT_FREQUENCY_HZ) != Err(TimerError::AlreadyInitialized) {
+        debug::log(
+            Level::Error,
+            format_args!("PIT accepted duplicate initialization"),
+        );
         vga.set_color(Color::White, Color::Red);
         let _ = writeln!(vga, "ERROR: PIT allowed duplicate initialization.");
         halt();
@@ -74,6 +106,7 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
     let _ = writeln!(vga, "IDT loaded. PIC remapped. Keyboard enabled.");
     let _ = writeln!(vga, "PIT timer configured at {} Hz.", DEFAULT_FREQUENCY_HZ);
     let _ = writeln!(vga, "Caps Lock and Shift modifiers are supported.");
+    let _ = writeln!(vga, "PageUp/PageDown scroll console history.");
     let _ = writeln!(vga);
     vga.set_color(Color::White, Color::Black);
     let _ = write!(vga, "> ");
@@ -88,8 +121,12 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
     }
 
     timer::wait_until_ticks(3);
+    debug::log(
+        Level::Info,
+        format_args!("PIT timer self-test passed with {} ticks", timer::ticks()),
+    );
     let mut timer_status = VgaWriter::at(24, 0, ColorCode::new(Color::LightGreen, Color::Black));
-    let _ = writeln!(
+    let _ = write!(
         timer_status,
         "Timer self-test passed ({} ticks).",
         timer::ticks()
@@ -108,6 +145,8 @@ fn halt() -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    unsafe { asm!("cli", options(nomem, nostack)) };
+    debug::log(Level::Panic, format_args!("{}", info));
     let mut vga = VgaWriter::at(24, 0, ColorCode::new(Color::White, Color::Red));
     let _ = write!(vga, "KERNEL PANIC: {}", info);
     halt();

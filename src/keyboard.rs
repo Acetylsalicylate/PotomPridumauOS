@@ -1,10 +1,11 @@
 use crate::io::inb;
 use crate::pic;
-use crate::vga::VgaWriter;
+use crate::vga::{VGA_HEIGHT, VgaWriter};
 
 static mut LEFT_SHIFT: bool = false;
 static mut RIGHT_SHIFT: bool = false;
 static mut CAPS_LOCK: bool = false;
+static mut EXTENDED_SCANCODE: bool = false;
 
 const SCANCODE_TO_ASCII: [u8; 128] = {
     let mut table = [0u8; 128];
@@ -107,6 +108,30 @@ pub unsafe fn set_vga(vga: VgaWriter) {
 #[unsafe(no_mangle)]
 pub extern "C" fn keyboard_handler_inner() {
     let scancode = unsafe { inb(0x60) };
+    if scancode == 0xE0 {
+        unsafe { EXTENDED_SCANCODE = true };
+        unsafe { pic::eoi(1) }
+        return;
+    }
+
+    let extended = unsafe {
+        let extended = EXTENDED_SCANCODE;
+        EXTENDED_SCANCODE = false;
+        extended
+    };
+    if extended {
+        if scancode & 0x80 == 0 {
+            let vga = unsafe { GLOBAL_VGA.get() };
+            match scancode {
+                0x49 => vga.scroll_history_up(VGA_HEIGHT - 1),
+                0x51 => vga.scroll_history_down(VGA_HEIGHT - 1),
+                _ => {}
+            }
+        }
+        unsafe { pic::eoi(1) }
+        return;
+    }
+
     if scancode & 0x80 != 0 {
         match scancode & 0x7F {
             0x2A => unsafe { LEFT_SHIFT = false },

@@ -1,7 +1,8 @@
 use core::arch::asm;
 use core::fmt::Write;
 
-use crate::vga::{Color, ColorCode, VgaWriter, VGA_BUFFER, VGA_WIDTH};
+use crate::debug::{self, Level};
+use crate::vga::{Color, ColorCode, EmergencyWriter};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -63,20 +64,7 @@ unsafe fn idt_load() {
 }
 
 unsafe extern "C" {
-    fn isr_stub_0();
-    fn isr_stub_1();
-    fn isr_stub_2();
-    fn isr_stub_3();
-    fn isr_stub_4();
-    fn isr_stub_5();
-    fn isr_stub_6();
-    fn isr_stub_7();
-    fn isr_stub_8();
-    fn isr_stub_10();
-    fn isr_stub_11();
-    fn isr_stub_12();
-    fn isr_stub_13();
-    fn isr_stub_14();
+    static exception_stub_table: [usize; 32];
     fn keyboard_isr_stub();
     fn timer_isr_stub();
     fn default_irq_stub();
@@ -92,20 +80,9 @@ pub unsafe fn init() {
             IDT.0[i].set_handler(default_irq_stub as *const () as usize);
         }
 
-        IDT.0[0].set_handler(isr_stub_0 as *const () as usize);
-        IDT.0[1].set_handler(isr_stub_1 as *const () as usize);
-        IDT.0[2].set_handler(isr_stub_2 as *const () as usize);
-        IDT.0[3].set_handler(isr_stub_3 as *const () as usize);
-        IDT.0[4].set_handler(isr_stub_4 as *const () as usize);
-        IDT.0[5].set_handler(isr_stub_5 as *const () as usize);
-        IDT.0[6].set_handler(isr_stub_6 as *const () as usize);
-        IDT.0[7].set_handler(isr_stub_7 as *const () as usize);
-        IDT.0[8].set_handler(isr_stub_8 as *const () as usize);
-        IDT.0[10].set_handler(isr_stub_10 as *const () as usize);
-        IDT.0[11].set_handler(isr_stub_11 as *const () as usize);
-        IDT.0[12].set_handler(isr_stub_12 as *const () as usize);
-        IDT.0[13].set_handler(isr_stub_13 as *const () as usize);
-        IDT.0[14].set_handler(isr_stub_14 as *const () as usize);
+        for vector in 0..32 {
+            IDT.0[vector].set_handler(exception_stub_table[vector]);
+        }
         IDT.0[33].set_handler(keyboard_isr_stub as *const () as usize);
         IDT.0[32].set_handler(timer_isr_stub as *const () as usize);
 
@@ -114,23 +91,59 @@ pub unsafe fn init() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn exception_handler_inner(vector: u64) {
-    let mut vga = VgaWriter::at(
-        0,
-        0,
-        ColorCode::new(Color::White, Color::Red),
+pub extern "C" fn exception_handler_inner(
+    vector: u64,
+    error_code: u64,
+    instruction_pointer: u64,
+    code_segment: u64,
+    flags: u64,
+) -> ! {
+    unsafe { asm!("cli", options(nomem, nostack)) };
+    let fault_address = if vector == 14 { read_cr2() } else { 0 };
+    debug::log(
+        Level::Exception,
+        format_args!(
+            "vector={} error=0x{:016X} rip=0x{:016X} cs=0x{:04X} rflags=0x{:016X}",
+            vector, error_code, instruction_pointer, code_segment, flags
+        ),
     );
-    for i in 0..VGA_WIDTH {
-        unsafe {
-            VGA_BUFFER
-                .add(i)
-                .write_volatile(((Color::Red as u16) << 12) | b' ' as u16);
-        }
+    if vector == 14 {
+        debug::log(
+            Level::Exception,
+            format_args!(
+                "page fault at 0x{:016X}: present={} write={} user={} reserved={} instruction={}",
+                fault_address,
+                error_code & 1 != 0,
+                error_code & 2 != 0,
+                error_code & 4 != 0,
+                error_code & 8 != 0,
+                error_code & 16 != 0
+            ),
+        );
     }
-    let _ = write!(vga, " EXCEPTION #{} - SYSTEM HALTED ", vector);
+
+    let mut vga = EmergencyWriter::new(ColorCode::new(Color::White, Color::Red));
+    let _ = writeln!(vga, "FATAL EXCEPTION #{} - SYSTEM HALTED", vector);
+    let _ = writeln!(
+        vga,
+        "ERROR=0x{:016X} RIP=0x{:016X}",
+        error_code, instruction_pointer
+    );
+    let _ = writeln!(vga, "CS=0x{:04X} RFLAGS=0x{:016X}", code_segment, flags);
+    if vector == 14 {
+        let _ = writeln!(vga, "PAGE FAULT ADDRESS=0x{:016X}", fault_address);
+    }
     loop {
         unsafe {
             asm!("cli; hlt", options(nomem, nostack));
         }
     }
+}
+
+fn read_cr2() -> u64 {
+    let value: u64;
+    unsafe {
+        asm!("mov {}, cr2", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
 }
