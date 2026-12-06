@@ -6,7 +6,8 @@ x86_64 architecture. The name is temporary.
 At the moment, the kernel is loaded by GRUB2 into 64-bit Long Mode, initializes
 the text-mode VGA driver, PIC controllers, and the IDT, and supports keyboard
 input. During startup it also validates and parses the Multiboot2 boot
-information and displays the memory map.
+information, initializes physical and virtual memory management, and displays
+the memory map.
 
 ## Features
 
@@ -23,6 +24,10 @@ information and displays the memory map.
 - Multiboot2 boot-information validation and tag parsing;
 - memory-map reporting with low-memory, kernel, and boot-information
   reservations;
+- a buddy-based physical frame allocator (PMM) for physical memory below 4 GiB;
+- four-level x86_64 virtual memory management (VMM), including 4 KiB mappings;
+- a preemptive MLFQ-style kernel task scheduler with CPU affinity and SMP
+  scheduling support;
 - basic implementations of `memcpy`, `memmove`, `memset`, `memcmp`, and `bcmp`.
 
 ## Project Structure
@@ -40,7 +45,12 @@ information and displays the memory map.
 - `src/pic.rs` — PIC configuration and control;
 - `src/idt.rs` — interrupt descriptor table and handlers;
 - `src/keyboard.rs` — keyboard scancode handling;
-- `src/mem.rs` — basic memory utility functions.
+- `src/mem.rs` — physical frame allocator and memory utility functions;
+- `src/vm.rs` — virtual memory manager;
+- `src/heap.rs` — global kernel heap allocator;
+- `src/scheduler.rs` — MLFQ-style kernel task scheduler;
+- `src/smp.rs` — ACPI/APIC processor discovery and startup;
+- `src/timer.rs` — PIT timer and scheduling interrupt handlers.
 
 ## Multiboot2 Memory Map
 
@@ -58,8 +68,19 @@ the reservation boundaries and does not label those parts as available:
 - the Multiboot2 information structure — its bootloader-provided address and
   total size.
 
-These labels describe the startup memory map; they do not yet implement a
-physical memory allocator.
+These reservations are applied by the physical memory manager so firmware
+memory, the kernel image, and Multiboot2 information are not allocated as
+available frames.
+
+## Memory Management and Scheduling
+
+The kernel includes a buddy-based physical frame allocator, an x86_64 virtual
+memory manager, and a preemptive kernel task scheduler. See the component
+documentation for APIs, initialization order, and current limitations:
+
+- [Physical Memory Manager](docs/pmm.md);
+- [Virtual Memory Manager](docs/vmm.md);
+- [Kernel Task Scheduler](docs/scheduler.md).
 
 ## Requirements
 
@@ -112,7 +133,8 @@ make run
 ```
 
 This command builds the ISO image first and then starts it as a bootable CD-ROM
-in QEMU.
+in QEMU with four virtual CPUs (`-smp 4`). Adjust the `-smp` option in the
+`Makefile` to change the number of virtual CPUs.
 
 ## Cleaning
 
