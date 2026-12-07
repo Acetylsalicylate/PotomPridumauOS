@@ -1,6 +1,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::{self, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn main() {
     let mut values: Vec<_> = (1..=5).map(|value| value * value).collect();
@@ -33,4 +33,31 @@ fn main() {
         .find(|elapsed| !elapsed.is_zero())
         .expect("PIT clock did not advance");
     println!("std: monotonic clock advanced by {elapsed:?}");
+
+    let arguments: Vec<_> = std::env::args().collect();
+    println!("std: argv={arguments:?}");
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    println!("std: Unix time={}", now.as_secs());
+    let offset = Duration::new(1, 250);
+    assert_eq!(
+        (UNIX_EPOCH - offset)
+            .duration_since(UNIX_EPOCH)
+            .unwrap_err()
+            .duration(),
+        offset
+    );
+
+    if arguments.iter().any(|argument| argument == "--read") {
+        let stdin = io::stdin();
+        let mut line = String::new();
+        println!("std: reading COM1 (Ctrl+D to finish)");
+        loop {
+            line.clear();
+            if stdin.read_line(&mut line).unwrap() == 0 {
+                break;
+            }
+            println!("std: stdin={line:?}");
+        }
+    }
 }

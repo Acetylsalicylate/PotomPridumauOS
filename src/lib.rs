@@ -14,6 +14,7 @@ mod keyboard;
 pub mod mem;
 mod multiboot2;
 mod pic;
+mod rtc;
 pub mod scheduler;
 mod serial;
 mod smp;

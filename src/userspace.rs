@@ -2,13 +2,16 @@ use core::arch::{asm, x86_64::__cpuid};
 use core::slice;
 
 use crate::debug::{self, Level};
-use crate::serial::SerialWriter;
+use crate::multiboot2::{MultibootInfo, tag_as_str};
+use crate::serial::{self, SerialWriter};
 use crate::vm::{self, PAGE_SIZE, USER_BASE, USER_END, UserSpace, VirtualMemoryError};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 const STACK_START: u64 = USER_END - 4 * PAGE;
-const IMAGE_END: u64 = STACK_START - PAGE; // Leave a guard page below the stack.
-const MAX_WRITE: u64 = 4096;
+const ARGV_PAGE: u64 = STACK_START - 2 * PAGE; // Guard page between argv and stack.
+const MAX_ARGS: usize = 64;
+const POINTER_BYTES: usize = size_of::<u64>();
+const MAX_IO: u64 = 4096;
 const FAULT_STATUS: i64 = -1;
 
 unsafe extern "C" {
@@ -19,11 +22,11 @@ unsafe extern "C" {
     static std_elf_start: u8;
     static std_elf_end: u8;
     fn user_tss_init();
-    fn user_enter(entry: u64, stack: u64, root: u64) -> i64;
+    fn user_enter(entry: u64, stack: u64, root: u64, argc: usize, argv: u64) -> i64;
     fn user_leave(status: i64) -> !;
 }
 
-pub(crate) fn boot_examples() {
+pub(crate) fn boot_examples(multiboot_info_addr: usize) {
     if __cpuid(0x80000000).eax < 0x80000001 || __cpuid(0x80000001).edx & (1 << 20) == 0 {
         debug::log(Level::Warn, format_args!("userspace examples require NX"));
         return;
@@ -47,15 +50,26 @@ pub(crate) fn boot_examples() {
     let builtin_status = (|| {
         let space = UserSpace::new()?;
         space.map(USER_BASE, builtin, false, true)?;
-        run(&space, USER_BASE)
+        run(&space, USER_BASE, 0, 0)
     })();
     report("built-in", builtin_status.map_err(ElfError::from));
 
     let elf = unsafe { linked_bytes(&raw const user_elf_start, &raw const user_elf_end) };
-    run_elf("ELF", elf);
+    run_elf("ELF", elf, "hello", core::iter::empty());
 
     let std_elf = unsafe { linked_bytes(&raw const std_elf_start, &raw const std_elf_end) };
-    run_elf("std ELF", std_elf);
+    let info = unsafe { MultibootInfo::try_from_addr(multiboot_info_addr) }
+        .expect("boot information has already been validated");
+    let command_line = info
+        .tags()
+        .find(|tag| tag.typ == 1)
+        .and_then(tag_as_str)
+        .unwrap_or("");
+    let arguments = command_line
+        .split_ascii_whitespace()
+        .skip_while(|&word| word != "--")
+        .skip(1);
+    run_elf("std ELF", std_elf, "std-demo", arguments);
     assert_eq!(
         crate::mem::free_frame_count(),
         Ok(free_frames),
@@ -67,18 +81,45 @@ unsafe fn linked_bytes(start: *const u8, end: *const u8) -> &'static [u8] {
     unsafe { slice::from_raw_parts(start, end.addr() - start.addr()) }
 }
 
-fn run(space: &UserSpace, entry: u64) -> Result<i64, VirtualMemoryError> {
+fn run(space: &UserSpace, entry: u64, argc: usize, argv: u64) -> Result<i64, VirtualMemoryError> {
     for address in (STACK_START..USER_END).step_by(PAGE_SIZE) {
         space.map(address, &[], true, false)?;
     }
     // Match SysV function-entry alignment, with a zero return address.
-    Ok(unsafe { user_enter(entry, USER_END - 8, space.root()) })
+    Ok(unsafe { user_enter(entry, USER_END - 8, space.root(), argc, argv) })
 }
 
-fn run_elf(label: &str, elf: &[u8]) {
-    let result =
-        load_elf(elf).and_then(|(space, entry)| run(&space, entry).map_err(ElfError::from));
+fn run_elf<'a>(label: &str, elf: &[u8], name: &'a str, arguments: impl Iterator<Item = &'a str>) {
+    let result = (|| {
+        let (space, entry) = load_elf(elf)?;
+        let argc = map_arguments(&space, core::iter::once(name).chain(arguments))?;
+        Ok(run(&space, entry, argc, ARGV_PAGE)?)
+    })();
     report(label, result);
+}
+
+fn map_arguments<'a>(
+    space: &UserSpace,
+    arguments: impl Iterator<Item = &'a str>,
+) -> Result<usize, ElfError> {
+    // Start with a zeroed pointer table so argv[argc] is a null pointer.
+    let mut page = [0; PAGE_SIZE];
+    let mut next_string = (MAX_ARGS + 1) * POINTER_BYTES;
+    let mut argc = 0;
+    for argument in arguments {
+        let bytes = argument.as_bytes();
+        if argc == MAX_ARGS || bytes.len() >= PAGE_SIZE - next_string {
+            return Err(ElfError::TooManyArguments);
+        }
+        let pointer = ARGV_PAGE + next_string as u64;
+        let slot = argc * POINTER_BYTES;
+        page[slot..slot + POINTER_BYTES].copy_from_slice(&pointer.to_le_bytes());
+        page[next_string..next_string + bytes.len()].copy_from_slice(bytes);
+        next_string += bytes.len() + 1;
+        argc += 1;
+    }
+    space.map(ARGV_PAGE, &page, false, false)?;
+    Ok(argc)
 }
 
 fn report(label: &str, status: Result<i64, ElfError>) {
@@ -113,18 +154,20 @@ extern "C" fn user_syscall(frame: &mut SyscallFrame) {
         0 => write(frame.rdi, frame.rsi) as u64,
         1 => unsafe { user_leave(i64::from(frame.rdi as i32)) },
         2 => crate::timer::elapsed_nanos(),
+        3 => read(frame.rdi, frame.rsi) as u64,
+        4 => crate::rtc::unix_seconds().map_or((-5i64) as u64, |seconds| seconds),
         _ => (-38i64) as u64,
     };
 }
 
 fn write(address: u64, length: u64) -> i64 {
-    if length > MAX_WRITE {
+    if length > MAX_IO {
         return -22;
     }
     if length == 0 {
         return 0;
     }
-    if !vm::user_readable(address, length) {
+    if !vm::user_buffer(address, length, false) {
         return -14;
     }
     let bytes = unsafe { slice::from_raw_parts(address as *const u8, length as usize) };
@@ -138,8 +181,31 @@ fn write(address: u64, length: u64) -> i64 {
     length as i64
 }
 
+fn read(address: u64, length: u64) -> i64 {
+    if length > MAX_IO {
+        return -22;
+    }
+    if length == 0 {
+        return 0;
+    }
+    if !vm::user_buffer(address, length, true) {
+        return -14;
+    }
+    let bytes = unsafe { slice::from_raw_parts_mut(address as *mut u8, length as usize) };
+    let mut count = 0;
+    for destination in bytes {
+        let Some(byte) = serial::try_read_byte() else {
+            break;
+        };
+        *destination = byte;
+        count += 1;
+    }
+    if count == 0 { -11 } else { count }
+}
+
 enum ElfError {
     InvalidImage,
+    TooManyArguments,
     UnsupportedImage,
     Memory(VirtualMemoryError),
 }
@@ -153,6 +219,9 @@ impl From<VirtualMemoryError> for ElfError {
 impl core::fmt::Display for ElfError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::TooManyArguments => {
+                formatter.write_str("argument list exceeds one page or 64 entries")
+            }
             Self::InvalidImage => formatter.write_str("invalid ELF image"),
             Self::UnsupportedImage => formatter.write_str("unsupported ELF image"),
             Self::Memory(error) => write!(formatter, "{error:?}"),
@@ -216,7 +285,7 @@ fn load_elf(bytes: &[u8]) -> Result<(UserSpace, u64), ElfError> {
             || start % PAGE != 0
             || offset % PAGE_SIZE != 0
             || start < USER_BASE
-            || end > IMAGE_END
+            || end > ARGV_PAGE
             || file_size as u64 > memory_size
         {
             return Err(ElfError::UnsupportedImage);

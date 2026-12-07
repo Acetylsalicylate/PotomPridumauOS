@@ -22,6 +22,20 @@ pub extern "Rust" fn user_main() -> i32 {
         return 1;
     }
 
+    // Reading COM1 must never write into an executable, read-only user page.
+    let readonly_read: i64;
+    unsafe {
+        core::arch::asm!(
+            "int 0x80",
+            inlateout("rax") 3u64 => readonly_read,
+            in("rdi") user_main as *const () as u64,
+            in("rsi") 1u64,
+        );
+    }
+    if readonly_read != -14 {
+        return 1;
+    }
+
     let mut numbers = vec![11, 12];
     numbers.extend(13..=14);
     let Some(errno) = numbers.pop() else { return 1 };

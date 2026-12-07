@@ -5,6 +5,7 @@ use crate::io::{inb, outb};
 
 const COM1: u16 = 0x3F8;
 const LINE_STATUS: u16 = COM1 + 5;
+const RECEIVE_READY: u8 = 1;
 const TRANSMIT_EMPTY: u8 = 1 << 5;
 const POLL_LIMIT: usize = 100_000;
 
@@ -17,6 +18,15 @@ pub fn initialize() {
         outb(COM1 + 3, 0x03);
         outb(COM1 + 2, 0xC7);
         outb(COM1 + 4, 0x0B);
+    }
+}
+
+pub(crate) fn try_read_byte() -> Option<u8> {
+    unsafe {
+        if inb(LINE_STATUS) & RECEIVE_READY == 0 {
+            return None;
+        }
+        Some(inb(COM1))
     }
 }
 

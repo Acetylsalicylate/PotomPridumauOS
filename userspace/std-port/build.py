@@ -41,12 +41,18 @@ def configure_std(library):
                before="pub fn exit(code: i32) -> ! {\n    cfg_select! {")
     add_branch(std / "time/mod.rs", '''    target_os = "potompridumau" => {
         mod potompridumau;
-        #[expect(unused)]
-        mod unsupported;
-        mod imp {
-            pub use super::potompridumau::Instant;
-            pub use super::unsupported::{SystemTime, UNIX_EPOCH};
-        }
+        use potompridumau as imp;
+    }''')
+    args = std / "args/mod.rs"
+    original = args.read_text()
+    marker = '#[cfg(any(\n'
+    if original.count(marker) != 1:
+        raise SystemExit(f"unsupported Rust args source layout in {args}")
+    args.write_text(original.replace(marker, f'{marker}    target_os = "potompridumau",\n'))
+    add_branch(args, '''    target_os = "potompridumau" => {
+        mod potompridumau;
+        pub use potompridumau::{args, Args};
+        pub(crate) use potompridumau::init;
     }''')
     add_branch(std / "io/error/mod.rs", '''    target_os = "potompridumau" => {
         mod potompridumau;
@@ -72,6 +78,7 @@ def configure_std(library):
         (PORT / "alloc.rs", std / "alloc/potompridumau.rs"),
         (PORT / "stdio.rs", std / "stdio/potompridumau.rs"),
         (PORT / "time.rs", std / "time/potompridumau.rs"),
+        (PORT / "args.rs", std / "args/potompridumau.rs"),
         (PORT / "io_error.rs", std / "io/error/potompridumau.rs"),
         (PORT / "pal.rs", pal / "mod.rs"),
         (USERSPACE / "src/abi.rs", pal / "abi.rs"),

@@ -171,7 +171,10 @@ exit status. The ABI uses `int 0x80` with the call number in RAX and
 arguments in RDI and RSI. Call 0 writes up to 4096 bytes to COM1 and
 returns the byte count or a negative error in RAX. Call 1 exits.
 Call 2 returns monotonic nanoseconds since PIT startup at timer-tick
-resolution. The programs require an NX-capable CPU.
+resolution. Call 3 reads up to 4096 bytes from COM1 into a writable user
+buffer and returns `-11` if there is no input yet. Call 4 returns Unix
+seconds from the RTC or a negative device error. The programs require
+an NX-capable CPU.
 
 Both Rust executables reserve a 512 KiB heap in their writable,
 non-executable ELF segment. The loader zeroes it and reclaims it on
@@ -179,11 +182,19 @@ exit. Both runtimes use the same allocator, which honors alignment,
 reuses freed space, and reports exhaustion to fallible allocation APIs.
 
 The `std` port supports ordinary Rust `fn main()`, allocation through
-`std::alloc::System`, stdout and stderr on COM1, process exit, and
-`std::time::Instant`. Stdin returns EOF. The port is single-threaded and
-has no filesystem, networking, wall clock, or OS entropy. Those APIs
-use Rust's unsupported-platform implementations. Panics abort the
-user program without unwinding.
+`std::alloc::System`, process exit, all three standard streams on COM1,
+and `std::env::args`. GRUB kernel arguments after the first `--` are
+split on ASCII whitespace and passed to `std-demo`. The executable name
+comes first, with up to 63 additional arguments in one read-only page.
+For example, `multiboot2 /boot/kernel.elf -- demo 42` supplies
+`["std-demo", "demo", "42"]`.
+
+`std::time::Instant` uses the PIT. `SystemTime::now()` reads the PC CMOS
+RTC as UTC with one-second resolution and interprets two-digit years
+as 2000–2099. Use a UTC hardware clock (QEMU's default). The port is
+single-threaded, and filesystem, network, and OS entropy use Rust's
+unsupported-platform implementations. Panics abort the user program
+without unwinding.
 
 The port lives in `userspace/std-port/`. It builds upstream Rust
 `std` for the custom target using a source overlay under `build/`
@@ -204,3 +215,9 @@ Expect `scheduler self-test passed`, both `Hello from userspace` messages,
 the `std` demo output, three exit statuses of 0, and
 `kernel resumed after userspace examples`.
 The kernel remains running after the checks.
+
+For interactive input, run the same QEMU command with the display
+enabled by removing `-display none`. Select **PotomPridumauOS (COM1 input
+demo)** in the GRUB window, then type into the terminal attached to
+`-serial stdio`. The demo reads and prints lines until the serial stream
+receives Ctrl+D. COM1 accepts LF, CR, and CRLF line endings.

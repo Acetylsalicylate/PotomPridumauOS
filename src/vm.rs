@@ -550,8 +550,9 @@ impl Drop for UserSpace {
     }
 }
 
-/// Check every page touched by a bounded read from the active user image.
-pub(crate) fn user_readable(address: u64, length: u64) -> bool {
+/// Check effective permissions on every page of a buffer in the active user image.
+pub(crate) fn user_buffer(address: u64, length: u64, write: bool) -> bool {
+    let required = PRESENT | USER | if write { WRITABLE } else { 0 };
     let Some(end) = address.checked_add(length) else {
         return false;
     };
@@ -568,7 +569,7 @@ pub(crate) fn user_readable(address: u64, length: u64) -> bool {
             let Ok(entry) = read_entry(table, index) else {
                 return false;
             };
-            if entry & (PRESENT | USER) != PRESENT | USER || level < 3 && entry & HUGE_PAGE != 0 {
+            if entry & required != required || level < 3 && entry & HUGE_PAGE != 0 {
                 return false;
             }
             table = entry & PAGE_TABLE_ADDRESS_MASK;

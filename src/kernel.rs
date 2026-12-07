@@ -164,7 +164,7 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
     );
 
     check_scheduler();
-    crate::userspace::boot_examples();
+    crate::userspace::boot_examples(multiboot_info_addr);
     debug::log(
         Level::Info,
         format_args!("kernel resumed after userspace examples"),

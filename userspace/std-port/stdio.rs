@@ -1,18 +1,57 @@
 use crate::io::{self, Read, Write};
 
-pub struct Stdin;
+pub struct Stdin {
+    after_cr: bool,
+    eof: bool,
+}
 pub struct Stdout;
 pub type Stderr = Stdout;
 
 impl Stdin {
     pub const fn new() -> Self {
-        Self
+        Self {
+            after_cr: false,
+            eof: false,
+        }
     }
 }
 
 impl Read for Stdin {
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-        Ok(0)
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.eof || buffer.is_empty() {
+            return Ok(0);
+        }
+        let length = buffer.len().min(4096);
+        loop {
+            let count =
+                crate::sys::pal::abi::syscall(3, buffer.as_mut_ptr().addr() as u64, length as u64)
+                    as i64;
+            if count == -11 {
+                // Poll in ring 3 so hardware interrupts remain enabled.
+                core::hint::spin_loop();
+                continue;
+            }
+            if count < 0 {
+                return Err(io::Error::from_raw_os_error(-count as i32));
+            }
+            let mut written = 0;
+            for index in 0..count as usize {
+                let byte = buffer[index];
+                if byte == 4 {
+                    self.eof = true;
+                    break;
+                }
+                let skip = self.after_cr && byte == b'\n';
+                self.after_cr = byte == b'\r';
+                if !skip {
+                    buffer[written] = if self.after_cr { b'\n' } else { byte };
+                    written += 1;
+                }
+            }
+            if written != 0 || self.eof {
+                return Ok(written);
+            }
+        }
     }
 }
 
@@ -33,7 +72,7 @@ impl Write for Stdout {
     }
 }
 
-pub const STDIN_BUF_SIZE: usize = 0;
+pub const STDIN_BUF_SIZE: usize = 4096;
 
 pub fn is_ebadf(_: &io::Error) -> bool {
     false

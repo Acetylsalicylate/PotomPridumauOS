@@ -506,7 +506,7 @@ user_tss_init:
     ret
 
 global user_enter
-user_enter:                         ; entry, user RSP, user CR3
+user_enter:                         ; entry, user RSP, user CR3, argc, argv
     pushfq
     cli
     push rbx
@@ -526,12 +526,12 @@ user_enter:                         ; entry, user RSP, user CR3
     push 0x202
     push 0x1B
     push rdi
+    mov rdi, rcx
+    mov rsi, r8
     xor eax, eax
     xor ebx, ebx
     xor ecx, ecx
     xor edx, edx
-    xor esi, esi
-    xor edi, edi
     xor ebp, ebp
     xor r8d, r8d
     xor r9d, r9d
