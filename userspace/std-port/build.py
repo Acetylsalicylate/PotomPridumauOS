@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Prepare a private Rust source overlay and build the userspace std demo."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+PORT = Path(__file__).resolve().parent
+USERSPACE = PORT.parent
+
+
+def add_branch(path, branch, before="cfg_select! {"):
+    source = path.read_text()
+    if source.count(before) < 1:
+        raise SystemExit(f"unsupported Rust source layout in {path}")
+    path.write_text(source.replace(before, f'{before}\n{branch}', 1))
+
+
+def configure_std(library):
+    std = library / "std/src/sys"
+    add_branch(std / "alloc/mod.rs", '''    target_os = "potompridumau" => {
+        mod potompridumau;
+        use potompridumau as imp;
+    }''')
+    add_branch(std / "stdio/mod.rs", '''    target_os = "potompridumau" => {
+        mod potompridumau;
+        pub use potompridumau::*;
+    }''')
+    add_branch(std / "pal/mod.rs", '''    target_os = "potompridumau" => {
+        mod unsupported;
+        mod potompridumau;
+        pub use potompridumau::*;
+        pub(crate) use potompridumau::{abi, heap};
+    }''')
+    add_branch(std / "exit.rs", '''        target_os = "potompridumau" => crate::sys::pal::abi::exit(code),''',
+               before="pub fn exit(code: i32) -> ! {\n    cfg_select! {")
+    add_branch(std / "time/mod.rs", '''    target_os = "potompridumau" => {
+        mod potompridumau;
+        #[expect(unused)]
+        mod unsupported;
+        mod imp {
+            pub use super::potompridumau::Instant;
+            pub use super::unsupported::{SystemTime, UNIX_EPOCH};
+        }
+    }''')
+    add_branch(std / "io/error/mod.rs", '''    target_os = "potompridumau" => {
+        mod potompridumau;
+        pub use potompridumau::*;
+    }''')
+    random = std / "random/mod.rs"
+    upstream = random.read_text()
+    marker = '    target_os = "l4re",'
+    if upstream.count(marker) != 2:
+        raise SystemExit(f"unsupported Rust random source layout in {random}")
+    random.write_text(upstream.replace(marker, f'{marker}\n    target_os = "potompridumau",'))
+
+    tls = std / "thread_local/mod.rs"
+    source = tls.read_text()
+    marker = '        target_os = "vexos",'
+    if source.count(marker) != 2:
+        raise SystemExit(f"unsupported Rust TLS source layout in {tls}")
+    tls.write_text(source.replace(marker, f'{marker}\n        target_os = "potompridumau",'))
+
+    pal = std / "pal/potompridumau"
+    pal.mkdir()
+    for source, destination in [
+        (PORT / "alloc.rs", std / "alloc/potompridumau.rs"),
+        (PORT / "stdio.rs", std / "stdio/potompridumau.rs"),
+        (PORT / "time.rs", std / "time/potompridumau.rs"),
+        (PORT / "io_error.rs", std / "io/error/potompridumau.rs"),
+        (PORT / "pal.rs", pal / "mod.rs"),
+        (USERSPACE / "src/abi.rs", pal / "abi.rs"),
+        (USERSPACE / "src/heap.rs", pal / "heap.rs"),
+    ]:
+        shutil.copyfile(source, destination)
+
+
+def main():
+    output = Path(sys.argv[1]).resolve()
+    work = output.parent / "std-port"
+    sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+    upstream = sysroot / "lib/rustlib/src/rust/library"
+    if not (upstream / "vendor").is_dir():
+        raise SystemExit("install the matching rust-src component with its vendored dependencies")
+
+    inputs = [*sorted(PORT.glob("*.rs")), *sorted(PORT.glob("*.json")), Path(__file__),
+              USERSPACE / "src/heap.rs", USERSPACE / "src/abi.rs", USERSPACE / "linker.ld"]
+    fingerprint = hashlib.sha256(subprocess.check_output(["rustc", "-vV"]))
+    fingerprint.update((upstream / "Cargo.lock").read_bytes())
+    for path in inputs:
+        fingerprint.update(hashlib.sha256(path.read_bytes()).digest())
+    revision = fingerprint.hexdigest()
+    source = work / "rust"
+    stamp = source / "revision"
+    if not stamp.exists() or stamp.read_text() != revision:
+        # Prepare the replacement before removing the previous overlay.
+        scratch = work / "rust.new"
+        shutil.rmtree(scratch, ignore_errors=True)
+        shutil.copytree(upstream, scratch / "library")
+        configure_std(scratch / "library")
+        (scratch / "revision").write_text(revision)
+        shutil.rmtree(source, ignore_errors=True)
+        scratch.rename(source)
+
+    # Cargo's build-std source override keeps the installed toolchain untouched.
+    cargo_env = os.environ.copy()
+    cargo_env.update(
+        RUSTC_BOOTSTRAP="1",
+        RUSTC_BOOTSTRAP_SYNTHETIC_TARGET="1",
+        __CARGO_TESTS_ONLY_SRC_ROOT=str(source / "library"),
+        CARGO_ENCODED_RUSTFLAGS=(
+            f"-Cmetadata=potom-{revision}\x1f-Clink-arg=-T{USERSPACE / 'linker.ld'}"
+        ),
+    )
+    target = PORT / "x86_64-potompridumau.json"
+    subprocess.run([
+        "cargo", "build", "--release", "--offline", "--locked",
+        "-Zjson-target-spec", "-Zbuild-std=std,panic_abort",
+        "-Zbuild-std-features=compiler-builtins-mem",
+        "--config", 'source.crates-io.replace-with="rust-src-vendor"',
+        "--config", f"source.rust-src-vendor.directory={json.dumps(str(upstream / 'vendor'))}",
+        "--manifest-path", USERSPACE / "std-demo/Cargo.toml",
+        "--target", target, "--target-dir", work / "target",
+    ], env=cargo_env, check=True)
+    shutil.copyfile(work / "target" / target.stem / "release/std-demo", output)
+
+
+if __name__ == "__main__":
+    main()

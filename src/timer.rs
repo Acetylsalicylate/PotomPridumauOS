@@ -11,6 +11,7 @@ const PIT_CHANNEL_0_PORT: u16 = 0x40;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static TICKS: AtomicU64 = AtomicU64::new(0);
+static DIVISOR: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TimerError {
@@ -39,6 +40,7 @@ pub fn initialize(frequency_hz: u32) -> Result<(), TimerError> {
         outb(PIT_CHANNEL_0_PORT, divisor as u8);
         outb(PIT_CHANNEL_0_PORT, (divisor >> 8) as u8);
     }
+    DIVISOR.store(u64::from(divisor), Ordering::Relaxed);
     INITIALIZED.store(true, Ordering::Release);
     Ok(())
 }
@@ -46,6 +48,13 @@ pub fn initialize(frequency_hz: u32) -> Result<(), TimerError> {
 /// Return the number of PIT interrupts processed since initialization.
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Acquire)
+}
+
+/// Monotonic time since PIT startup, at timer-tick resolution.
+pub fn elapsed_nanos() -> u64 {
+    let interval = u128::from(DIVISOR.load(Ordering::Relaxed));
+    let nanos = u128::from(ticks()) * interval * 1_000_000_000 / u128::from(PIT_INPUT_FREQUENCY_HZ);
+    u64::try_from(nanos).unwrap_or(u64::MAX)
 }
 
 /// Wait with interrupts enabled until at least `target` ticks have elapsed.

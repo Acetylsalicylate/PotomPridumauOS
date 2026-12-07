@@ -481,6 +481,11 @@ user_elf_start:
     incbin "build/hello.elf"
 user_elf_end:
 
+global std_elf_start, std_elf_end
+std_elf_start:
+    incbin "build/std-demo.elf"
+std_elf_end:
+
 section .text
 global user_tss_init
 user_tss_init:

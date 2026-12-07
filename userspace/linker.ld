@@ -15,5 +15,10 @@ SECTIONS
     .rodata ALIGN(4K) : { *(.rodata .rodata.* .lrodata .lrodata.*) } :rodata
     .data ALIGN(4K) : { *(.data .data.* .ldata .ldata.*) *(.got .got.*) } :data
     .bss : { *(.bss .bss.* .lbss .lbss.*) *(COMMON) } :data
+    .heap ALIGN(4K) (NOLOAD) :
+    {
+        __heap_start = .;
+        . += __heap_size;
+    } :data
     /DISCARD/ : { *(.eh_frame*) *(.comment) *(.note*) }
 }

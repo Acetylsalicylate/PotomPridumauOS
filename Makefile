@@ -11,6 +11,7 @@ RUST_LIB  := target/$(TARGET)/release/libPotomPridumauOS.a
 BUILD_DIR := build
 ISO_DIR   := $(BUILD_DIR)/isodir
 USER_ELF  := $(BUILD_DIR)/hello.elf
+STD_ELF   := $(BUILD_DIR)/std-demo.elf
 KERNEL    := $(BUILD_DIR)/kernel.elf
 ISO       := $(BUILD_DIR)/PotomPridumauOS.iso
 
@@ -26,7 +27,11 @@ $(USER_ELF): userspace/Cargo.toml userspace/Cargo.lock userspace/build.rs usersp
 		$(CARGO) build --release --locked --manifest-path userspace/Cargo.toml --target-dir $(BUILD_DIR)/userspace
 	cp $(BUILD_DIR)/userspace/$(TARGET)/release/hello $@
 
-$(BUILD_DIR)/boot.o: boot.asm $(USER_ELF) | $(BUILD_DIR)
+$(STD_ELF): userspace/linker.ld userspace/src/abi.rs userspace/src/heap.rs \
+           $(wildcard userspace/std-port/* userspace/std-demo/Cargo.* userspace/std-demo/src/*.rs) | $(BUILD_DIR)
+	python3 userspace/std-port/build.py $@
+
+$(BUILD_DIR)/boot.o: boot.asm $(USER_ELF) $(STD_ELF) | $(BUILD_DIR)
 	$(AS) $(ASFLAGS) $< -o $@
 
 rust: $(RUST_LIB)

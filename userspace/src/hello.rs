@@ -1,6 +1,9 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::{format, vec, vec::Vec};
 use potom_runtime::println;
 
 #[unsafe(no_mangle)]
@@ -19,10 +22,20 @@ pub extern "Rust" fn user_main() -> i32 {
         return 1;
     }
 
+    let mut numbers = vec![11, 12];
+    numbers.extend(13..=14);
+    let Some(errno) = numbers.pop() else { return 1 };
+    let description = format!("Invalid buffer errno: {errno} ({errno:#x})");
+    drop(numbers);
+
+    let mut exhausted = Vec::<u8>::new();
+    if exhausted.try_reserve_exact(1024 * 1024).is_ok() {
+        return 1;
+    }
+
     let image = "ELF";
     if println!("Hello from userspace ({image})").is_err() {
         return 1;
     }
-    let errno = -invalid_write;
-    i32::from(println!("Invalid buffer errno: {errno} ({errno:#x})").is_err())
+    i32::from(println!("{description}").is_err())
 }

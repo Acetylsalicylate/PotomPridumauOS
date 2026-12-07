@@ -87,7 +87,8 @@ documentation for APIs, initialization order, and current limitations:
 The following tools are required to build the project:
 
 - Rust with the `x86_64-unknown-none` target;
-- Cargo;
+- Cargo and the matching `rust-src` component with vendored dependencies;
+- Python 3 for building the Rust standard-library port;
 - NASM;
 - GNU `ld`;
 - `grub-mkrescue`;
@@ -148,12 +149,13 @@ make clean
 
 The boot sequence checks that two kernel tasks pinned to CPU 0 both make
 progress across timer interrupts, then reclaims their task slots. Next it
-runs two programs synchronously on the bootstrap CPU in ring 3 and
+runs three programs synchronously on the bootstrap CPU in ring 3 and
 reclaims their page tables and frames on return.
 
-The first program is assembled into the kernel. The second is
-`build/hello.elf`, a separately linked static x86_64 ELF built from
-`userspace/` and embedded in the ISO's kernel image. The loader accepts
+The first program is assembled into the kernel. The next two are
+independently linked Rust executables, `build/hello.elf` on `core` and
+`alloc` and `build/std-demo.elf` on the ported Rust `std`. Both ELF
+files are embedded in the ISO's kernel image. The loader accepts
 page-aligned, non-overlapping loadable segments within its fixed user
 window. Each program gets a private address space, an NX stack with a
 guard page, and supervisor-only kernel mappings. A synchronous user
@@ -167,9 +169,29 @@ a hexadecimal value from a function returning `core::fmt::Result`. A program exp
 `extern "Rust" fn user_main() -> i32`. The return value becomes the
 exit status. The ABI uses `int 0x80` with the call number in RAX and
 arguments in RDI and RSI. Call 0 writes up to 4096 bytes to COM1 and
-returns the byte count or a negative error in RAX. Call 1 exits. The
-programs require an NX-capable CPU. This boot path runs one user program
-at a time, with no filesystem, user heap, or user process scheduler.
+returns the byte count or a negative error in RAX. Call 1 exits.
+Call 2 returns monotonic nanoseconds since PIT startup at timer-tick
+resolution. The programs require an NX-capable CPU.
+
+Both Rust executables reserve a 512 KiB heap in their writable,
+non-executable ELF segment. The loader zeroes it and reclaims it on
+exit. Both runtimes use the same allocator, which honors alignment,
+reuses freed space, and reports exhaustion to fallible allocation APIs.
+
+The `std` port supports ordinary Rust `fn main()`, allocation through
+`std::alloc::System`, stdout and stderr on COM1, process exit, and
+`std::time::Instant`. Stdin returns EOF. The port is single-threaded and
+has no filesystem, networking, wall clock, or OS entropy. Those APIs
+use Rust's unsupported-platform implementations. Panics abort the
+user program without unwinding.
+
+The port lives in `userspace/std-port/`. It builds upstream Rust
+`std` for the custom target using a source overlay under `build/`
+and Cargo's unstable `build-std`. The build uses `RUSTC_BOOTSTRAP=1`
+for this invocation and Rust's vendored dependencies so it can run
+offline. It was verified with Rust 1.99.1 and uses internal Rust source
+layout that may change across toolchain versions. The installed
+`rust-src` is left intact.
 
 To see the checks in QEMU:
 
@@ -179,5 +201,6 @@ qemu-system-x86_64 -smp 1 -cdrom build/PotomPridumauOS.iso -display none -serial
 ```
 
 Expect `scheduler self-test passed`, both `Hello from userspace` messages,
-two exit statuses of 0, and `kernel resumed after userspace examples`.
+the `std` demo output, three exit statuses of 0, and
+`kernel resumed after userspace examples`.
 The kernel remains running after the checks.

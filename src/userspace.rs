@@ -16,6 +16,8 @@ unsafe extern "C" {
     static builtin_user_end: u8;
     static user_elf_start: u8;
     static user_elf_end: u8;
+    static std_elf_start: u8;
+    static std_elf_end: u8;
     fn user_tss_init();
     fn user_enter(entry: u64, stack: u64, root: u64) -> i64;
     fn user_leave(status: i64) -> !;
@@ -50,9 +52,10 @@ pub(crate) fn boot_examples() {
     report("built-in", builtin_status.map_err(ElfError::from));
 
     let elf = unsafe { linked_bytes(&raw const user_elf_start, &raw const user_elf_end) };
-    let elf_status =
-        load_elf(elf).and_then(|(space, entry)| run(&space, entry).map_err(ElfError::from));
-    report("ELF", elf_status);
+    run_elf("ELF", elf);
+
+    let std_elf = unsafe { linked_bytes(&raw const std_elf_start, &raw const std_elf_end) };
+    run_elf("std ELF", std_elf);
     assert_eq!(
         crate::mem::free_frame_count(),
         Ok(free_frames),
@@ -70,6 +73,12 @@ fn run(space: &UserSpace, entry: u64) -> Result<i64, VirtualMemoryError> {
     }
     // Match SysV function-entry alignment, with a zero return address.
     Ok(unsafe { user_enter(entry, USER_END - 8, space.root()) })
+}
+
+fn run_elf(label: &str, elf: &[u8]) {
+    let result =
+        load_elf(elf).and_then(|(space, entry)| run(&space, entry).map_err(ElfError::from));
+    report(label, result);
 }
 
 fn report(label: &str, status: Result<i64, ElfError>) {
@@ -103,6 +112,7 @@ extern "C" fn user_syscall(frame: &mut SyscallFrame) {
     frame.rax = match frame.rax {
         0 => write(frame.rdi, frame.rsi) as u64,
         1 => unsafe { user_leave(i64::from(frame.rdi as i32)) },
+        2 => crate::timer::elapsed_nanos(),
         _ => (-38i64) as u64,
     };
 }
