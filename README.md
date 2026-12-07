@@ -1,4 +1,5 @@
 # PotomPridumauOS
+[Русский](README.ru.md)
 
 PotomPridumauOS is an educational operating system written in Rust for the
 x86_64 architecture. The name is temporary.

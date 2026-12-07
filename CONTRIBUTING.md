@@ -1,4 +1,5 @@
 # Contributing to PotomPridumauOS
+[Русский](CONTRIBUTING.ru.md)
 
 Pull requests are welcome! All builds must pass for pull requests that change
 anything beyond documentation. Documentation-only pull requests are exempt
