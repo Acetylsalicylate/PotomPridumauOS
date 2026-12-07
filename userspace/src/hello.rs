@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-use potom_runtime::write;
+use potom_runtime::println;
 
 #[unsafe(no_mangle)]
 pub extern "Rust" fn user_main() -> i32 {
@@ -19,6 +19,10 @@ pub extern "Rust" fn user_main() -> i32 {
         return 1;
     }
 
-    let message = b"Hello from userspace (ELF)\n";
-    i32::from(write(message) != Ok(message.len()))
+    let image = "ELF";
+    if println!("Hello from userspace ({image})").is_err() {
+        return 1;
+    }
+    let errno = -invalid_write;
+    i32::from(println!("Invalid buffer errno: {errno} ({errno:#x})").is_err())
 }

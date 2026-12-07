@@ -160,7 +160,10 @@ guard page, and supervisor-only kernel mappings. A synchronous user
 exception returns control to the boot code with status `-1`.
 
 The `potom-runtime` crate supplies `_start`, `write(&[u8])`, and
-`exit(i32)` for Rust `no_std` programs. A program exports
+`exit(i32)` for Rust `no_std` programs. Its `print!` and `println!`
+macros format without allocating and return `core::fmt::Result`.
+For example, `potom_runtime::println!("value = {value:#x}")?` writes
+a hexadecimal value from a function returning `core::fmt::Result`. A program exports
 `extern "Rust" fn user_main() -> i32`. The return value becomes the
 exit status. The ABI uses `int 0x80` with the call number in RAX and
 arguments in RDI and RSI. Call 0 writes up to 4096 bytes to COM1 and
