@@ -66,7 +66,16 @@ pub extern "C" fn timer_handler_inner(
     TICKS.fetch_add(1, Ordering::Relaxed);
     unsafe { pic::eoi(0) };
     crate::smp::broadcast_schedule_ipi();
-    let context = crate::scheduler::timer_switch(0, saved_stack, fpu_saved);
+    // The synchronous boot program belongs to the BSP's boot context.
+    let code_segment = unsafe { (saved_stack as *const u64).add(16).read() };
+    let context = if code_segment & 3 == 3 {
+        crate::scheduler::SwitchContext {
+            stack: saved_stack,
+            fpu_state: fpu_saved as usize,
+        }
+    } else {
+        crate::scheduler::timer_switch(0, saved_stack, fpu_saved)
+    };
     unsafe { output.write(context) };
 }
 

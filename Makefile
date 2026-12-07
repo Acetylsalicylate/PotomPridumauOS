@@ -10,6 +10,7 @@ TARGET    := x86_64-unknown-none
 RUST_LIB  := target/$(TARGET)/release/libPotomPridumauOS.a
 BUILD_DIR := build
 ISO_DIR   := $(BUILD_DIR)/isodir
+USER_ELF  := $(BUILD_DIR)/hello.elf
 KERNEL    := $(BUILD_DIR)/kernel.elf
 ISO       := $(BUILD_DIR)/PotomPridumauOS.iso
 
@@ -20,13 +21,18 @@ all: $(ISO)
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/boot.o: boot.asm | $(BUILD_DIR)
+$(USER_ELF): userspace/Cargo.toml userspace/Cargo.lock userspace/build.rs userspace/linker.ld .cargo/config.toml Makefile $(wildcard userspace/src/*.rs) | $(BUILD_DIR)
+	RUSTFLAGS="-C relocation-model=static -C code-model=large" \
+		$(CARGO) build --release --locked --manifest-path userspace/Cargo.toml --target-dir $(BUILD_DIR)/userspace
+	cp $(BUILD_DIR)/userspace/$(TARGET)/release/hello $@
+
+$(BUILD_DIR)/boot.o: boot.asm $(USER_ELF) | $(BUILD_DIR)
 	$(AS) $(ASFLAGS) $< -o $@
 
-rust:
-	$(CARGO) build --release
+rust: $(RUST_LIB)
 
-$(RUST_LIB): rust
+$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml $(wildcard src/*.rs)
+	$(CARGO) build --release
 
 $(KERNEL): $(BUILD_DIR)/boot.o $(RUST_LIB) linker.ld
 	$(LD) $(LDFLAGS) $(BUILD_DIR)/boot.o $(RUST_LIB) -o $@

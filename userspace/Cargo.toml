@@ -1,0 +1,11 @@
+[package]
+name = "potom-runtime"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "hello"
+path = "src/hello.rs"
+
+[profile.release]
+panic = "abort"

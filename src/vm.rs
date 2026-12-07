@@ -460,3 +460,120 @@ impl Drop for VmLock {
         }
     }
 }
+
+/// The boot programs own one 2 MiB window in an otherwise shared kernel map.
+pub(crate) const USER_BASE: u64 = 1 << 39;
+pub(crate) const USER_END: u64 = USER_BASE + 2 * 1024 * 1024;
+
+pub(crate) struct UserSpace {
+    tables: [u64; 4],
+}
+
+impl UserSpace {
+    pub(crate) fn new() -> Result<Self, VirtualMemoryError> {
+        let _lock = VmLock::acquire();
+        ensure_initialized()?;
+        let root = read_cr3() & PAGE_TABLE_ADDRESS_MASK;
+        let indexes = page_table_indexes(USER_BASE);
+        if read_entry(root, indexes[0])? & PRESENT != 0 {
+            return Err(VirtualMemoryError::AlreadyMapped);
+        }
+        let mut space = Self { tables: [0; 4] };
+        for table in &mut space.tables {
+            *table = allocate_table_frame()?;
+        }
+        for index in 0..ENTRY_COUNT {
+            write_entry(space.root(), index, read_entry(root, index)? & !USER)?;
+        }
+        for (level, index) in page_table_indexes(USER_BASE)
+            .into_iter()
+            .take(3)
+            .enumerate()
+        {
+            write_entry(
+                space.tables[level],
+                index,
+                space.tables[level + 1] | PRESENT | WRITABLE | USER,
+            )?;
+        }
+        Ok(space)
+    }
+
+    pub(crate) fn root(&self) -> u64 {
+        self.tables[0]
+    }
+
+    pub(crate) fn map(
+        &self,
+        address: u64,
+        contents: &[u8],
+        writable: bool,
+        executable: bool,
+    ) -> Result<(), VirtualMemoryError> {
+        if !(USER_BASE..USER_END).contains(&address) || address & PAGE_MASK != 0 {
+            return Err(VirtualMemoryError::InvalidPageTable);
+        }
+        if contents.len() > PAGE_SIZE || writable && executable {
+            return Err(VirtualMemoryError::InvalidFlags);
+        }
+        let table = self.tables[3];
+        let index = page_table_indexes(address)[3];
+        if read_entry(table, index)? & PRESENT != 0 {
+            return Err(VirtualMemoryError::AlreadyMapped);
+        }
+        let frame = allocate_table_frame()?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(contents.as_ptr(), frame as *mut u8, contents.len())
+        };
+        let flags = PRESENT
+            | USER
+            | if writable { WRITABLE } else { 0 }
+            | if executable { 0 } else { NO_EXECUTE };
+        write_entry(table, index, frame | flags)
+    }
+}
+
+impl Drop for UserSpace {
+    fn drop(&mut self) {
+        let leaf = self.tables[3];
+        if leaf != 0 {
+            for index in 0..ENTRY_COUNT {
+                let entry = read_entry(leaf, index).expect("private leaf table");
+                if entry & PRESENT != 0 {
+                    mem::free_frame(entry & PAGE_TABLE_ADDRESS_MASK).expect("private user frame");
+                }
+            }
+        }
+        for table in self.tables.into_iter().rev().filter(|&table| table != 0) {
+            mem::free_frame(table).expect("private page table frame");
+        }
+    }
+}
+
+/// Check every page touched by a bounded read from the active user image.
+pub(crate) fn user_readable(address: u64, length: u64) -> bool {
+    let Some(end) = address.checked_add(length) else {
+        return false;
+    };
+    if !(USER_BASE..USER_END).contains(&address) || end > USER_END {
+        return false;
+    }
+    if length == 0 {
+        return true;
+    }
+    let mut page = address & !PAGE_MASK;
+    while page < end {
+        let mut table = read_cr3() & PAGE_TABLE_ADDRESS_MASK;
+        for (level, index) in page_table_indexes(page).into_iter().enumerate() {
+            let Ok(entry) = read_entry(table, index) else {
+                return false;
+            };
+            if entry & (PRESENT | USER) != PRESENT | USER || level < 3 && entry & HUGE_PAGE != 0 {
+                return false;
+            }
+            table = entry & PAGE_TABLE_ADDRESS_MASK;
+        }
+        page += PAGE_SIZE as u64;
+    }
+    true
+}

@@ -37,7 +37,7 @@ stack_bottom:
     resb 16384                      ; 16 Kb for stack
 stack_top:
 
-section .rodata
+section .data
 align 8
 gdt64:
     dq 0                                                ; zero descriptor
@@ -45,6 +45,10 @@ gdt64:
     dq (1 << 43) | (1 << 44) | (1 << 47) | (1 << 53)    ; 64-bit code segment
 .data: equ $ - gdt64
     dq (1 << 41) | (1 << 44) | (1 << 47)                ; 64-bit data segment
+    dq 0x00AFFA000000FFFF         ; ring 3 code, selector 0x1B
+    dq 0x00CFF2000000FFFF         ; ring 3 data, selector 0x23
+.tss:
+    dq 0, 0                     ; 64-bit TSS descriptor, selector 0x28
 .pointer:
     dw $ - gdt64 - 1
     dq gdt64
@@ -432,3 +436,151 @@ ap_trampoline_entry:
 ap_trampoline_apic_id:
     dd 0
 ap_trampoline_end:
+
+bits 64
+section .bss
+alignb 16
+user_tss: resb 104
+user_interrupt_stack: resb 16384
+user_interrupt_stack_top:
+saved_kernel_rsp: resq 1
+saved_kernel_cr3: resq 1
+alignb 16
+saved_kernel_fpu: resb 512
+
+section .rodata
+align 16
+initial_user_fpu:
+    dw 0x037F
+    times 22 db 0
+    dd 0x1F80
+    times 484 db 0
+
+global builtin_user_start, builtin_user_end
+builtin_user_start:
+    lea rdi, [rel .message]
+    mov esi, .message_end - .message
+    xor eax, eax
+    int 0x80
+    cmp rax, rsi
+    jne .failed
+    xor edi, edi
+    jmp .exit
+.failed:
+    mov edi, 1
+.exit:
+    mov eax, 1
+    int 0x80
+    ud2
+.message: db "Hello from userspace (built-in)", 10
+.message_end:
+builtin_user_end:
+
+global user_elf_start, user_elf_end
+user_elf_start:
+    incbin "build/hello.elf"
+user_elf_end:
+
+section .text
+global user_tss_init
+user_tss_init:
+    lea rax, [rel user_interrupt_stack_top]
+    mov [rel user_tss + 4], rax     ; RSP0
+    mov word [rel user_tss + 102], 104 ; I/O bitmap lies beyond the TSS limit
+    lea rax, [rel user_tss]
+    mov word [rel gdt64.tss], 103
+    mov word [rel gdt64.tss + 2], ax
+    shr rax, 16
+    mov byte [rel gdt64.tss + 4], al
+    mov byte [rel gdt64.tss + 5], 0x89
+    mov byte [rel gdt64.tss + 7], ah
+    shr rax, 16
+    mov dword [rel gdt64.tss + 8], eax
+    mov ax, 0x28
+    ltr ax
+    ret
+
+global user_enter
+user_enter:                         ; entry, user RSP, user CR3
+    pushfq
+    cli
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov [rel saved_kernel_rsp], rsp
+    mov rax, cr3
+    mov [rel saved_kernel_cr3], rax
+    fxsave64 [rel saved_kernel_fpu]
+    fxrstor64 [rel initial_user_fpu]
+    mov cr3, rdx
+    push 0x23
+    push rsi
+    push 0x202
+    push 0x1B
+    push rdi
+    xor eax, eax
+    xor ebx, ebx
+    xor ecx, ecx
+    xor edx, edx
+    xor esi, esi
+    xor edi, edi
+    xor ebp, ebp
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+    xor r11d, r11d
+    xor r12d, r12d
+    xor r13d, r13d
+    xor r14d, r14d
+    xor r15d, r15d
+    iretq
+
+global user_leave
+user_leave:                         ; return status to the caller of user_enter
+    cli
+    mov rax, [rel saved_kernel_cr3]
+    mov cr3, rax
+    mov rsp, [rel saved_kernel_rsp]
+    fxrstor64 [rel saved_kernel_fpu]
+    mov rax, rdi
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    popfq
+    ret
+
+extern user_syscall
+global user_syscall_stub
+user_syscall_stub:
+    PUSH_EXCEPTION_REGISTERS
+    mov rdi, rsp
+    and rsp, -16
+    sub rsp, 528
+    mov [rsp], rdi
+    fxsave64 [rsp + 16]
+    cld
+    call user_syscall
+    fxrstor64 [rsp + 16]
+    mov rsp, [rsp]
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    iretq

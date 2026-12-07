@@ -1,6 +1,7 @@
 use core::arch::asm;
 use core::fmt::Write;
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::debug::{self, Level};
 use crate::idt;
@@ -162,8 +163,57 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
         timer::ticks()
     );
 
+    check_scheduler();
+    crate::userspace::boot_examples();
+    debug::log(
+        Level::Info,
+        format_args!("kernel resumed after userspace examples"),
+    );
+
     loop {
         unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) }
+    }
+}
+
+static PROBE_A: AtomicU64 = AtomicU64::new(0);
+static PROBE_B: AtomicU64 = AtomicU64::new(0);
+
+fn run_probe(progress: &AtomicU64) -> ! {
+    loop {
+        progress.fetch_add(1, Ordering::Relaxed);
+        unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) };
+    }
+}
+
+fn probe_a() -> ! {
+    run_probe(&PROBE_A)
+}
+
+fn probe_b() -> ! {
+    run_probe(&PROBE_B)
+}
+
+fn check_scheduler() {
+    let a = scheduler::spawn(probe_a, 1).expect("spawn scheduler probe A");
+    let b = scheduler::spawn(probe_b, 1).expect("spawn scheduler probe B");
+    let deadline = timer::ticks() + 100;
+    loop {
+        let a_runs = PROBE_A.load(Ordering::Relaxed);
+        let b_runs = PROBE_B.load(Ordering::Relaxed);
+        if a_runs >= 2 && b_runs >= 2 {
+            scheduler::reclaim_boot_probe(a);
+            scheduler::reclaim_boot_probe(b);
+            debug::log(
+                Level::Info,
+                format_args!("scheduler self-test passed: A={a_runs}, B={b_runs}"),
+            );
+            return;
+        }
+        assert!(
+            timer::ticks() < deadline,
+            "scheduler probes did not make progress"
+        );
+        unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) };
     }
 }
 

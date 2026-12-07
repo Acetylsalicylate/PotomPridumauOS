@@ -143,3 +143,38 @@ Remove build artifacts and the `build/` directory:
 ```sh
 make clean
 ```
+
+## Boot checks and userspace
+
+The boot sequence checks that two kernel tasks pinned to CPU 0 both make
+progress across timer interrupts, then reclaims their task slots. Next it
+runs two programs synchronously on the bootstrap CPU in ring 3 and
+reclaims their page tables and frames on return.
+
+The first program is assembled into the kernel. The second is
+`build/hello.elf`, a separately linked static x86_64 ELF built from
+`userspace/` and embedded in the ISO's kernel image. The loader accepts
+page-aligned, non-overlapping loadable segments within its fixed user
+window. Each program gets a private address space, an NX stack with a
+guard page, and supervisor-only kernel mappings. A synchronous user
+exception returns control to the boot code with status `-1`.
+
+The `potom-runtime` crate supplies `_start`, `write(&[u8])`, and
+`exit(i32)` for Rust `no_std` programs. A program exports
+`extern "Rust" fn user_main() -> i32`. The return value becomes the
+exit status. The ABI uses `int 0x80` with the call number in RAX and
+arguments in RDI and RSI. Call 0 writes up to 4096 bytes to COM1 and
+returns the byte count or a negative error in RAX. Call 1 exits. The
+programs require an NX-capable CPU. This boot path runs one user program
+at a time, with no filesystem, user heap, or user process scheduler.
+
+To see the checks in QEMU:
+
+```sh
+make
+qemu-system-x86_64 -smp 1 -cdrom build/PotomPridumauOS.iso -display none -serial stdio -monitor none
+```
+
+Expect `scheduler self-test passed`, both `Hello from userspace` messages,
+two exit statuses of 0, and `kernel resumed after userspace examples`.
+The kernel remains running after the checks.

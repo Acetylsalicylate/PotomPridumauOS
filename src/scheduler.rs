@@ -82,7 +82,8 @@ impl Task {
     fn initialize_context(&mut self, entry: TaskEntry) {
         let stack_end = self.stack.as_mut_ptr() as usize + core::mem::size_of_val(&self.stack);
         let stack_top = (stack_end & !0xF).saturating_sub(8);
-        let context = (stack_top - 18 * core::mem::size_of::<u64>()) as *mut u64;
+        // IRETQ consumes RIP, CS, RFLAGS, RSP and SS in 64-bit mode.
+        let context = (stack_top - 20 * core::mem::size_of::<u64>()) as *mut u64;
         unsafe {
             for index in 0..15 {
                 context.add(index).write(0);
@@ -90,6 +91,8 @@ impl Task {
             context.add(15).write(entry as usize as u64);
             context.add(16).write(0x08);
             context.add(17).write(0x202);
+            context.add(18).write(stack_top as u64);
+            context.add(19).write(0x10);
         }
         self.saved_stack = context as usize;
         self.state = RUNNABLE;
@@ -222,6 +225,16 @@ pub fn spawn(entry: TaskEntry, affinity: u64) -> Result<TaskId, SchedulerError> 
     task.last_cpu = NO_TASK;
     task.initialize_context(entry);
     Ok(TaskId(index))
+}
+
+// Only the boot context on CPU 0 can reclaim its own pinned probes.
+pub(crate) fn reclaim_boot_probe(id: TaskId) {
+    let _lock = SchedulerLock::acquire();
+    let state = state_mut();
+    let task = &mut state.tasks[id.index()];
+    assert!(crate::smp::current_cpu_index().unwrap_or(0) == 0);
+    assert!(id.index() >= MAX_CPUS && task.affinity == 1 && task.state == RUNNABLE);
+    task.state = UNUSED;
 }
 
 /// Called by the interrupt stubs; returns the stack pointer for the next task.

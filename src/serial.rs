@@ -23,7 +23,7 @@ pub fn initialize() {
 pub struct SerialWriter;
 
 impl SerialWriter {
-    fn write_byte(&mut self, byte: u8) {
+    pub(crate) fn write_byte(&mut self, byte: u8) {
         let mut ready = false;
         for _ in 0..POLL_LIMIT {
             if unsafe { inb(LINE_STATUS) } & TRANSMIT_EMPTY != 0 {

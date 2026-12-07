@@ -70,6 +70,7 @@ unsafe extern "C" {
     fn schedule_isr_stub();
     fn default_irq_stub();
     fn default_isr_stub();
+    fn user_syscall_stub();
 }
 
 pub unsafe fn init() {
@@ -87,6 +88,9 @@ pub unsafe fn init() {
         IDT.0[33].set_handler(keyboard_isr_stub as *const () as usize);
         IDT.0[32].set_handler(timer_isr_stub as *const () as usize);
         IDT.0[64].set_handler(schedule_isr_stub as *const () as usize);
+
+        IDT.0[0x80].set_handler(user_syscall_stub as *const () as usize);
+        IDT.0[0x80].type_attr = 0xEE; // Interrupt gate callable from ring 3.
 
         idt_load();
     }
@@ -126,6 +130,10 @@ pub extern "C" fn exception_handler_inner(
                 error_code & 16 != 0
             ),
         );
+    }
+
+    if code_segment & 3 == 3 {
+        crate::userspace::abort();
     }
 
     let mut vga = EmergencyWriter::new(ColorCode::new(Color::White, Color::Red));
