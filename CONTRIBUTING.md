@@ -7,7 +7,7 @@ from the build requirement.
 Before starting work, we recommend opening an issue (or commenting on an
 existing one) and waiting for a maintainer to assign it to you. This helps avoid
 duplicate work and gives maintainers a chance to discuss the proposed change
-with you before you spend time on it.
+with you before you spend time on it. And DO NOT apply your coding agent as co author.
 
 ### Documentation Quality Standards
 We value meaningful, high-signal contributions. Please note that:
