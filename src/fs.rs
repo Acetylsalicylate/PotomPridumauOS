@@ -1,8 +1,8 @@
 use core::cell::UnsafeCell;
-use core::slice;
 use core::sync::atomic::{AtomicBool, Ordering};
+use core::{slice, str};
 
-use crate::{fs_abi as abi, vm};
+use crate::{ata, diskfs, fs_abi as abi, vm};
 
 const BAD_FD: i64 = -9;
 const BAD_ADDRESS: i64 = -14;
@@ -38,7 +38,7 @@ struct Entry {
 
 impl Entry {
     fn attributes(&self) -> u64 {
-        self.data.map_or(abi::DIRECTORY, |data| data.len() as u64)
+        self.data.map_or(abi::DIRECTORY, |data| data.len() as u64) | abi::READ_ONLY
     }
 }
 
@@ -84,29 +84,6 @@ fn child(parent: usize, name: &[u8]) -> Option<usize> {
     None
 }
 
-fn resolve(cwd: usize, path: &[u8]) -> Result<usize, i64> {
-    if path.is_empty() {
-        return Err(NOT_FOUND);
-    }
-    if path.contains(&0) {
-        return Err(INVALID);
-    }
-    let mut offset = if path.starts_with(b"/") { 0 } else { cwd };
-    for part in path.split(|&byte| byte == b'/') {
-        let node = entry(offset).expect("entry offset from boot filesystem");
-        if node.data.is_some() {
-            return Err(NOT_DIR);
-        }
-        offset = match part {
-            b"" | b"." => offset,
-            b".." => node.parent,
-            name if name.len() > abi::MAX_NAME => return Err(NAME_TOO_LONG),
-            name => child(offset, name).ok_or(NOT_FOUND)?,
-        };
-    }
-    Ok(offset)
-}
-
 fn absolute_path(mut offset: usize, output: &mut [u8]) -> Result<usize, i64> {
     let mut start = output.len();
     if offset == 0 {
@@ -125,56 +102,192 @@ fn absolute_path(mut offset: usize, output: &mut [u8]) -> Result<usize, i64> {
     Ok(length)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct FatPath {
+    bytes: [u8; abi::MAX_PATH],
+    length: usize,
+}
+
+impl FatPath {
+    const fn root() -> Self {
+        Self {
+            bytes: [0; abi::MAX_PATH],
+            length: 0,
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        str::from_utf8(&self.bytes[..self.length]).expect("validated FAT path")
+    }
+
+    fn parent(&self) -> &str {
+        self.as_str()
+            .rsplit_once('/')
+            .map_or("", |(parent, _)| parent)
+    }
+
+    fn pop(&mut self) {
+        let length = self.parent().len();
+        self.bytes[length..self.length].fill(0);
+        self.length = length;
+    }
+
+    fn push(&mut self, name: &str) -> Result<(), i64> {
+        let slash = usize::from(self.length != 0);
+        let end = self.length + slash + name.len();
+        if end > abi::MAX_PATH - b"/data/".len() {
+            return Err(NAME_TOO_LONG);
+        }
+        if slash != 0 {
+            self.bytes[self.length] = b'/';
+        }
+        self.bytes[self.length + slash..end].copy_from_slice(name.as_bytes());
+        self.length = end;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+enum Location {
+    Boot(usize),
+    Fat(FatPath),
+}
+
+impl Location {
+    fn absolute(&self, output: &mut [u8]) -> Result<usize, i64> {
+        match self {
+            Self::Boot(offset) => absolute_path(*offset, output),
+            Self::Fat(path) => {
+                let prefix: &[u8] = if path.length == 0 {
+                    b"/data"
+                } else {
+                    b"/data/"
+                };
+                let length = prefix.len() + path.length;
+                let target = output.get_mut(..length).ok_or(RANGE)?;
+                target[..prefix.len()].copy_from_slice(prefix);
+                target[prefix.len()..].copy_from_slice(path.as_str().as_bytes());
+                Ok(length)
+            }
+        }
+    }
+}
+
+fn is_dir(attributes: u64) -> bool {
+    attributes & abi::DIRECTORY != 0
+}
+
+fn resolve(
+    volume: Option<&diskfs::Volume<'_>>,
+    cwd: &Location,
+    path: &[u8],
+    allow_missing: bool,
+) -> Result<(Location, Option<u64>), i64> {
+    if path.is_empty() {
+        return Err(NOT_FOUND);
+    }
+    if path.contains(&0) {
+        return Err(INVALID);
+    }
+    let mut location = if path.starts_with(b"/") {
+        Location::Boot(0)
+    } else {
+        cwd.clone()
+    };
+    let mut attr = match &location {
+        Location::Boot(offset) => entry(*offset).unwrap().attributes(),
+        Location::Fat(_) => abi::DIRECTORY,
+    };
+    let mut parts = path.split(|&byte| byte == b'/');
+    while let Some(part) = parts.next() {
+        if !is_dir(attr) {
+            return Err(NOT_DIR);
+        }
+        if matches!(part, b"" | b".") {
+            continue;
+        }
+        if part.len() > abi::MAX_NAME {
+            return Err(NAME_TOO_LONG);
+        }
+        match &mut location {
+            Location::Boot(offset) if *offset == 0 && part == b"data" && volume.is_some() => {
+                location = Location::Fat(FatPath::root());
+                attr = abi::DIRECTORY;
+            }
+            Location::Boot(offset) => {
+                *offset = match part {
+                    b".." => entry(*offset).unwrap().parent,
+                    part => match child(*offset, part) {
+                        Some(child) => child,
+                        None if allow_missing && parts.clone().all(|p| p.is_empty()) => {
+                            return Err(-30);
+                        }
+                        None => return Err(NOT_FOUND),
+                    },
+                };
+                attr = entry(*offset).unwrap().attributes();
+            }
+            Location::Fat(path) if part == b".." => {
+                if path.length == 0 {
+                    location = Location::Boot(0);
+                    attr = abi::DIRECTORY | abi::READ_ONLY;
+                } else {
+                    path.pop();
+                    attr = abi::DIRECTORY;
+                }
+            }
+            Location::Fat(path) => {
+                let part = str::from_utf8(part).map_err(|_| INVALID)?;
+                let volume = volume.ok_or(-19i64)?;
+                match diskfs::lookup(volume, path.as_str(), part) {
+                    Ok((name, found)) => {
+                        path.push(str::from_utf8(name.as_bytes()).unwrap())?;
+                        attr = found;
+                    }
+                    Err(NOT_FOUND)
+                        if allow_missing && parts.clone().all(|part| part.is_empty()) =>
+                    {
+                        path.push(part)?;
+                        return Ok((location, None));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    Ok((location, Some(attr)))
+}
+
 struct Handle {
-    entry: usize,
+    location: Location,
     position: u64,
+    attributes: u64,
+    flags: u64,
+    mount_listed: bool,
     references: u32,
 }
 
 struct Process {
-    cwd: usize,
+    cwd: Location,
+    disk: Option<ata::Disk>,
     handles: [Option<Handle>; 32],
 }
 
 impl Process {
     const fn new() -> Self {
         Self {
-            cwd: 0,
+            cwd: Location::Boot(0),
+            disk: None,
             handles: [const { None }; 32],
         }
     }
 
-    fn open(&mut self, offset: usize, flags: u64) -> Result<u64, i64> {
-        let is_dir = entry(offset)
-            .expect("entry offset from boot filesystem")
-            .data
-            .is_none();
-        match flags {
-            abi::OPEN_DIR if !is_dir => return Err(NOT_DIR),
-            0 if is_dir => return Err(IS_DIR),
-            abi::OPEN_DIR | 0 => {}
-            _ => return Err(INVALID),
-        }
-        let index = self
-            .handles
-            .iter()
-            .position(Option::is_none)
-            .ok_or(TOO_MANY_FILES)?;
-        self.handles[index] = Some(Handle {
-            entry: offset,
-            position: if is_dir { ARCHIVE_HEADER as u64 } else { 0 },
-            references: 1,
-        });
-        Ok(FIRST_FD + index as u64)
-    }
-
-    fn slot(&mut self, fd: u64) -> Result<&mut Option<Handle>, i64> {
+    fn index(fd: u64) -> Result<usize, i64> {
         let index = fd.checked_sub(FIRST_FD).ok_or(BAD_FD)? as usize;
-        self.handles.get_mut(index).ok_or(BAD_FD)
-    }
-
-    fn handle(&mut self, fd: u64) -> Result<&mut Handle, i64> {
-        self.slot(fd)?.as_mut().ok_or(BAD_FD)
+        if index >= 32 {
+            return Err(BAD_FD);
+        }
+        Ok(index)
     }
 }
 
@@ -200,7 +313,12 @@ fn with_process<T>(f: impl FnOnce(&mut Process) -> T) -> T {
 }
 
 pub(crate) fn reset_process() {
-    with_process(|process| *process = Process::new());
+    with_process(|process| {
+        process.cwd = Location::Boot(0);
+        for handle in &mut process.handles {
+            *handle = None;
+        }
+    });
 }
 
 fn with_input<T>(
@@ -239,6 +357,23 @@ pub(crate) fn syscall(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         .map_or_else(|error| error, |value| value as i64)
 }
 
+pub(crate) fn mount_data() -> Result<(), i64> {
+    with_process(|process| {
+        process.disk = Some(diskfs::probe()?);
+        Ok(())
+    })
+}
+
+fn with_volume<T>(
+    disk: Option<&mut ata::Disk>,
+    operation: impl FnOnce(Option<&diskfs::Volume<'_>>) -> Result<T, i64>,
+) -> Result<T, i64> {
+    match disk {
+        Some(disk) => diskfs::access(disk, |volume| operation(Some(volume))),
+        None => operation(None),
+    }
+}
+
 fn dispatch(
     process: &mut Process,
     number: u64,
@@ -247,30 +382,92 @@ fn dispatch(
     c: u64,
     d: u64,
 ) -> Result<u64, i64> {
+    let Process { cwd, disk, handles } = process;
     match number {
-        abi::OPEN | abi::STAT | abi::CHDIR | abi::CANONICALIZE => {
-            // Finish the input borrow before writing output, since user buffers can overlap.
-            let offset = with_input(a, b, |path| resolve(process.cwd, path))?;
-            match number {
-                abi::OPEN => process.open(offset, c),
-                abi::STAT => Ok(entry(offset).unwrap().attributes()),
-                abi::CHDIR => {
-                    if entry(offset).unwrap().data.is_some() {
-                        return Err(NOT_DIR);
-                    }
-                    process.cwd = offset;
-                    Ok(0)
-                }
-                _ => with_output(c, d.min(abi::MAX_PATH as u64), |output| {
-                    absolute_path(offset, output).map(|length| length as u64)
-                }),
-            }
-        }
         abi::GETCWD => with_output(a, b.min(abi::MAX_PATH as u64), |output| {
-            absolute_path(process.cwd, output).map(|length| length as u64)
+            cwd.absolute(output).map(|length| length as u64)
         }),
+        abi::SYNC_VOLUME => diskfs::sync(disk.as_mut().ok_or(-19i64)?).map(|()| 0),
+        abi::OPEN => {
+            let index = handles
+                .iter()
+                .position(Option::is_none)
+                .ok_or(TOO_MANY_FILES)?;
+            let handle = with_volume(disk.as_mut(), |volume| {
+                let (location, attr) = with_input(a, b, |path| {
+                    let create = c & (abi::OPEN_CREATE | abi::OPEN_EXCLUSIVE) != 0;
+                    resolve(volume, cwd, path, create && !path.ends_with(b"/"))
+                })?;
+                open(volume, location, attr, c)
+            })?;
+            handles[index] = Some(handle);
+            Ok(FIRST_FD + index as u64)
+        }
+        abi::CHDIR => {
+            let target = with_volume(disk.as_mut(), |volume| {
+                let (location, attr) = with_input(a, b, |path| resolve(volume, cwd, path, false))?;
+                if !is_dir(attr.ok_or(NOT_FOUND)?) {
+                    return Err(NOT_DIR);
+                }
+                Ok(location)
+            })?;
+            *cwd = target;
+            Ok(0)
+        }
+        abi::STAT | abi::CANONICALIZE | abi::MKDIR | abi::UNLINK | abi::RMDIR | abi::RENAME => {
+            with_volume(disk.as_mut(), |volume| {
+                let (location, attr) = with_input(a, b, |path| {
+                    resolve(volume, cwd, path, number == abi::MKDIR)
+                })?;
+                match number {
+                    abi::STAT => attr.ok_or(NOT_FOUND),
+                    abi::CANONICALIZE => with_output(c, d.min(abi::MAX_PATH as u64), |output| {
+                        location.absolute(output).map(|length| length as u64)
+                    }),
+                    abi::MKDIR => {
+                        let (volume, path) = writable_path(volume, &location)?;
+                        if attr.is_some() {
+                            return Err(-17);
+                        }
+                        diskfs::mkdir(volume, path.as_str()).map(|()| 0)
+                    }
+                    abi::UNLINK | abi::RMDIR => {
+                        let (volume, path) = writable_path(volume, &location)?;
+                        let attr = attr.ok_or(NOT_FOUND)?;
+                        if number == abi::RMDIR && !is_dir(attr) {
+                            return Err(NOT_DIR);
+                        }
+                        if number == abi::UNLINK && is_dir(attr) {
+                            return Err(IS_DIR);
+                        }
+                        can_mutate(cwd, handles, path, attr)?;
+                        diskfs::remove(volume, path.as_str()).map(|()| 0)
+                    }
+                    _ => {
+                        let (disk_volume, from) = writable_path(volume, &location)?;
+                        let attr = attr.ok_or(NOT_FOUND)?;
+                        let (target, exists) =
+                            with_input(c, d, |path| resolve(volume, cwd, path, true))?;
+                        let Location::Fat(ref to) = target else {
+                            return Err(-18);
+                        };
+                        if from == to {
+                            return Ok(0);
+                        }
+                        if exists.is_some() {
+                            return Err(-17);
+                        }
+                        if is_dir(attr) && inside(to, from) {
+                            return Err(INVALID);
+                        }
+                        can_mutate(cwd, handles, from, attr)?;
+                        diskfs::rename(disk_volume, from.as_str(), to.as_str()).map(|()| 0)
+                    }
+                }
+            })
+        }
         abi::CLOSE => {
-            let slot = process.slot(a)?;
+            let slot = &mut handles[Process::index(a)?];
             let handle = slot.as_mut().ok_or(BAD_FD)?;
             handle.references -= 1;
             if handle.references == 0 {
@@ -278,67 +475,273 @@ fn dispatch(
             }
             Ok(0)
         }
-        abi::DUP => {
-            let handle = process.handle(a)?;
-            handle.references = handle.references.checked_add(1).ok_or(TOO_MANY_FILES)?;
-            Ok(a)
+        _ => {
+            let handle = handles[Process::index(a)?].as_mut().ok_or(BAD_FD)?;
+            match number {
+                abi::DUP => {
+                    handle.references = handle.references.checked_add(1).ok_or(TOO_MANY_FILES)?;
+                    Ok(a)
+                }
+                abi::SYNC => {
+                    if matches!(handle.location, Location::Fat(_)) {
+                        diskfs::sync(disk.as_mut().ok_or(-19i64)?)?;
+                    }
+                    Ok(0)
+                }
+                abi::FSTAT | abi::READ | abi::SEEK | abi::READ_DIR | abi::WRITE | abi::RESIZE => {
+                    if matches!(handle.location, Location::Fat(_)) {
+                        diskfs::access(disk.as_mut().ok_or(-19i64)?, |volume| {
+                            disk_handle(volume, handle, number, b, c)
+                        })
+                    } else {
+                        boot_handle(handle, disk.is_some(), number, b, c)
+                    }
+                }
+                _ => Err(INVALID),
+            }
         }
-        abi::FSTAT => Ok(entry(process.handle(a)?.entry).unwrap().attributes()),
-        abi::READ => read(process.handle(a)?, b, c.min(abi::MAX_READ as u64)),
-        abi::SEEK => seek(process.handle(a)?, b, c),
-        abi::READ_DIR => read_dir(process.handle(a)?, b, c),
+    }
+}
+
+fn writable_path<'a, 'disk, 'path>(
+    volume: Option<&'a diskfs::Volume<'disk>>,
+    location: &'path Location,
+) -> Result<(&'a diskfs::Volume<'disk>, &'path FatPath), i64> {
+    match location {
+        Location::Fat(path) if path.length != 0 => Ok((volume.ok_or(-19i64)?, path)),
+        Location::Fat(_) => Err(-16),
+        Location::Boot(_) => Err(-30),
+    }
+}
+
+fn inside(candidate: &FatPath, path: &FatPath) -> bool {
+    let candidate = candidate.as_str();
+    let path = path.as_str();
+    candidate == path
+        || candidate
+            .strip_prefix(path)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn can_mutate(
+    cwd: &Location,
+    handles: &[Option<Handle>],
+    path: &FatPath,
+    attr: u64,
+) -> Result<(), i64> {
+    if attr & abi::READ_ONLY != 0 {
+        return Err(-13);
+    }
+    if matches!(cwd, Location::Fat(current) if inside(current, path))
+        || handles
+            .iter()
+            .flatten()
+            .any(|handle| matches!(&handle.location, Location::Fat(open) if inside(open, path)))
+    {
+        return Err(-16);
+    }
+    Ok(())
+}
+
+fn open(
+    volume: Option<&diskfs::Volume<'_>>,
+    location: Location,
+    attr: Option<u64>,
+    flags: u64,
+) -> Result<Handle, i64> {
+    let flags = if flags == 0 { abi::OPEN_READ } else { flags };
+    let write = flags & (abi::OPEN_WRITE | abi::OPEN_APPEND) != 0;
+    if flags
+        & !(abi::OPEN_DIR
+            | abi::OPEN_READ
+            | abi::OPEN_WRITE
+            | abi::OPEN_APPEND
+            | abi::OPEN_CREATE
+            | abi::OPEN_TRUNCATE
+            | abi::OPEN_EXCLUSIVE)
+        != 0
+        || flags != abi::OPEN_DIR
+            && (flags & abi::OPEN_DIR != 0 || !write && flags != abi::OPEN_READ)
+    {
+        return Err(INVALID);
+    }
+    if flags & abi::OPEN_EXCLUSIVE != 0 && attr.is_some() {
+        return Err(-17);
+    }
+    let create = attr.is_none() && flags & (abi::OPEN_CREATE | abi::OPEN_EXCLUSIVE) != 0;
+    let attr = if create { 0 } else { attr.ok_or(NOT_FOUND)? };
+    if is_dir(attr) && flags != abi::OPEN_DIR {
+        return Err(IS_DIR);
+    }
+    if !is_dir(attr) && flags == abi::OPEN_DIR {
+        return Err(NOT_DIR);
+    }
+    if write {
+        let (volume, path) = writable_path(volume, &location)?;
+        if attr & abi::READ_ONLY != 0 {
+            return Err(-13);
+        }
+        diskfs::prepare(
+            volume,
+            path.as_str(),
+            create,
+            flags & abi::OPEN_TRUNCATE != 0,
+        )?;
+    }
+    let position = if matches!(location, Location::Boot(_)) && is_dir(attr) {
+        ARCHIVE_HEADER as u64
+    } else {
+        0
+    };
+    Ok(Handle {
+        location,
+        position,
+        attributes: attr,
+        flags,
+        mount_listed: false,
+        references: 1,
+    })
+}
+
+fn seek_position(position: u64, size: u64, offset: u64, origin: u64) -> Result<u64, i64> {
+    match origin {
+        abi::SEEK_SET => Some(offset),
+        abi::SEEK_CUR => position.checked_add_signed(offset as i64),
+        abi::SEEK_END => size.checked_add_signed(offset as i64),
+        _ => None,
+    }
+    .filter(|&position| position <= i64::MAX as u64)
+    .ok_or(INVALID)
+}
+
+fn dir_record(name: &[u8], attributes: u64, address: u64, capacity: u64) -> Result<u64, i64> {
+    let length = (8 + name.len()) as u64;
+    if length > capacity {
+        return Err(RANGE);
+    }
+    with_output(address, length, |output| {
+        output[..8].copy_from_slice(&attributes.to_le_bytes());
+        output[8..].copy_from_slice(name);
+        Ok(length)
+    })
+}
+
+fn boot_handle(
+    handle: &mut Handle,
+    mounted: bool,
+    number: u64,
+    b: u64,
+    c: u64,
+) -> Result<u64, i64> {
+    let Location::Boot(offset) = handle.location else {
+        unreachable!()
+    };
+    let node = entry(offset).unwrap();
+    match number {
+        abi::FSTAT => Ok(node.attributes()),
+        abi::READ => {
+            let data = node.data.ok_or(IS_DIR)?;
+            let start = handle.position.min(data.len() as u64) as usize;
+            let count = c.min(abi::MAX_READ as u64).min((data.len() - start) as u64);
+            with_output(b, count, |output| {
+                output.copy_from_slice(&data[start..start + count as usize]);
+                handle.position += count;
+                Ok(count)
+            })
+        }
+        abi::SEEK => {
+            let length = node.data.ok_or(IS_DIR)?.len() as u64;
+            handle.position = seek_position(handle.position, length, b, c)?;
+            Ok(handle.position)
+        }
+        abi::READ_DIR => {
+            if node.data.is_some() {
+                return Err(NOT_DIR);
+            }
+            if offset == 0 && mounted && !handle.mount_listed {
+                let length = dir_record(b"data", abi::DIRECTORY, b, c)?;
+                handle.mount_listed = true;
+                return Ok(length);
+            }
+            let mut cursor = handle.position as usize;
+            while let Some(child) = entry(cursor) {
+                cursor = child.next;
+                if child.parent != offset || mounted && offset == 0 && child.name == b"data" {
+                    continue;
+                }
+                let length = dir_record(child.name, child.attributes(), b, c)?;
+                handle.position = cursor as u64;
+                return Ok(length);
+            }
+            handle.position = cursor as u64;
+            Ok(0)
+        }
+        abi::WRITE | abi::RESIZE => Err(-30),
         _ => Err(INVALID),
     }
 }
 
-fn read(handle: &mut Handle, address: u64, length: u64) -> Result<u64, i64> {
-    let data = entry(handle.entry).unwrap().data.ok_or(IS_DIR)?;
-    let start = handle.position.min(data.len() as u64) as usize;
-    let count = length.min((data.len() - start) as u64);
-    with_output(address, count, |output| {
-        output.copy_from_slice(&data[start..start + count as usize]);
-        Ok(())
-    })?;
-    handle.position += count;
-    Ok(count)
-}
-
-fn seek(handle: &mut Handle, offset: u64, origin: u64) -> Result<u64, i64> {
-    let data = entry(handle.entry).unwrap().data.ok_or(IS_DIR)?;
-    let position = match origin {
-        abi::SEEK_SET => Some(offset),
-        abi::SEEK_CUR => handle.position.checked_add_signed(offset as i64),
-        abi::SEEK_END => (data.len() as u64).checked_add_signed(offset as i64),
-        _ => None,
-    }
-    .filter(|&position| position <= i64::MAX as u64)
-    .ok_or(INVALID)?;
-    handle.position = position;
-    Ok(position)
-}
-
-fn read_dir(handle: &mut Handle, address: u64, capacity: u64) -> Result<u64, i64> {
-    if entry(handle.entry).unwrap().data.is_some() {
-        return Err(NOT_DIR);
-    }
-    let mut offset = handle.position as usize;
-    while let Some(node) = entry(offset) {
-        offset = node.next;
-        if node.parent != handle.entry {
-            continue;
+fn disk_handle(
+    volume: &diskfs::Volume<'_>,
+    handle: &mut Handle,
+    number: u64,
+    b: u64,
+    c: u64,
+) -> Result<u64, i64> {
+    let Location::Fat(path) = &handle.location else {
+        unreachable!()
+    };
+    let path = path.as_str();
+    let directory = is_dir(handle.attributes);
+    if number == abi::READ_DIR {
+        if !directory {
+            return Err(NOT_DIR);
         }
-        let length = (8 + node.name.len()) as u64;
-        if length > capacity {
-            return Err(RANGE);
+        if let Some((name, attr)) = diskfs::list(volume, path, handle.position)? {
+            let length = dir_record(name.as_bytes(), attr, b, c)?;
+            handle.position += 1;
+            return Ok(length);
         }
-        with_output(address, length, |output| {
-            output[..8].copy_from_slice(&node.attributes().to_le_bytes());
-            output[8..].copy_from_slice(node.name);
-            Ok(())
-        })?;
-        handle.position = offset as u64;
-        return Ok(length);
+        return Ok(0);
     }
-    handle.position = offset as u64;
-    Ok(0)
+    if directory {
+        return if number == abi::FSTAT {
+            Ok(handle.attributes)
+        } else {
+            Err(IS_DIR)
+        };
+    }
+    let writable = handle.flags & (abi::OPEN_WRITE | abi::OPEN_APPEND) != 0;
+    match number {
+        abi::FSTAT => Ok(diskfs::size(volume, path)? | (handle.attributes & abi::READ_ONLY)),
+        abi::SEEK => {
+            let size = if c == abi::SEEK_END {
+                diskfs::size(volume, path)?
+            } else {
+                0
+            };
+            handle.position = seek_position(handle.position, size, b, c)?;
+            Ok(handle.position)
+        }
+        abi::READ if handle.flags & abi::OPEN_READ != 0 => {
+            with_output(b, c.min(abi::MAX_READ as u64), |buffer| {
+                let count = diskfs::read(volume, path, handle.position, buffer)?;
+                handle.position += count;
+                Ok(count)
+            })
+        }
+        abi::WRITE if writable => {
+            if c == 0 {
+                return Ok(0);
+            }
+            with_input(b, c.min(abi::MAX_READ as u64), |bytes| {
+                let append = handle.flags & abi::OPEN_APPEND != 0;
+                let (count, next) = diskfs::write(volume, path, handle.position, append, bytes)?;
+                handle.position = next;
+                Ok(count)
+            })
+        }
+        abi::RESIZE if writable => diskfs::resize(volume, path, b).map(|()| 0),
+        _ => Err(BAD_FD),
+    }
 }

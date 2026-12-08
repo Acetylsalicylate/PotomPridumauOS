@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
 mod audio;
+mod shell;
 
 fn main() {
     let mut values: Vec<_> = (1..=5).map(|value| value * value).collect();
@@ -44,6 +45,13 @@ fn main() {
 
     let arguments: Vec<_> = env::args().collect();
     println!("std: argv={arguments:?}");
+    if arguments.iter().any(|argument| argument == "--shell") {
+        if let Err(error) = shell::run() {
+            eprintln!("shell: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Some(index) = arguments.iter().position(|argument| argument == "--play") {
         let Some(path) = arguments.get(index + 1) else {
             eprintln!("audio: --play needs an MP3 or WAV path");

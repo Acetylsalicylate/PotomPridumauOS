@@ -5,3 +5,22 @@ version = 4
 [[package]]
 name = "PotomPridumauOS"
 version = "0.1.0"
+dependencies = [
+ "lamfat",
+]
+
+[[package]]
+name = "bitflags"
+version = "2.12.1"
+
+[[package]]
+name = "lamfat"
+version = "0.4.2"
+dependencies = [
+ "bitflags",
+ "log",
+]
+
+[[package]]
+name = "log"
+version = "0.4.32"

@@ -46,10 +46,10 @@ pub struct FileAttr(u64);
 
 impl FileAttr {
     pub fn size(&self) -> u64 {
-        self.0 & !abi::DIRECTORY
+        self.0 & u64::from(u32::MAX)
     }
     pub fn perm(&self) -> FilePermissions {
-        FilePermissions(true)
+        FilePermissions(self.0 & abi::READ_ONLY != 0)
     }
     pub fn file_type(&self) -> FileType {
         FileType(self.0 & abi::DIRECTORY != 0)
@@ -137,26 +137,36 @@ impl Drop for File {
 
 impl File {
     pub fn open(path: &Path, opts: &OpenOptions) -> io::Result<Self> {
-        if opts.write || opts.append {
-            if opts.append && opts.truncate && !opts.create_new {
-                return invalid_input();
-            }
-            return read_only();
-        }
-        if !opts.read || opts.truncate || opts.create || opts.create_new {
+        let writable = opts.write || opts.append;
+        if !writable && (!opts.read || opts.truncate || opts.create || opts.create_new)
+            || opts.append && opts.truncate && !opts.create_new
+        {
             return invalid_input();
         }
-        path_call(abi::OPEN, path, 0).map(Self)
+        let mut flags = 0;
+        for (enabled, flag) in [
+            (opts.read, abi::OPEN_READ),
+            (opts.write, abi::OPEN_WRITE),
+            (opts.append, abi::OPEN_APPEND),
+            (opts.create_new, abi::OPEN_EXCLUSIVE),
+            (opts.create && !opts.create_new, abi::OPEN_CREATE),
+            (opts.truncate && !opts.create_new, abi::OPEN_TRUNCATE),
+        ] {
+            if enabled {
+                flags |= flag;
+            }
+        }
+        path_call(abi::OPEN, path, flags).map(Self)
     }
 
     pub fn file_attr(&self) -> io::Result<FileAttr> {
         call(abi::FSTAT, self.0, 0, 0, 0).map(FileAttr)
     }
     pub fn fsync(&self) -> io::Result<()> {
-        Ok(())
+        call(abi::SYNC, self.0, 0, 0, 0).map(drop)
     }
     pub fn datasync(&self) -> io::Result<()> {
-        Ok(())
+        self.fsync()
     }
     pub fn lock(&self) -> io::Result<()> {
         unsupported()
@@ -173,8 +183,8 @@ impl File {
     pub fn unlock(&self) -> io::Result<()> {
         unsupported()
     }
-    pub fn truncate(&self, _size: u64) -> io::Result<()> {
-        read_only()
+    pub fn truncate(&self, size: u64) -> io::Result<()> {
+        call(abi::RESIZE, self.0, size, 0, 0).map(drop)
     }
     pub fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
         call(
@@ -195,17 +205,24 @@ impl File {
     pub fn read_buf(&self, cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
         io::default_read_buf(|buf| self.read(buf), cursor)
     }
-    pub fn write(&self, _buf: &[u8]) -> io::Result<usize> {
-        read_only()
+    pub fn write(&self, buf: &[u8]) -> io::Result<usize> {
+        call(
+            abi::WRITE,
+            self.0,
+            buf.as_ptr().addr() as u64,
+            buf.len().min(abi::MAX_READ) as u64,
+            0,
+        )
+        .map(|n| n as usize)
     }
-    pub fn write_vectored(&self, _bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        read_only()
+    pub fn write_vectored(&self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        io::default_write_vectored(|buf| self.write(buf), bufs)
     }
     pub fn is_write_vectored(&self) -> bool {
         false
     }
     pub fn flush(&self) -> io::Result<()> {
-        Ok(())
+        self.fsync()
     }
     pub fn seek(&self, pos: SeekFrom) -> io::Result<u64> {
         let (offset, origin) = match pos {
@@ -350,16 +367,25 @@ impl DirBuilder {
     pub fn new() -> Self {
         Self
     }
-    pub fn mkdir(&self, _path: &Path) -> io::Result<()> {
-        read_only()
+    pub fn mkdir(&self, path: &Path) -> io::Result<()> {
+        path_call(abi::MKDIR, path, 0).map(drop)
     }
 }
 
-pub fn unlink(_path: &Path) -> io::Result<()> {
-    read_only()
+pub fn unlink(path: &Path) -> io::Result<()> {
+    path_call(abi::UNLINK, path, 0).map(drop)
 }
-pub fn rename(_old: &Path, _new: &Path) -> io::Result<()> {
-    read_only()
+pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
+    let old = old.as_os_str().as_encoded_bytes();
+    let new = new.as_os_str().as_encoded_bytes();
+    call(
+        abi::RENAME,
+        old.as_ptr().addr() as u64,
+        old.len() as u64,
+        new.as_ptr().addr() as u64,
+        new.len() as u64,
+    )
+    .map(drop)
 }
 pub fn set_perm(_path: &Path, _perm: FilePermissions) -> io::Result<()> {
     read_only()
@@ -371,10 +397,16 @@ pub fn set_times(_path: &Path, _times: FileTimes) -> io::Result<()> {
 }
 pub use self::set_times as set_times_nofollow;
 
-pub fn rmdir(_path: &Path) -> io::Result<()> {
-    read_only()
+pub fn rmdir(path: &Path) -> io::Result<()> {
+    path_call(abi::RMDIR, path, 0).map(drop)
 }
-pub use self::rmdir as remove_dir_all;
+pub fn remove_dir_all(path: &Path) -> io::Result<()> {
+    let absolute = canonicalize(path)?;
+    if absolute == Path::new("/data") || !absolute.starts_with("/data") {
+        return read_only();
+    }
+    super::common::remove_dir_all(&absolute)
+}
 
 pub fn readlink(path: &Path) -> io::Result<PathBuf> {
     stat(path)?;
@@ -385,6 +417,12 @@ pub fn symlink(_original: &Path, _link: &Path) -> io::Result<()> {
 }
 pub use self::symlink as link;
 
-pub fn copy(_from: &Path, _to: &Path) -> io::Result<u64> {
-    read_only()
+pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
+    let source = canonicalize(from)?;
+    if canonicalize(to).is_ok_and(|destination| destination == source) {
+        return invalid_input();
+    }
+    let mut input = crate::fs::File::open(&source)?;
+    let mut output = crate::fs::File::create(to)?;
+    io::copy(&mut input, &mut output)
 }

@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+lamfat = { path = "userspace/vendor/lamfat-0.4.2", default-features = false, features = ["lfn", "unicode"] }
+
+[patch.crates-io]
+bitflags = { path = "userspace/vendor/bitflags-2.12.1" }
+log = { path = "userspace/vendor/log-0.4.32" }
 
 [lib]
 crate-type = ["staticlib"]

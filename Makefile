@@ -10,15 +10,18 @@ TARGET    := x86_64-unknown-none
 RUST_LIB  := target/$(TARGET)/release/libPotomPridumauOS.a
 BUILD_DIR := build
 ISO_DIR   := $(BUILD_DIR)/isodir
+FS_ISO_DIR := $(BUILD_DIR)/isodir-fs
 USER_ELF  := $(BUILD_DIR)/hello.elf
 STD_ELF   := $(BUILD_DIR)/std-demo.elf
 ROOTFS_DIR ?= rootfs
 AUDIO_BACKEND ?= pa
+DATA_IMG  ?= potom-data.img
 ROOTFS_IMG := $(BUILD_DIR)/rootfs.img
 KERNEL    := $(BUILD_DIR)/kernel.elf
 ISO       := $(BUILD_DIR)/PotomPridumauOS.iso
+FS_ISO    := $(BUILD_DIR)/PotomPridumauOS-fs.iso
 
-.PHONY: all rust run run-audio clean force-rootfs
+.PHONY: all rust run run-audio run-fs disk clean force-rootfs
 
 all: $(ISO)
 
@@ -43,8 +46,9 @@ $(BUILD_DIR)/boot.o: boot.asm $(USER_ELF) $(STD_ELF) $(ROOTFS_IMG) | $(BUILD_DIR
 
 rust: $(RUST_LIB)
 
-$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml userspace/src/audio_abi.rs userspace/src/fs_abi.rs $(wildcard src/*.rs)
-	$(CARGO) build --release
+$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml userspace/src/audio_abi.rs userspace/src/fs_abi.rs $(wildcard src/*.rs) \
+             $(wildcard userspace/vendor/*/Cargo.toml userspace/vendor/*/src/*.rs userspace/vendor/*/src/*/*.rs)
+	$(CARGO) build --release --locked --offline
 
 $(KERNEL): $(BUILD_DIR)/boot.o $(RUST_LIB) linker.ld
 	$(LD) $(LDFLAGS) $(BUILD_DIR)/boot.o $(RUST_LIB) -o $@
@@ -56,12 +60,28 @@ $(ISO): $(KERNEL) grub.cfg
 	cp grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
 	grub-mkrescue -o $@ $(ISO_DIR)
 
+$(FS_ISO): $(KERNEL) grub.cfg Makefile
+	mkdir -p $(FS_ISO_DIR)/boot/grub
+	cp $(KERNEL) $(FS_ISO_DIR)/boot/kernel.elf
+	sed 's/^set default=0$$/set default=fs-shell/' grub.cfg > $(FS_ISO_DIR)/boot/grub/grub.cfg
+	grub-mkrescue -o $@ $(FS_ISO_DIR)
+
 run: $(ISO)
 	qemu-system-x86_64 -smp 4 -cdrom $(ISO)
 
 run-audio: $(ISO)
 	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(ISO) -serial stdio -monitor none \
 		-audiodev $(AUDIO_BACKEND),id=audio,out.frequency=48000 -device AC97,audiodev=audio
+
+disk: $(DATA_IMG)
+
+$(DATA_IMG):
+	@set -eu; temp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$temp"' EXIT; \
+		truncate -s 64M "$$temp"; mkfs.fat -F 32 -n POTOMDATA "$$temp"; ln "$$temp" "$@"
+
+run-fs: $(FS_ISO) $(DATA_IMG)
+	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(FS_ISO) -boot order=d \
+		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" -display none -serial stdio -monitor none
 
 clean:
 	$(CARGO) clean

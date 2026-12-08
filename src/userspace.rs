@@ -47,6 +47,22 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
         );
         user_tss_init();
     }
+    let info = unsafe { MultibootInfo::try_from_addr(multiboot_info_addr) }
+        .expect("boot information has already been validated");
+    let command_line = info
+        .tags()
+        .find(|tag| tag.typ == 1)
+        .and_then(tag_as_str)
+        .unwrap_or("");
+    if command_line
+        .split_ascii_whitespace()
+        .any(|word| word == "--data-disk")
+    {
+        match fs::mount_data() {
+            Ok(()) => debug::log(Level::Info, format_args!("mounted IDE FAT32 at /data")),
+            Err(error) => debug::log(Level::Warn, format_args!("data disk unavailable ({error})")),
+        }
+    }
     let free_frames = crate::mem::free_frame_count().expect("count free frames");
     let builtin =
         unsafe { linked_bytes(&raw const builtin_user_start, &raw const builtin_user_end) };
@@ -61,13 +77,6 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
     run_elf("ELF", elf, "hello", core::iter::empty());
 
     let std_elf = unsafe { linked_bytes(&raw const std_elf_start, &raw const std_elf_end) };
-    let info = unsafe { MultibootInfo::try_from_addr(multiboot_info_addr) }
-        .expect("boot information has already been validated");
-    let command_line = info
-        .tags()
-        .find(|tag| tag.typ == 1)
-        .and_then(tag_as_str)
-        .unwrap_or("");
     let arguments = command_line
         .split_ascii_whitespace()
         .skip_while(|&word| word != "--")
@@ -169,7 +178,7 @@ extern "C" fn user_syscall(frame: &mut SyscallFrame) {
             0
         }
         5 => (-22i64) as u64,
-        fs_abi::OPEN..=fs_abi::CHDIR => {
+        fs_abi::OPEN..=fs_abi::CHDIR | fs_abi::WRITE..=fs_abi::SYNC_VOLUME => {
             fs::syscall(frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64
         }
         audio_abi::START..=audio_abi::STOP => ac97::syscall(frame.rax, frame.rdi, frame.rsi) as u64,

@@ -18,7 +18,7 @@ struct Snapshot {
     mode: u8,
 }
 
-// RTC is accessed only by the BSP's wall-clock syscall, with interrupts disabled.
+// Only the BSP reads the RTC.
 fn register(index: u8) -> u8 {
     unsafe {
         outb(INDEX, index);
@@ -43,11 +43,24 @@ fn snapshot() -> Option<Snapshot> {
 }
 
 pub(crate) fn unix_seconds() -> Option<u64> {
+    date_time().map(DateTime::unix_seconds)
+}
+
+pub(crate) struct DateTime {
+    pub year: u16,
+    pub month: u16,
+    pub day: u16,
+    pub hour: u16,
+    pub minute: u16,
+    pub second: u16,
+}
+
+pub(crate) fn date_time() -> Option<DateTime> {
     let mut previous = None;
     for _ in 0..4096 {
         let current = snapshot();
         if current.is_some() && current == previous {
-            return current?.unix_seconds();
+            return current?.date_time();
         }
         previous = current;
     }
@@ -55,7 +68,7 @@ pub(crate) fn unix_seconds() -> Option<u64> {
 }
 
 impl Snapshot {
-    fn unix_seconds(self) -> Option<u64> {
+    fn date_time(self) -> Option<DateTime> {
         let binary = self.mode & 4 != 0;
         let convert = |value: u8| {
             if binary {
@@ -83,28 +96,50 @@ impl Snapshot {
             return None;
         }
         let year = 2000 + year;
-        let months = [
-            31,
-            28 + u64::from(leap(year)),
-            31,
-            30,
-            31,
-            30,
-            31,
-            31,
-            30,
-            31,
-            30,
-            31,
-        ];
-        let month = month as usize - 1;
-        if !(1..=months[month]).contains(&day) {
+        if !(1..=month_lengths(year)[month as usize - 1]).contains(&day) {
             return None;
         }
-        let years: u64 = (1970..year).map(|year| 365 + u64::from(leap(year))).sum();
-        let days = years + months[..month].iter().sum::<u64>() + day - 1;
-        Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+        Some(DateTime {
+            year: year as u16,
+            month: month as u16,
+            day: day as u16,
+            hour: hour as u16,
+            minute: minute as u16,
+            second: second as u16,
+        })
     }
+}
+
+impl DateTime {
+    fn unix_seconds(self) -> u64 {
+        let year = u64::from(self.year);
+        let years: u64 = (1970..year).map(|year| 365 + u64::from(leap(year))).sum();
+        let months = month_lengths(year);
+        let days =
+            years + months[..usize::from(self.month) - 1].iter().sum::<u64>() + u64::from(self.day)
+                - 1;
+        days * 86_400
+            + u64::from(self.hour) * 3600
+            + u64::from(self.minute) * 60
+            + u64::from(self.second)
+    }
+}
+
+fn month_lengths(year: u64) -> [u64; 12] {
+    [
+        31,
+        28 + u64::from(leap(year)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ]
 }
 
 fn leap(year: u64) -> bool {

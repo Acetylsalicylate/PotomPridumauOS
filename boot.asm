@@ -441,7 +441,7 @@ bits 64
 section .bss
 alignb 16
 user_tss: resb 104
-user_interrupt_stack: resb 16384
+user_interrupt_stack: resb 65536
 user_interrupt_stack_top:
 saved_kernel_rsp: resq 1
 saved_kernel_cr3: resq 1

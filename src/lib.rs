@@ -4,9 +4,11 @@
 extern crate alloc;
 
 mod ac97;
+mod ata;
 #[path = "../userspace/src/audio_abi.rs"]
 mod audio_abi;
 mod debug;
+mod diskfs;
 mod fs;
 #[path = "../userspace/src/fs_abi.rs"]
 mod fs_abi;

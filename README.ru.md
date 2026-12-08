@@ -243,6 +243,37 @@ PC CMOS RTC в UTC с точностью до секунды и трактует
 `--file /music/example.wav` в конец строки `multiboot2` в GRUB.
 Демонстрация выведет число прочитанных байт.
 
+### Записываемый том и командная строка в QEMU
+
+`make run-fs` создаёт `potom-data.img` при первом запуске и подключает его
+к QEMU как первый IDE-диск. Для создания образа нужна утилита `mkfs.fat`
+из пакета `dosfstools`. Образ содержит FAT32 на 64 МиБ с меткой
+`POTOMDATA`. Ядро монтирует его в `/data` по параметру `--data-disk`.
+Команда запускает отдельный ISO с командной строкой по умолчанию в GRUB.
+
+```text
+/> cd /data
+/data> mkdir notes
+/data> write "notes/hello world.txt" "Hello from PotomPridumauOS"
+/data> append "notes/hello world.txt" "Another line"
+/data> cat "notes/hello world.txt"
+/data> sync
+/data> exit
+```
+
+`help` показывает доступные команды. `write` заменяет содержимое файла,
+`append` дописывает строку, а `sync` сбрасывает кеш IDE-диска.
+После `exit` можно остановить QEMU и снова выполнить `make run-fs`.
+`make clean` сохраняет образ. Чтобы открыть отдельный образ, укажите
+`make run-fs DATA_IMG=/путь/к/образу.img`.
+
+Эта версия работает с FAT32 на всём виртуальном диске. `mv` требует
+свободного имени назначения. Для проверки образа на хосте после
+остановки QEMU можно использовать `fsck.fat -n potom-data.img` и
+`mdir -i potom-data.img ::`.
+Системные вызовы 21–28 добавляют запись, изменение размера, синхронизацию
+и изменение каталогов к уже доступным операциям чтения.
+
 Чтобы увидеть результаты проверок в QEMU, выполните следующие команды.
 
 ```sh
@@ -264,7 +295,7 @@ qemu-system-x86_64 -smp 1 -cdrom build/PotomPridumauOS.iso -display none -serial
 ### Звук AC’97 в QEMU
 
 Запустите `make run-audio` и выберите **PotomPridumauOS (AC97 audio demo)**
-в GRUB, чтобы проиграть `/examples/snp1.wav`. Команда запускает QEMU с
+в GRUB, чтобы проиграть `/music/snp1.mp3`. Команда запускает QEMU с
 PulseAudio. Для PipeWire выполните `make run-audio AUDIO_BACKEND=pipewire`.
 
 Демонстрация проигрывает MP3 и WAV с 16-битным знаковым PCM. Поддерживаются

@@ -1,5 +1,6 @@
 /target/
 /build/
+/potom-data.img
 
 *.o
 *.elf

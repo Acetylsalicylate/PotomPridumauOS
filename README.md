@@ -235,6 +235,37 @@ The default `std-demo` lists `/` and reads `/examples/hello.txt`. To test a
 different file, add `--file /music/example.wav` after the existing arguments
 on the GRUB `multiboot2` line. The demo reports how many bytes it read.
 
+### Writable volume and filesystem shell in QEMU
+
+`make run-fs` creates `potom-data.img` on first use and attaches it as the
+primary IDE disk. Image creation uses `mkfs.fat` from `dosfstools`. The
+64 MiB FAT32 volume has the label `POTOMDATA`. This command boots a separate
+ISO with the filesystem shell as the default GRUB entry. The kernel mounts
+the disk at `/data`.
+
+```text
+/> cd /data
+/data> mkdir notes
+/data> write "notes/hello world.txt" "Hello from PotomPridumauOS"
+/data> append "notes/hello world.txt" "Another line"
+/data> cat "notes/hello world.txt"
+/data> sync
+/data> exit
+```
+
+Use `help` for the command list. `write` replaces the file contents,
+`append` adds a line, and `sync` flushes the IDE disk cache. Stop QEMU
+after `exit` and run `make run-fs` again to read the saved file.
+`make clean` preserves the data image. Use
+`make run-fs DATA_IMG=/path/to/disk.img` to select another image.
+
+This implementation uses FAT32 over the entire virtual disk. `mv`
+requires a free destination name. After QEMU stops, the host can
+inspect the image with `fsck.fat -n potom-data.img` or
+`mdir -i potom-data.img ::`.
+Filesystem syscalls 21–28 cover writes, resizing, syncing, and directory
+changes alongside the original read operations.
+
 To see the checks in QEMU:
 
 ```sh
@@ -256,7 +287,7 @@ receives Ctrl+D. COM1 accepts LF, CR, and CRLF line endings.
 ### AC'97 audio in QEMU
 
 Run `make run-audio` and select **PotomPridumauOS (AC97 audio demo)** in
-GRUB to play `/examples/snp1.wav`. The QEMU backend defaults to PulseAudio.
+GRUB to play `/music/snp1.mp3`. The QEMU backend defaults to PulseAudio.
 Use `make run-audio AUDIO_BACKEND=pipewire` to select PipeWire.
 
 The demo plays MP3 and signed 16-bit PCM WAV files from the boot filesystem.
