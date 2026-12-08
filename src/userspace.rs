@@ -6,6 +6,7 @@ use crate::debug::{self, Level};
 use crate::multiboot2::{MultibootInfo, tag_as_str};
 use crate::serial::{self, SerialWriter};
 use crate::vm::{self, PAGE_SIZE, USER_BASE, USER_END, UserSpace, VirtualMemoryError};
+use crate::{fs, fs_abi};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 const STACK_START: u64 = USER_END - 4 * PAGE;
@@ -87,7 +88,9 @@ fn run(space: &UserSpace, entry: u64, argc: usize, argv: u64) -> Result<i64, Vir
         space.map(address, &[], true, false)?;
     }
     // Match SysV function-entry alignment, with a zero return address.
-    Ok(unsafe { user_enter(entry, USER_END - 8, space.root(), argc, argv) })
+    let status = unsafe { user_enter(entry, USER_END - 8, space.root(), argc, argv) };
+    fs::reset_process();
+    Ok(status)
 }
 
 fn run_elf<'a>(label: &str, elf: &[u8], name: &'a str, arguments: impl Iterator<Item = &'a str>) {
@@ -145,7 +148,9 @@ struct SyscallFrame {
     r15_through_rbp: [u64; 9],
     rdi: u64,
     rsi: u64,
-    rdx_through_rbx: [u64; 3],
+    rdx: u64,
+    rcx: u64,
+    rbx: u64,
     rax: u64,
 }
 
@@ -162,6 +167,9 @@ extern "C" fn user_syscall(frame: &mut SyscallFrame) {
             0
         }
         5 => (-22i64) as u64,
+        fs_abi::OPEN..=fs_abi::CHDIR => {
+            fs::syscall(frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64
+        }
         _ => (-38i64) as u64,
     };
 }

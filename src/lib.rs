@@ -4,6 +4,9 @@
 extern crate alloc;
 
 mod debug;
+mod fs;
+#[path = "../userspace/src/fs_abi.rs"]
+mod fs_abi;
 pub mod heap;
 mod idt;
 mod init;

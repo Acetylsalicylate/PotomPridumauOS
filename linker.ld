@@ -30,6 +30,7 @@ SECTIONS
         *(.bss .bss.*)
     }
     _kernel_end = .;
+    ASSERT(_kernel_end <= 0x40000000, "kernel and boot filesystem exceed the boot identity map")
 
     /DISCARD/ :
     {

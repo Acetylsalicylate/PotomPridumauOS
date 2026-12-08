@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub(crate) mod abi;
+pub(crate) mod fs_abi;
 pub(crate) mod heap;
 
 pub use super::unsupported::{cleanup, unsupported, unsupported_err};

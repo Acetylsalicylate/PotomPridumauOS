@@ -1,13 +1,19 @@
 use core::arch::asm;
 
 pub(crate) fn syscall(number: u64, argument: u64, length: u64) -> u64 {
+    syscall4(number, argument, length, 0, 0)
+}
+
+pub(crate) fn syscall4(number: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let result: u64;
     unsafe {
         asm!(
             "int 0x80",
             inlateout("rax") number => result,
-            in("rdi") argument,
-            in("rsi") length,
+            in("rdi") a,
+            in("rsi") b,
+            in("rdx") c,
+            in("rcx") d,
         );
     }
     result

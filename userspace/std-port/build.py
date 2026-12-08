@@ -35,8 +35,31 @@ def configure_std(library):
         mod unsupported;
         mod potompridumau;
         pub use potompridumau::*;
-        pub(crate) use potompridumau::{abi, heap};
+        pub(crate) use potompridumau::{abi, fs_abi, heap};
     }''')
+    add_branch(std / "fs/mod.rs", '''    target_os = "potompridumau" => {
+        mod potompridumau;
+        use potompridumau as imp;
+        pub use potompridumau::{chdir, getcwd};
+        #[expect(dead_code)]
+        mod unsupported;
+    }''')
+    add_branch(std / "paths/mod.rs", '''    target_os = "potompridumau" => {
+        #[expect(dead_code)]
+        mod unsupported;
+        mod imp {
+            pub use crate::sys::fs::{chdir, getcwd};
+            pub use super::unsupported::{JoinPathsError, SplitPaths, current_exe, home_dir, join_paths, split_paths, temp_dir};
+        }
+    }''')
+    unix_path = std / "path/unix.rs"
+    path_source = unix_path.read_text()
+    marker = 'cfg!(any(unix, target_os = "hermit", target_os = "wasi", target_os = "motor"))'
+    if path_source.count(marker) != 1:
+        raise SystemExit(f"unsupported Rust Unix path source layout in {unix_path}")
+    unix_path.write_text(path_source.replace(marker, marker.replace(
+        'target_os = "wasi"', 'target_os = "wasi", target_os = "potompridumau"'
+    )))
     add_branch(std / "exit.rs", '''        target_os = "potompridumau" => crate::sys::pal::abi::exit(code),''',
                before="pub fn exit(code: i32) -> ! {\n    cfg_select! {")
     add_branch(std / "time/mod.rs", '''    target_os = "potompridumau" => {
@@ -98,9 +121,11 @@ def configure_std(library):
         (PORT / "thread.rs", std / "thread/potompridumau.rs"),
         (PORT / "env.rs", std / "env/potompridumau.rs"),
         (PORT / "args.rs", std / "args/potompridumau.rs"),
+        (PORT / "fs.rs", std / "fs/potompridumau.rs"),
         (PORT / "io_error.rs", std / "io/error/potompridumau.rs"),
         (PORT / "pal.rs", pal / "mod.rs"),
         (USERSPACE / "src/abi.rs", pal / "abi.rs"),
+        (USERSPACE / "src/fs_abi.rs", pal / "fs_abi.rs"),
         (USERSPACE / "src/heap.rs", pal / "heap.rs"),
     ]:
         shutil.copyfile(source, destination)
@@ -115,7 +140,8 @@ def main():
         raise SystemExit("install the matching rust-src component with its vendored dependencies")
 
     inputs = [*sorted(PORT.glob("*.rs")), *sorted(PORT.glob("*.json")), Path(__file__),
-              USERSPACE / "src/heap.rs", USERSPACE / "src/abi.rs", USERSPACE / "linker.ld"]
+              USERSPACE / "src/heap.rs", USERSPACE / "src/abi.rs",
+              USERSPACE / "src/fs_abi.rs", USERSPACE / "linker.ld"]
     fingerprint = hashlib.sha256(subprocess.check_output(["rustc", "-vV"]))
     fingerprint.update((upstream / "Cargo.lock").read_bytes())
     for path in inputs:

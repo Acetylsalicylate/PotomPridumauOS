@@ -1,8 +1,9 @@
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::env;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{env, fs};
 
 fn main() {
     let mut values: Vec<_> = (1..=5).map(|value| value * value).collect();
@@ -41,6 +42,7 @@ fn main() {
 
     let arguments: Vec<_> = env::args().collect();
     println!("std: argv={arguments:?}");
+    check_filesystem(&arguments);
 
     let key = "POTOM_STD_DEMO";
     assert!(env::vars_os().next().is_none());
@@ -77,4 +79,59 @@ fn main() {
             println!("std: stdin={line:?}");
         }
     }
+}
+
+fn check_filesystem(arguments: &[String]) {
+    assert_eq!(env::current_dir().unwrap(), Path::new("/"));
+    assert!(!fs::exists("").unwrap());
+    let root: Vec<_> = fs::read_dir("/")
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    println!("std: root filesystem={root:?}");
+
+    let sample = "/examples/hello.txt";
+    let requested = arguments
+        .windows(2)
+        .find(|pair| pair[0] == "--file")
+        .map(|pair| pair[1].as_str());
+    let Some(path) = requested.or_else(|| fs::exists(sample).unwrap().then_some(sample)) else {
+        return;
+    };
+    let absolute = fs::canonicalize(path).unwrap();
+    let parent = absolute.parent().unwrap();
+    let name = absolute.file_name().unwrap();
+    env::set_current_dir(parent).unwrap();
+    assert_eq!(env::current_dir().unwrap(), parent);
+    assert_eq!(fs::canonicalize(Path::new(name)).unwrap(), absolute);
+
+    let entry = fs::read_dir(".")
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name() == name)
+        .unwrap();
+    assert!(entry.file_type().unwrap().is_file());
+    let mut file = fs::File::open(entry.path()).unwrap();
+    let length = file.metadata().unwrap().len();
+    assert_eq!(entry.metadata().unwrap().len(), length);
+    let mut clone = file.try_clone().unwrap();
+    assert_eq!(file.seek(SeekFrom::End(0)).unwrap(), length);
+    assert_eq!(clone.read(&mut [0]).unwrap(), 0);
+    clone.rewind().unwrap();
+    let total = io::copy(&mut file, &mut io::sink()).unwrap();
+    assert_eq!(total, length);
+    assert_eq!(
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&absolute)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::ReadOnlyFilesystem
+    );
+    assert_eq!(
+        fs::metadata(absolute.join("child")).unwrap_err().kind(),
+        io::ErrorKind::NotADirectory
+    );
+    env::set_current_dir("/").unwrap();
+    println!("std: read {total} bytes from {}", absolute.display());
 }

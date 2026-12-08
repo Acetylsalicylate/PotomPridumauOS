@@ -486,6 +486,11 @@ std_elf_start:
     incbin "build/std-demo.elf"
 std_elf_end:
 
+global rootfs_start, rootfs_end
+rootfs_start:
+    incbin "build/rootfs.img"
+rootfs_end:
+
 section .text
 global user_tss_init
 user_tss_init:

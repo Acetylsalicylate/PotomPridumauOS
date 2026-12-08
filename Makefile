@@ -12,10 +12,12 @@ BUILD_DIR := build
 ISO_DIR   := $(BUILD_DIR)/isodir
 USER_ELF  := $(BUILD_DIR)/hello.elf
 STD_ELF   := $(BUILD_DIR)/std-demo.elf
+ROOTFS_DIR ?= rootfs
+ROOTFS_IMG := $(BUILD_DIR)/rootfs.img
 KERNEL    := $(BUILD_DIR)/kernel.elf
 ISO       := $(BUILD_DIR)/PotomPridumauOS.iso
 
-.PHONY: all rust run clean
+.PHONY: all rust run clean force-rootfs
 
 all: $(ISO)
 
@@ -27,16 +29,19 @@ $(USER_ELF): userspace/Cargo.toml userspace/Cargo.lock userspace/build.rs usersp
 		$(CARGO) build --release --locked --manifest-path userspace/Cargo.toml --target-dir $(BUILD_DIR)/userspace
 	cp $(BUILD_DIR)/userspace/$(TARGET)/release/hello $@
 
-$(STD_ELF): userspace/linker.ld userspace/src/abi.rs userspace/src/heap.rs \
+$(STD_ELF): userspace/linker.ld userspace/src/abi.rs userspace/src/fs_abi.rs userspace/src/heap.rs \
            $(wildcard userspace/std-port/* userspace/std-demo/Cargo.* userspace/std-demo/src/*.rs) | $(BUILD_DIR)
 	python3 userspace/std-port/build.py $@
 
-$(BUILD_DIR)/boot.o: boot.asm $(USER_ELF) $(STD_ELF) | $(BUILD_DIR)
+$(ROOTFS_IMG): tools/pack-rootfs.py force-rootfs | $(BUILD_DIR)
+	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@
+
+$(BUILD_DIR)/boot.o: boot.asm $(USER_ELF) $(STD_ELF) $(ROOTFS_IMG) | $(BUILD_DIR)
 	$(AS) $(ASFLAGS) $< -o $@
 
 rust: $(RUST_LIB)
 
-$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml $(wildcard src/*.rs)
+$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml userspace/src/fs_abi.rs $(wildcard src/*.rs)
 	$(CARGO) build --release
 
 $(KERNEL): $(BUILD_DIR)/boot.o $(RUST_LIB) linker.ld

@@ -201,7 +201,7 @@ RTC as UTC with one-second resolution and interprets two-digit years
 as 2000–2099. Use a UTC hardware clock (QEMU's default).
 `std::thread::sleep` waits for PIT interrupts with a tick of about 10 ms.
 The port is single-threaded, so `available_parallelism()` returns 1.
-Filesystem, network, and OS entropy use Rust's
+Network and OS entropy use Rust's
 unsupported-platform implementations. Panics abort the user program
 without unwinding.
 
@@ -212,6 +212,28 @@ for this invocation and Rust's vendored dependencies so it can run
 offline. It was verified with Rust 1.99.1 and uses internal Rust source
 layout that may change across toolchain versions. The installed
 `rust-src` is left intact.
+
+### Boot filesystem
+
+`make` packs `rootfs/` into the ISO's kernel image and exposes its files
+at `/` in userspace. To supply a different directory, including media
+files, build with `make ROOTFS_DIR=/path/to/files`. The directory contents
+are loaded into guest RAM at boot. Rebuild the ISO to change them.
+
+`std::fs` supports file reads, seeking, metadata, directory listing, and
+canonical paths. `std::env::current_dir` and `set_current_dir` use a
+working directory that starts at `/` for each program. The boot filesystem
+is read-only. Mutating operations return `ReadOnlyFilesystem`. The packer
+accepts regular files and directories.
+
+Filesystem syscalls 6–16 use RDI, RSI, RDX and RCX for arguments.
+The kernel bounds-checks user buffers and maintains up to 32 open handles
+per program. Handles are released when the program returns or faults.
+A cloned file shares the current position with its original.
+
+The default `std-demo` lists `/` and reads `/examples/hello.txt`. To test a
+different file, add `--file /music/example.wav` after the existing arguments
+on the GRUB `multiboot2` line. The demo reports how many bytes it read.
 
 To see the checks in QEMU:
 
