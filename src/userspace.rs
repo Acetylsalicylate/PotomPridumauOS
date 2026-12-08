@@ -1,5 +1,6 @@
 use core::arch::{asm, x86_64::__cpuid};
 use core::slice;
+use core::time::Duration;
 
 use crate::debug::{self, Level};
 use crate::multiboot2::{MultibootInfo, tag_as_str};
@@ -156,6 +157,11 @@ extern "C" fn user_syscall(frame: &mut SyscallFrame) {
         2 => crate::timer::elapsed_nanos(),
         3 => read(frame.rdi, frame.rsi) as u64,
         4 => crate::rtc::unix_seconds().map_or((-5i64) as u64, |seconds| seconds),
+        5 if frame.rsi < 1_000_000_000 => {
+            crate::timer::sleep_from_userspace(Duration::new(frame.rdi, frame.rsi as u32));
+            0
+        }
+        5 => (-22i64) as u64,
         _ => (-38i64) as u64,
     };
 }

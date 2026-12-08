@@ -174,8 +174,10 @@ returns the byte count or a negative error in RAX. Call 1 exits.
 Call 2 returns monotonic nanoseconds since PIT startup at timer-tick
 resolution. Call 3 reads up to 4096 bytes from COM1 into a writable user
 buffer and returns `-11` if there is no input yet. Call 4 returns Unix
-seconds from the RTC or a negative device error. The programs require
-an NX-capable CPU.
+seconds from the RTC or a negative device error. Call 5 sleeps for the
+duration in RDI (seconds) and RSI (nanoseconds, less than one billion).
+It returns 0 or `-22` for an invalid nanosecond field. The programs
+require an NX-capable CPU.
 
 Both Rust executables reserve a 512 KiB heap in their writable,
 non-executable ELF segment. The loader zeroes it and reclaims it on
@@ -190,10 +192,16 @@ comes first, with up to 63 additional arguments in one read-only page.
 For example, `multiboot2 /boot/kernel.elf -- demo 42` supplies
 `["std-demo", "demo", "42"]`.
 
+`std::env::{var, var_os, vars, vars_os, set_var, remove_var}` use a
+process-local environment that starts empty. Iterators hold a snapshot, so
+later updates do not affect entries already captured by the iterator.
+
 `std::time::Instant` uses the PIT. `SystemTime::now()` reads the PC CMOS
 RTC as UTC with one-second resolution and interprets two-digit years
-as 2000–2099. Use a UTC hardware clock (QEMU's default). The port is
-single-threaded, and filesystem, network, and OS entropy use Rust's
+as 2000–2099. Use a UTC hardware clock (QEMU's default).
+`std::thread::sleep` waits for PIT interrupts with a tick of about 10 ms.
+The port is single-threaded, so `available_parallelism()` returns 1.
+Filesystem, network, and OS entropy use Rust's
 unsupported-platform implementations. Panics abort the user program
 without unwinding.
 

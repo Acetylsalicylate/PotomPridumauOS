@@ -1,5 +1,6 @@
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::time::Duration;
 
 use crate::io::outb;
 use crate::pic;
@@ -12,6 +13,7 @@ const PIT_CHANNEL_0_PORT: u16 = 0x40;
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static DIVISOR: AtomicU64 = AtomicU64::new(0);
+static WAITING_FROM_USERSPACE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TimerError {
@@ -66,6 +68,28 @@ pub fn wait_until_ticks(target: u64) {
     }
 }
 
+/// Sleep on the BSP from a userspace interrupt gate, returning with IRQs disabled.
+pub(crate) fn sleep_from_userspace(duration: Duration) {
+    if duration.is_zero() {
+        return;
+    }
+
+    let interval = u128::from(DIVISOR.load(Ordering::Relaxed)) * 1_000_000_000;
+    // The first IRQ can arrive immediately if the current PIT period is ending.
+    let target = (duration.as_nanos() * u128::from(PIT_INPUT_FREQUENCY_HZ)).div_ceil(interval) + 1;
+    let mut elapsed = 0;
+    let mut previous = ticks();
+    WAITING_FROM_USERSPACE.store(true, Ordering::Relaxed);
+    while elapsed < target {
+        // STI defers interrupt delivery until HLT, so a pending IRQ wakes the CPU.
+        unsafe { asm!("sti; hlt; cli", options(nostack)) };
+        let current = ticks();
+        elapsed += u128::from(current.wrapping_sub(previous));
+        previous = current;
+    }
+    WAITING_FROM_USERSPACE.store(false, Ordering::Relaxed);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn timer_handler_inner(
     saved_stack: usize,
@@ -75,9 +99,10 @@ pub extern "C" fn timer_handler_inner(
     TICKS.fetch_add(1, Ordering::Relaxed);
     unsafe { pic::eoi(0) };
     crate::smp::broadcast_schedule_ipi();
-    // The synchronous boot program belongs to the BSP's boot context.
+    // The synchronous boot program belongs to the BSP's boot context. A sleep
+    // syscall still uses the user's page tables and the shared interrupt stack.
     let code_segment = unsafe { (saved_stack as *const u64).add(16).read() };
-    let context = if code_segment & 3 == 3 {
+    let context = if code_segment & 3 == 3 || WAITING_FROM_USERSPACE.load(Ordering::Relaxed) {
         crate::scheduler::SwitchContext {
             stack: saved_stack,
             fpu_state: fpu_saved as usize,

@@ -1,5 +1,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::env;
 use std::io::{self, Write};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn main() {
@@ -27,15 +29,30 @@ fn main() {
     }
     assert!(Vec::<u8>::new().try_reserve_exact(1024 * 1024).is_err());
 
-    let start = Instant::now();
-    let elapsed = (0..1_000_000)
-        .map(|_| start.elapsed())
-        .find(|elapsed| !elapsed.is_zero())
-        .expect("PIT clock did not advance");
-    println!("std: monotonic clock advanced by {elapsed:?}");
+    assert_eq!(thread::available_parallelism().unwrap().get(), 1);
+    thread::sleep(Duration::ZERO);
+    for delay in [Duration::from_nanos(1), Duration::from_millis(25)] {
+        let start = Instant::now();
+        thread::sleep(delay);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= delay, "sleep returned after {elapsed:?}");
+        println!("std: slept for {elapsed:?} (requested {delay:?})");
+    }
 
-    let arguments: Vec<_> = std::env::args().collect();
+    let arguments: Vec<_> = env::args().collect();
     println!("std: argv={arguments:?}");
+
+    let key = "POTOM_STD_DEMO";
+    assert!(env::vars_os().next().is_none());
+    // Userspace runs a single thread and starts with an empty environment.
+    unsafe { env::set_var(key, "first") };
+    let snapshot = env::vars();
+    unsafe { env::set_var(key, "значение=2") };
+    assert_eq!(env::var(key).unwrap(), "значение=2");
+    assert_eq!(snapshot.collect::<Vec<_>>(), [(key.into(), "first".into())]);
+    unsafe { env::remove_var(key) };
+    assert_eq!(env::var(key), Err(env::VarError::NotPresent));
+    println!("std: environment checks passed");
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     println!("std: Unix time={}", now.as_secs());

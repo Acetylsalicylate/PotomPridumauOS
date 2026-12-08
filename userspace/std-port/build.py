@@ -43,6 +43,23 @@ def configure_std(library):
         mod potompridumau;
         use potompridumau as imp;
     }''')
+    add_branch(std / "thread/mod.rs", '''    target_os = "potompridumau" => {
+        mod potompridumau;
+        pub use potompridumau::{available_parallelism, sleep};
+        #[expect(dead_code)]
+        mod unsupported;
+        pub use unsupported::{Thread, current_os_id, set_name, yield_now, DEFAULT_MIN_STACK_SIZE};
+    }''')
+    env = std / "env/mod.rs"
+    source = env.read_text()
+    marker = '#[cfg(any(\n'
+    if source.count(marker) != 1:
+        raise SystemExit(f"unsupported Rust env source layout in {env}")
+    env.write_text(source.replace(marker, f'{marker}    target_os = "potompridumau",\n'))
+    add_branch(env, '''    target_os = "potompridumau" => {
+        mod potompridumau;
+        pub use potompridumau::*;
+    }''')
     args = std / "args/mod.rs"
     original = args.read_text()
     marker = '#[cfg(any(\n'
@@ -78,6 +95,8 @@ def configure_std(library):
         (PORT / "alloc.rs", std / "alloc/potompridumau.rs"),
         (PORT / "stdio.rs", std / "stdio/potompridumau.rs"),
         (PORT / "time.rs", std / "time/potompridumau.rs"),
+        (PORT / "thread.rs", std / "thread/potompridumau.rs"),
+        (PORT / "env.rs", std / "env/potompridumau.rs"),
         (PORT / "args.rs", std / "args/potompridumau.rs"),
         (PORT / "io_error.rs", std / "io/error/potompridumau.rs"),
         (PORT / "pal.rs", pal / "mod.rs"),
