@@ -6,7 +6,7 @@ use crate::debug::{self, Level};
 use crate::multiboot2::{MultibootInfo, tag_as_str};
 use crate::serial::{self, SerialWriter};
 use crate::vm::{self, PAGE_SIZE, USER_BASE, USER_END, UserSpace, VirtualMemoryError};
-use crate::{fs, fs_abi};
+use crate::{ac97, audio_abi, fs, fs_abi};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 const STACK_START: u64 = USER_END - 4 * PAGE;
@@ -89,6 +89,7 @@ fn run(space: &UserSpace, entry: u64, argc: usize, argv: u64) -> Result<i64, Vir
     }
     // Match SysV function-entry alignment, with a zero return address.
     let status = unsafe { user_enter(entry, USER_END - 8, space.root(), argc, argv) };
+    ac97::reset_process();
     fs::reset_process();
     Ok(status)
 }
@@ -170,6 +171,7 @@ extern "C" fn user_syscall(frame: &mut SyscallFrame) {
         fs_abi::OPEN..=fs_abi::CHDIR => {
             fs::syscall(frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64
         }
+        audio_abi::START..=audio_abi::STOP => ac97::syscall(frame.rax, frame.rdi, frame.rsi) as u64,
         _ => (-38i64) as u64,
     };
 }

@@ -3,6 +3,9 @@
 
 extern crate alloc;
 
+mod ac97;
+#[path = "../userspace/src/audio_abi.rs"]
+mod audio_abi;
 mod debug;
 mod fs;
 #[path = "../userspace/src/fs_abi.rs"]
@@ -16,6 +19,7 @@ mod kernel;
 mod keyboard;
 pub mod mem;
 mod multiboot2;
+pub mod pci;
 mod pic;
 mod rtc;
 pub mod scheduler;

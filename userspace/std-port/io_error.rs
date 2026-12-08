@@ -13,6 +13,8 @@ pub fn decode_error_kind(code: i32) -> ErrorKind {
     match code {
         2 => ErrorKind::NotFound,
         11 => ErrorKind::WouldBlock,
+        16 => ErrorKind::ResourceBusy,
+        19 => ErrorKind::NotFound,
         20 => ErrorKind::NotADirectory,
         21 => ErrorKind::IsADirectory,
         22 => ErrorKind::InvalidInput,
@@ -31,6 +33,8 @@ pub fn error_string(code: i32) -> String {
         9 => "bad file descriptor".into(),
         11 => "input would block".into(),
         14 => "invalid user buffer".into(),
+        16 => "device busy".into(),
+        19 => "device not found".into(),
         20 => "not a directory".into(),
         21 => "is a directory".into(),
         22 => "invalid argument".into(),

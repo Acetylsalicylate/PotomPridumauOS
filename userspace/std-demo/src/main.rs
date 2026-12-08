@@ -5,6 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
+mod audio;
+
 fn main() {
     let mut values: Vec<_> = (1..=5).map(|value| value * value).collect();
     values.push(36);
@@ -42,6 +44,16 @@ fn main() {
 
     let arguments: Vec<_> = env::args().collect();
     println!("std: argv={arguments:?}");
+    if let Some(index) = arguments.iter().position(|argument| argument == "--play") {
+        let Some(path) = arguments.get(index + 1) else {
+            eprintln!("audio: --play needs a WAV path");
+            std::process::exit(1);
+        };
+        if let Err(error) = audio::play(path) {
+            eprintln!("audio: {path}: {error}");
+            std::process::exit(1);
+        }
+    }
     check_filesystem(&arguments);
 
     let key = "POTOM_STD_DEMO";

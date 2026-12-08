@@ -252,3 +252,15 @@ enabled by removing `-display none`. Select **PotomPridumauOS (COM1 input
 demo)** in the GRUB window, then type into the terminal attached to
 `-serial stdio`. The demo reads and prints lines until the serial stream
 receives Ctrl+D. COM1 accepts LF, CR, and CRLF line endings.
+
+### AC'97 audio in QEMU
+
+Run `make run-audio` and select **PotomPridumauOS (AC97 audio demo)** in
+GRUB to play `/examples/snp1.wav`. The QEMU backend defaults to PulseAudio.
+Use `make run-audio AUDIO_BACKEND=pipewire` to select PipeWire.
+
+The demo reads stereo, signed 16-bit PCM WAV files at 48 kHz from the
+boot filesystem. To play another file of that format, put it in the ISO
+and edit the path after `--play` on the GRUB `multiboot2` line. The driver
+streams through a fixed DMA ring while the demo waits for free slots using
+the PIT. The player keeps only the current file block in userspace memory.
