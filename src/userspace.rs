@@ -9,7 +9,8 @@ use crate::vm::{self, PAGE_SIZE, USER_BASE, USER_END, UserSpace, VirtualMemoryEr
 use crate::{ac97, audio_abi, fs, fs_abi};
 
 const PAGE: u64 = PAGE_SIZE as u64;
-const STACK_START: u64 = USER_END - 4 * PAGE;
+// Userspace decoders keep per-frame scratch space on the stack.
+const STACK_START: u64 = USER_END - 32 * PAGE;
 const ARGV_PAGE: u64 = STACK_START - 2 * PAGE; // Guard page between argv and stack.
 const MAX_ARGS: usize = 64;
 const POINTER_BYTES: usize = size_of::<u64>();

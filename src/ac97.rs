@@ -14,7 +14,10 @@ use crate::vm;
 const MIXER_RESET: u16 = 0x00;
 const MASTER_VOLUME: u16 = 0x02;
 const PCM_VOLUME: u16 = 0x18;
+const EXT_AUDIO_ID: u16 = 0x28;
+const EXT_AUDIO_CONTROL: u16 = 0x2a;
 const FRONT_DAC_RATE: u16 = 0x2c;
+const VARIABLE_RATE: u16 = 1 << 0;
 
 const PO_BDBAR: u16 = 0x10;
 const PO_CIV: u16 = 0x14;
@@ -67,7 +70,7 @@ struct Playback {
 }
 
 impl Playback {
-    fn open() -> Result<Self, i64> {
+    fn open(rate: u16) -> Result<Self, i64> {
         let device = pci::find_ac97().ok_or(-19i64)?;
         let mixer = device
             .read_bar_io(0)
@@ -82,13 +85,18 @@ impl Playback {
         wait_for(|| unsafe { inl(bus_master + GLOBAL_STATUS) } & CODEC_READY != 0)?;
 
         unsafe {
+            outb(bus_master + PO_CONTROL, 0);
             outw(mixer + MIXER_RESET, 0);
-            if inw(mixer + FRONT_DAC_RATE) != abi::SAMPLE_RATE as u16 {
-                return Err(DEVICE_ERROR);
+            if inw(mixer + EXT_AUDIO_ID) & VARIABLE_RATE != 0 {
+                let control = inw(mixer + EXT_AUDIO_CONTROL);
+                outw(mixer + EXT_AUDIO_CONTROL, control | VARIABLE_RATE);
+                outw(mixer + FRONT_DAC_RATE, rate);
+            }
+            if inw(mixer + FRONT_DAC_RATE) != rate {
+                return Err(-95);
             }
             outw(mixer + MASTER_VOLUME, 0);
             outw(mixer + PCM_VOLUME, 0x0808);
-            outb(bus_master + PO_CONTROL, 0);
             outb(bus_master + PO_CONTROL, RESET);
         }
         wait_for(|| unsafe { inb(bus_master + PO_CONTROL) } & RESET == 0)?;
@@ -227,7 +235,16 @@ fn dispatch(
             if playback.is_some() {
                 return Err(-16);
             }
-            *playback = Some(Playback::open()?);
+            let rate = match address {
+                0 => abi::MAX_SAMPLE_RATE as u16,
+                rate if (u64::from(abi::MIN_SAMPLE_RATE)..=u64::from(abi::MAX_SAMPLE_RATE))
+                    .contains(&rate) =>
+                {
+                    rate as u16
+                }
+                _ => return Err(-22),
+            };
+            *playback = Some(Playback::open(rate)?);
             Ok(0)
         }
         abi::QUEUE => {

@@ -31,6 +31,7 @@ $(USER_ELF): userspace/Cargo.toml userspace/Cargo.lock userspace/build.rs usersp
 	cp $(BUILD_DIR)/userspace/$(TARGET)/release/hello $@
 
 $(STD_ELF): userspace/linker.ld userspace/src/abi.rs userspace/src/audio_abi.rs userspace/src/fs_abi.rs userspace/src/heap.rs \
+           $(wildcard userspace/vendor/*/Cargo.toml userspace/vendor/*/src/*.rs userspace/vendor/*/src/*/*.rs) \
            $(wildcard userspace/std-port/* userspace/std-demo/Cargo.* userspace/std-demo/src/*.rs) | $(BUILD_DIR)
 	python3 userspace/std-port/build.py $@
 

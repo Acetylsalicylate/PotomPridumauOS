@@ -158,7 +158,7 @@ independently linked Rust executables, `build/hello.elf` on `core` and
 `alloc` and `build/std-demo.elf` on the ported Rust `std`. Both ELF
 files are embedded in the ISO's kernel image. The loader accepts
 page-aligned, non-overlapping loadable segments within its fixed user
-window. Each program gets a private address space, an NX stack with a
+window. Each program gets a private address space, a 128 KiB NX stack with a
 guard page, and supervisor-only kernel mappings. A synchronous user
 exception returns control to the boot code with status `-1`.
 
@@ -259,8 +259,13 @@ Run `make run-audio` and select **PotomPridumauOS (AC97 audio demo)** in
 GRUB to play `/examples/snp1.wav`. The QEMU backend defaults to PulseAudio.
 Use `make run-audio AUDIO_BACKEND=pipewire` to select PipeWire.
 
-The demo reads stereo, signed 16-bit PCM WAV files at 48 kHz from the
-boot filesystem. To play another file of that format, put it in the ISO
-and edit the path after `--play` on the GRUB `multiboot2` line. The driver
-streams through a fixed DMA ring while the demo waits for free slots using
-the PIT. The player keeps only the current file block in userspace memory.
+The demo plays MP3 and signed 16-bit PCM WAV files from the boot filesystem.
+It supports mono and stereo from 8 to 48 kHz and programs the AC’97 DAC
+to match the file's sample rate. Mono is sent to both output channels.
+Put your file in the ISO and edit the path after `--play` on the GRUB
+`multiboot2` line, for example `--play /music/track.mp3`.
+
+The `nanomp3` decoder and its core are vendored under `userspace/vendor/`
+for offline builds. The demo reads and decodes the file in blocks and waits
+for free DMA slots using the PIT. An MP3 track must keep a constant sample
+rate and channel count throughout the stream.

@@ -46,7 +46,7 @@ fn main() {
     println!("std: argv={arguments:?}");
     if let Some(index) = arguments.iter().position(|argument| argument == "--play") {
         let Some(path) = arguments.get(index + 1) else {
-            eprintln!("audio: --play needs a WAV path");
+            eprintln!("audio: --play needs an MP3 or WAV path");
             std::process::exit(1);
         };
         if let Err(error) = audio::play(path) {

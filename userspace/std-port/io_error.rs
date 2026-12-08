@@ -20,7 +20,7 @@ pub fn decode_error_kind(code: i32) -> ErrorKind {
         22 => ErrorKind::InvalidInput,
         30 => ErrorKind::ReadOnlyFilesystem,
         36 => ErrorKind::InvalidFilename,
-        38 => ErrorKind::Unsupported,
+        38 | 95 => ErrorKind::Unsupported,
         _ => ErrorKind::Uncategorized,
     }
 }
@@ -43,6 +43,7 @@ pub fn error_string(code: i32) -> String {
         34 => "buffer too small".into(),
         36 => "path is too long".into(),
         38 => "unsupported syscall".into(),
+        95 => "operation not supported by the device".into(),
         _ => format!("OS error {code}"),
     }
 }
