@@ -1,0 +1,1119 @@
+use alloc::vec::Vec;
+use core::arch::asm;
+use core::fmt;
+use core::ptr;
+use core::sync::atomic::{Ordering, fence};
+
+use crate::debug::{self, Level};
+use crate::mem::{self, FrameBlock};
+use crate::pci::{PciDevice, pci_read_u32};
+use crate::smp;
+use crate::timer;
+use crate::vm::{self, PageFlags};
+
+const PAGE: usize = mem::FRAME_SIZE;
+const MMIO_BASE: u64 = 0xffff_a000_0000_0000;
+const MSIX_BASE: u64 = 0xffff_a100_0000_0000;
+const MMIO_WINDOW: usize = 1024 * 1024;
+const DMA_BASE: u64 = 0xffff_b000_0000_0000;
+const IDENTITY_LIMIT: u64 = 1 << 30;
+
+const RUN: u32 = 1;
+const RESET: u32 = 1 << 1;
+const INTERRUPT_ENABLE: u32 = 1 << 2;
+const EVENT_INTERRUPT: u32 = 1 << 3;
+const EVENT_HANDLER_BUSY: u64 = 1 << 3;
+const HALTED: u32 = 1;
+const HOST_ERROR: u32 = (1 << 2) | (1 << 12);
+const NOT_READY: u32 = 1 << 11;
+
+const CONNECTED: u32 = 1;
+const PORT_ENABLED: u32 = 1 << 1;
+const PORT_RESET: u32 = 1 << 4;
+const PORT_POWER: u32 = 1 << 9;
+const CONNECT_CHANGE: u32 = 1 << 17;
+const RESET_CHANGE: u32 = 1 << 21;
+const WARM_RESET_CHANGE: u32 = 1 << 19;
+const WARM_RESET: u32 = 1 << 31;
+const PORT_CHANGE_BITS: u32 = 0x00fe_0000;
+// Preserve the RW fields when changing PORTSC. PED and the change bits are W1C.
+const PORT_RW_BITS: u32 = (0xf << 5) | PORT_POWER | (3 << 14) | (7 << 25);
+
+const ENABLE_SLOT: u32 = 9;
+const DISABLE_SLOT: u32 = 10;
+const ADDRESS_DEVICE: u32 = 11;
+const EVALUATE_CONTEXT: u32 = 13;
+const STOP_ENDPOINT: u32 = 15;
+const TRANSFER_EVENT: u32 = 32;
+const COMMAND_EVENT: u32 = 33;
+const PORT_EVENT: u32 = 34;
+const HOST_EVENT: u32 = 37;
+const SUCCESS: u8 = 1;
+const SLOT_NOT_ENABLED: u8 = 11;
+const SHORT_PACKET: u8 = 13;
+
+const COMMAND_TRBS: usize = PAGE / 16;
+const EVENT_TRBS: usize = PAGE / 16;
+const EP0_OFFSET: usize = 2048;
+const EP0_TRBS: usize = 128;
+const DEVICE_DESCRIPTOR_SIZE: usize = 18;
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Error {
+    Mmio,
+    Capabilities,
+    Dma,
+    Allocation,
+    Timeout(&'static str),
+    Host,
+    Command(u32, u8),
+    SlotCleanup(u8),
+    Transfer(u8),
+    Disconnected,
+    Speed,
+    Descriptor,
+    LegacyDevice,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout(operation) => write!(output, "{} timed out", operation),
+            Self::Command(kind, code) => write!(output, "command {} returned {}", kind, code),
+            Self::SlotCleanup(code) => write!(output, "disabling a slot returned {}", code),
+            Self::Transfer(code) => write!(output, "EP0 transfer returned {}", code),
+            other => write!(output, "{:?}", other),
+        }
+    }
+}
+
+fn deadline(milliseconds: u64) -> u64 {
+    timer::ticks() + (milliseconds * u64::from(timer::DEFAULT_FREQUENCY_HZ)).div_ceil(1000) + 1
+}
+
+fn wait(
+    milliseconds: u64,
+    name: &'static str,
+    mut ready: impl FnMut() -> bool,
+) -> Result<(), Error> {
+    let end = deadline(milliseconds);
+    loop {
+        if ready() {
+            return Ok(());
+        }
+        if timer::ticks() >= end {
+            return Err(Error::Timeout(name));
+        }
+        timer::wait_until_ticks(timer::ticks() + 1);
+    }
+}
+
+struct Registers {
+    address: u64,
+    mapped: usize,
+    limit: usize,
+}
+
+impl Registers {
+    fn new(device: PciDevice) -> Result<Self, Error> {
+        let (physical, size) = device.memory_bar(0).ok_or(Error::Mmio)?;
+        let size = size.min(MMIO_WINDOW as u64) as usize;
+        if size < PAGE {
+            return Err(Error::Mmio);
+        }
+        Self::map(Self::location(device, MMIO_BASE), physical, size)
+    }
+
+    fn location(device: PciDevice, base: u64) -> u64 {
+        let index =
+            (u64::from(device.bus) << 8) | (u64::from(device.slot) << 3) | u64::from(device.func);
+        base + index * MMIO_WINDOW as u64
+    }
+
+    fn map(address: u64, physical: u64, length: usize) -> Result<Self, Error> {
+        if physical % PAGE as u64 != 0 {
+            return Err(Error::Mmio);
+        }
+        let mut registers = Self {
+            address,
+            mapped: 0,
+            limit: length,
+        };
+        while registers.mapped < registers.limit {
+            let offset = registers.mapped as u64;
+            vm::map_mmio_page(registers.address + offset, physical + offset)
+                .map_err(|_| Error::Mmio)?;
+            registers.mapped += PAGE;
+        }
+        Ok(registers)
+    }
+
+    fn contains(&self, offset: usize, bytes: usize) -> bool {
+        offset <= self.limit && bytes <= self.limit - offset
+    }
+
+    fn read(&self, offset: usize) -> u32 {
+        unsafe { ptr::read_volatile((self.address as usize + offset) as *const u32) }
+    }
+
+    fn write(&self, offset: usize, value: u32) {
+        unsafe { ptr::write_volatile((self.address as usize + offset) as *mut u32, value) };
+    }
+
+    fn write64(&self, offset: usize, value: u64) {
+        self.write(offset, value as u32);
+        self.write(offset + 4, (value >> 32) as u32);
+    }
+}
+
+impl Drop for Registers {
+    fn drop(&mut self) {
+        for offset in (0..self.mapped).step_by(PAGE) {
+            let _ = vm::unmap_page(self.address + offset as u64);
+        }
+    }
+}
+
+const MSIX_ENABLE: u16 = 1 << 15;
+const MSIX_FUNCTION_MASK: u16 = 1 << 14;
+
+struct Msix {
+    pci: PciDevice,
+    capability: u8,
+}
+
+impl Msix {
+    fn enable(pci: PciDevice) -> Option<Self> {
+        let message = smp::local_msi_address()?;
+        let capability = pci.capability(0x11)?;
+        if capability > 0xf4 {
+            return None;
+        }
+        let read = |offset| pci_read_u32(pci.bus, pci.slot, pci.func, offset);
+        let entries = ((read(capability) >> 16) & 0x7ff) as usize + 1;
+        let table = read(capability + 4);
+        let offset = u64::from(table & !7);
+        let (bar, bar_size) = pci.memory_bar((table & 7) as u8)?;
+        let end = offset + (entries * 16) as u64;
+        if end > bar_size {
+            return None;
+        }
+        let physical = bar.checked_add(offset)?;
+        let in_page = (physical % PAGE as u64) as usize;
+        let table = Registers::map(
+            Registers::location(pci, MSIX_BASE),
+            physical - in_page as u64,
+            in_page + entries * 16,
+        )
+        .ok()?;
+
+        pci.update_capability_control(capability, 0, MSIX_FUNCTION_MASK);
+        if let Some(msi) = pci.capability(0x05) {
+            pci.update_capability_control(msi, 1, 0);
+        }
+        // Only interrupter zero is used. Mask stale entries left by firmware.
+        for entry in 0..entries {
+            table.write(in_page + entry * 16 + 12, 1);
+        }
+        table.write(in_page, message);
+        table.write(in_page + 4, 0);
+        table.write(in_page + 8, u32::from(super::IRQ_VECTOR));
+        table.write(in_page + 12, 0);
+        let _ = table.read(in_page + 12); // Flush posted writes before unmasking.
+        pci.update_capability_control(capability, MSIX_FUNCTION_MASK, MSIX_ENABLE);
+        Some(Self { pci, capability })
+    }
+}
+
+impl Drop for Msix {
+    fn drop(&mut self) {
+        self.pci
+            .update_capability_control(self.capability, MSIX_ENABLE, MSIX_FUNCTION_MASK);
+    }
+}
+
+struct Dma {
+    block: FrameBlock,
+    address: u64,
+    mapped: usize,
+}
+
+impl Dma {
+    fn new(order: u8) -> Result<Self, Error> {
+        let block = mem::allocate_block(order).map_err(|_| Error::Dma)?;
+        let physical = block.start_address();
+        let size = block.frame_count() * PAGE;
+        let mut dma = Self {
+            block,
+            address: physical,
+            mapped: 0,
+        };
+        if physical + size as u64 > IDENTITY_LIMIT {
+            dma.address += DMA_BASE;
+            while dma.mapped < size {
+                let offset = dma.mapped as u64;
+                vm::map_page(
+                    dma.address + offset,
+                    physical + offset,
+                    PageFlags::KERNEL_READ_WRITE,
+                )
+                .map_err(|_| Error::Dma)?;
+                dma.mapped += PAGE;
+            }
+        }
+        dma.clear();
+        Ok(dma)
+    }
+
+    fn physical(&self) -> u64 {
+        self.block.start_address()
+    }
+
+    fn clear(&self) {
+        for offset in (0..self.block.frame_count() * PAGE).step_by(8) {
+            self.write64(offset, 0);
+        }
+    }
+
+    fn read32(&self, offset: usize) -> u32 {
+        unsafe { ptr::read_volatile((self.address as usize + offset) as *const u32) }
+    }
+
+    fn write32(&self, offset: usize, value: u32) {
+        unsafe { ptr::write_volatile((self.address as usize + offset) as *mut u32, value) };
+    }
+
+    fn write64(&self, offset: usize, value: u64) {
+        unsafe { ptr::write_volatile((self.address as usize + offset) as *mut u64, value) };
+    }
+}
+
+impl Drop for Dma {
+    fn drop(&mut self) {
+        for offset in (0..self.mapped).step_by(PAGE) {
+            let _ = vm::unmap_page(self.address + offset as u64);
+        }
+        let _ = mem::free_block(self.block);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Trb {
+    parameter: u64,
+    status: u32,
+    control: u32,
+}
+
+impl Trb {
+    fn new(kind: u32, parameter: u64, status: u32, flags: u32) -> Self {
+        Self {
+            parameter,
+            status,
+            control: (kind << 10) | flags,
+        }
+    }
+
+    fn kind(self) -> u32 {
+        (self.control >> 10) & 0x3f
+    }
+
+    fn completion(self) -> u8 {
+        (self.status >> 24) as u8
+    }
+
+    fn slot(self) -> u8 {
+        (self.control >> 24) as u8
+    }
+}
+
+struct Producer {
+    index: usize,
+    cycle: bool,
+}
+
+impl Producer {
+    fn new() -> Self {
+        Self {
+            index: 0,
+            cycle: true,
+        }
+    }
+
+    // Only one request is in flight per ring. Publish the first TRB last, so
+    // the controller never encounters a partially written control transfer.
+    fn submit<const N: usize>(
+        &mut self,
+        dma: &Dma,
+        base: usize,
+        count: usize,
+        trbs: [Trb; N],
+    ) -> [u64; N] {
+        let start = base + self.index * 16;
+        let first_cycle = self.cycle;
+        let mut addresses = [0; N];
+        for (number, trb) in trbs.into_iter().enumerate() {
+            let offset = base + self.index * 16;
+            addresses[number] = dma.physical() + offset as u64;
+            Self::write(dma, offset, trb, self.cycle ^ (number == 0));
+            self.index += 1;
+            if self.index == count - 1 {
+                let link = Trb::new(6, dma.physical() + base as u64, 0, 1 << 1);
+                Self::write(dma, base + self.index * 16, link, self.cycle);
+                self.index = 0;
+                self.cycle = !self.cycle;
+            }
+        }
+        fence(Ordering::Release);
+        dma.write32(start + 12, trbs[0].control | u32::from(first_cycle));
+        addresses
+    }
+
+    fn write(dma: &Dma, offset: usize, trb: Trb, cycle: bool) {
+        dma.write64(offset, trb.parameter);
+        dma.write32(offset + 8, trb.status);
+        dma.write32(offset + 12, trb.control | u32::from(cycle));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Protocol {
+    major: u8,
+    minor: u8,
+    slot_type: u32,
+    packet_sizes: [u16; 16],
+}
+
+struct Device {
+    slot: u8,
+    memory: Dma,
+    ep0: Producer,
+}
+
+struct Port {
+    protocol: Option<Protocol>,
+    device: Option<Device>,
+    attempted: bool,
+}
+
+struct Capabilities {
+    operational: usize,
+    interrupter: usize,
+    doorbells: usize,
+    slots: u8,
+    context_size: usize,
+    scratchpads: usize,
+    ports: Vec<Port>,
+}
+
+impl Capabilities {
+    fn read(regs: &Registers) -> Result<Self, Error> {
+        let version = regs.read(0);
+        let operational = (version & 0xff) as usize;
+        let params = regs.read(4);
+        let slots = params as u8;
+        let port_count = (params >> 24) as usize;
+        let doorbells = (regs.read(0x14) & !3) as usize;
+        let runtime = (regs.read(0x18) & !0x1f) as usize;
+        if version >> 16 < 0x0100
+            || operational < 0x20
+            || operational % 4 != 0
+            || slots == 0
+            || port_count == 0
+            || (params >> 8) & 0x7ff == 0
+            || doorbells < 0x20
+            || runtime < 0x20
+            || !regs.contains(operational, 0x400 + 16 * port_count)
+            || !regs.contains(doorbells, 4 * (usize::from(slots) + 1))
+            || !regs.contains(runtime, 0x40)
+        {
+            return Err(Error::Capabilities);
+        }
+        let hcc = regs.read(0x10);
+        let mut ports = Vec::new();
+        ports
+            .try_reserve_exact(port_count)
+            .map_err(|_| Error::Allocation)?;
+        ports.resize_with(port_count, || Port {
+            protocol: None,
+            device: None,
+            attempted: false,
+        });
+        if hcc >> 16 == 0 {
+            return Err(Error::Capabilities);
+        }
+        let mut offset = (hcc >> 16) as usize * 4;
+        loop {
+            if offset < 0x20 || !regs.contains(offset, 4) {
+                return Err(Error::Capabilities);
+            }
+            let header = regs.read(offset);
+            let next = ((header >> 8) & 0xff) as usize * 4;
+            match header as u8 {
+                1 => {
+                    if !regs.contains(offset, 8) {
+                        return Err(Error::Capabilities);
+                    }
+                    // The xHCI firmware ownership semaphore also exists on
+                    // current PCI controllers. Stop its SMI sources at handoff.
+                    regs.write(offset, header | (1 << 24));
+                    wait(1000, "firmware handoff", || {
+                        regs.read(offset) & (1 << 16) == 0
+                    })?;
+                    let control = regs.read(offset + 4);
+                    const PRESERVE: u32 = (7 << 1) | (0xff << 5) | (7 << 17);
+                    regs.write(offset + 4, (control & PRESERVE) | (7 << 29));
+                }
+                2 => Self::protocol(regs, offset, header, next, &mut ports)?,
+                _ => {}
+            }
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+        let scratch = regs.read(8);
+        Ok(Self {
+            operational,
+            interrupter: runtime + 0x20,
+            doorbells,
+            slots,
+            context_size: if hcc & (1 << 2) == 0 { 32 } else { 64 },
+            scratchpads: (((scratch >> 27) & 0x1f) | (((scratch >> 21) & 0x1f) << 5)) as usize,
+            ports,
+        })
+    }
+
+    fn protocol(
+        regs: &Registers,
+        offset: usize,
+        header: u32,
+        next: usize,
+        ports: &mut [Port],
+    ) -> Result<(), Error> {
+        let major = (header >> 24) as u8;
+        if !matches!(major, 2 | 3) {
+            return Ok(());
+        }
+        if !regs.contains(offset, 16) {
+            return Err(Error::Capabilities);
+        }
+        if regs.read(offset + 4) != u32::from_le_bytes(*b"USB ") {
+            return Ok(());
+        }
+        let info = regs.read(offset + 8);
+        let start = (info & 0xff) as usize;
+        let count = ((info >> 8) & 0xff) as usize;
+        let speeds = (info >> 28) as usize;
+        let length = 16 + 4 * speeds;
+        if count == 0 {
+            return Ok(());
+        }
+        if start == 0
+            || start - 1 + count > ports.len()
+            || !regs.contains(offset, length)
+            || next != 0 && next < length
+        {
+            return Err(Error::Capabilities);
+        }
+        let mut protocol = Protocol {
+            major,
+            minor: (header >> 16) as u8,
+            slot_type: regs.read(offset + 12) & 0x1f,
+            packet_sizes: [0; 16],
+        };
+        if speeds == 0 {
+            if major == 2 {
+                protocol.packet_sizes[1..=3].copy_from_slice(&[8, 8, 64]);
+            } else {
+                protocol.packet_sizes[4..=7].fill(512);
+            }
+        }
+        for index in 0..speeds {
+            let psi = regs.read(offset + 16 + 4 * index);
+            let id = (psi & 0xf) as usize;
+            if id == 0 {
+                continue;
+            }
+            let rate = u64::from(psi >> 16) * 1000u64.pow((psi >> 4) & 3);
+            protocol.packet_sizes[id] = match (major, rate) {
+                (2, 1_500_000 | 12_000_000) => 8,
+                (2, 480_000_000) => 64,
+                (3, _) => 512,
+                _ => 0,
+            };
+        }
+
+        for port in &mut ports[start - 1..start - 1 + count] {
+            if port.protocol.replace(protocol).is_some() {
+                return Err(Error::Capabilities);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Controller {
+    pci: PciDevice,
+    regs: Registers,
+    caps: Capabilities,
+    msix: Option<Msix>,
+    pending_device: Option<Device>,
+    event_dequeue_dirty: bool,
+    ports_changed: bool,
+    dcbaa: Dma,
+    commands: Dma,
+    events: Dma,
+    erst: Dma,
+    input: Dma,
+    buffer: Dma,
+    scratch_array: Option<Dma>,
+    _scratchpads: Vec<Dma>,
+    command_ring: Producer,
+    event_index: usize,
+    event_cycle: bool,
+}
+
+impl Controller {
+    pub(super) fn new(pci: PciDevice) -> Result<Self, Error> {
+        let regs = Registers::new(pci)?;
+        let old_command = pci.update_command(0, 2);
+        let caps = match Capabilities::read(&regs) {
+            Ok(caps) => caps,
+            Err(error) => {
+                pci.update_command(u16::MAX, old_command);
+                return Err(error);
+            }
+        };
+
+        let op = caps.operational;
+        wait(1000, "controller ready", || {
+            regs.read(op + 4) & NOT_READY == 0
+        })?;
+        regs.write(op, 0);
+        wait(1000, "controller halt", || regs.read(op + 4) & HALTED != 0)?;
+        pci.update_command(4, 1 << 10);
+        regs.write(op, RESET);
+        wait(1000, "controller reset", || {
+            regs.read(op) & RESET == 0 && regs.read(op + 4) & NOT_READY == 0
+        })?;
+        if regs.read(op + 8) & 1 == 0 {
+            return Err(Error::Capabilities);
+        }
+
+        let mut scratchpads = Vec::new();
+        let scratch_array = if caps.scratchpads == 0 {
+            None
+        } else {
+            let array = Dma::new(u8::from(caps.scratchpads > PAGE / 8))?;
+            scratchpads
+                .try_reserve_exact(caps.scratchpads)
+                .map_err(|_| Error::Allocation)?;
+            for index in 0..caps.scratchpads {
+                let page = Dma::new(0)?;
+                array.write64(index * 8, page.physical());
+                scratchpads.push(page);
+            }
+            Some(array)
+        };
+        let mut controller = Self {
+            pci,
+            regs,
+            caps,
+            msix: None,
+            pending_device: None,
+            event_dequeue_dirty: false,
+            ports_changed: false,
+            dcbaa: Dma::new(0)?,
+            commands: Dma::new(0)?,
+            events: Dma::new(0)?,
+            erst: Dma::new(0)?,
+            input: Dma::new(0)?,
+            buffer: Dma::new(0)?,
+            scratch_array,
+            _scratchpads: scratchpads,
+            command_ring: Producer::new(),
+            event_index: 0,
+            event_cycle: true,
+        };
+        controller.msix = Msix::enable(pci);
+        match controller.start() {
+            Ok(()) => Ok(controller),
+            Err(error) => {
+                controller.shutdown();
+                Err(error)
+            }
+        }
+    }
+
+    fn start(&self) -> Result<(), Error> {
+        let op = self.caps.operational;
+        let ir = self.caps.interrupter;
+        if let Some(array) = &self.scratch_array {
+            self.dcbaa.write64(0, array.physical());
+        }
+        self.erst.write64(0, self.events.physical());
+        self.erst.write32(8, EVENT_TRBS as u32);
+        fence(Ordering::Release);
+        self.pci.update_command(0, 4);
+        self.regs.write(op + 0x38, u32::from(self.caps.slots));
+        self.regs.write64(op + 0x30, self.dcbaa.physical());
+        self.regs.write64(op + 0x18, self.commands.physical() | 1);
+        let interrupt_enable = if self.has_msix() { 1 << 1 } else { 0 };
+        self.regs.write(ir, 1 | interrupt_enable);
+        self.regs.write(ir + 8, 1);
+        self.regs.write64(ir + 0x18, self.events.physical());
+        self.regs.write64(ir + 0x10, self.erst.physical());
+        let interrupt_enable = if self.has_msix() { INTERRUPT_ENABLE } else { 0 };
+        self.regs.write(op, RUN | interrupt_enable);
+        wait(1000, "controller run", || {
+            self.regs.read(op + 4) & HALTED == 0
+        })?;
+        if self.regs.read(op + 4) & HOST_ERROR != 0 {
+            return Err(Error::Host);
+        }
+        let mut powered_on = false;
+        for (index, port) in self.caps.ports.iter().enumerate() {
+            if port.protocol.is_some() && self.port_status(index) & PORT_POWER == 0 {
+                self.write_port(index, PORT_POWER);
+                powered_on = true;
+            }
+        }
+        if powered_on {
+            timer::wait_until_ticks(deadline(20));
+        }
+        self.log(
+            Level::Info,
+            format_args!(
+                "ready, {} root ports ({})",
+                self.caps.ports.len(),
+                if self.has_msix() { "MSI-X" } else { "polling" }
+            ),
+        );
+        Ok(())
+    }
+
+    pub(super) fn needs_service(&self, signaled: bool, polling: bool) -> bool {
+        if self.has_msix() {
+            signaled || self.ports_changed
+        } else {
+            polling
+        }
+    }
+
+    fn has_msix(&self) -> bool {
+        self.msix.is_some()
+    }
+
+    pub(super) fn shutdown(mut self) {
+        let op = self.caps.operational;
+        self.regs.write(op, 0);
+        drop(self.msix.take());
+        let halted = wait(1000, "controller halt", || {
+            self.regs.read(op + 4) & HALTED != 0
+        });
+        self.pci.update_command(4, 1 << 10);
+        if halted.is_err() {
+            // A failed halt may leave DMA in flight. Keep its backing memory.
+            self.log(
+                Level::Warn,
+                format_args!("halt failed, retaining DMA pages"),
+            );
+            core::mem::forget(self);
+        }
+    }
+
+    pub(super) fn log(&self, level: Level, message: fmt::Arguments<'_>) {
+        debug::log(
+            level,
+            format_args!(
+                "xHCI {:02x}:{:02x}.{}: {}",
+                self.pci.bus, self.pci.slot, self.pci.func, message
+            ),
+        );
+    }
+
+    fn event(&mut self) -> Result<Option<Trb>, Error> {
+        if self.regs.read(self.caps.operational + 4) & (HOST_ERROR | HALTED) != 0 {
+            return Err(Error::Host);
+        }
+        let offset = self.event_index * 16;
+        let control = self.events.read32(offset + 12);
+        if control & 1 != u32::from(self.event_cycle) {
+            return Ok(None);
+        }
+        fence(Ordering::Acquire);
+        let event = Trb {
+            parameter: u64::from(self.events.read32(offset))
+                | (u64::from(self.events.read32(offset + 4)) << 32),
+            status: self.events.read32(offset + 8),
+            control,
+        };
+        self.event_index += 1;
+        if self.event_index == EVENT_TRBS {
+            self.event_index = 0;
+            self.event_cycle = !self.event_cycle;
+        }
+        self.event_dequeue_dirty = true;
+        if self.event_index % 32 == 0 {
+            self.finish_events();
+        }
+        if event.kind() == HOST_EVENT {
+            return Err(Error::Host);
+        }
+        Ok(Some(event))
+    }
+
+    fn finish_events(&mut self) {
+        let erdp = self.caps.interrupter + 0x18;
+        if self.event_dequeue_dirty || self.regs.read(erdp) & EVENT_HANDLER_BUSY as u32 != 0 {
+            self.regs.write(self.caps.operational + 4, EVENT_INTERRUPT);
+            fence(Ordering::Release);
+            let pointer = self.events.physical() + (self.event_index * 16) as u64;
+            self.regs.write64(erdp, pointer | EVENT_HANDLER_BUSY);
+            self.event_dequeue_dirty = false;
+        }
+    }
+
+    fn wait_event(
+        &mut self,
+        timeout: u64,
+        name: &'static str,
+        mut matches: impl FnMut(Trb) -> bool,
+    ) -> Result<Trb, Error> {
+        let end = deadline(timeout);
+        loop {
+            if let Some(event) = self.event()? {
+                // A port event consumed while waiting for a completion may
+                // need another scan even if no further MSI-X message arrives.
+                self.ports_changed |= event.kind() == PORT_EVENT;
+                if matches(event) {
+                    self.finish_events();
+                    return Ok(event);
+                }
+            } else {
+                self.finish_events();
+                if timer::ticks() < end {
+                    // An MSI-X notification wakes us immediately. PIT also
+                    // wakes us for polling controllers and bounds the timeout.
+                    unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) };
+                }
+            }
+            if timer::ticks() >= end {
+                self.finish_events();
+                return Err(Error::Timeout(name));
+            }
+        }
+    }
+
+    fn command(&mut self, kind: u32, parameter: u64, flags: u32) -> Result<u8, Error> {
+        let [address] = self.command_ring.submit(
+            &self.commands,
+            0,
+            COMMAND_TRBS,
+            [Trb::new(kind, parameter, 0, flags)],
+        );
+        fence(Ordering::Release);
+        self.regs.write(self.caps.doorbells, 0);
+        let event = self.wait_event(500, "command", |event| {
+            event.kind() == COMMAND_EVENT && event.parameter == address
+        })?;
+        if event.completion() != SUCCESS {
+            return Err(Error::Command(kind, event.completion()));
+        }
+        Ok(event.slot())
+    }
+
+    fn port_offset(&self, index: usize) -> usize {
+        self.caps.operational + 0x400 + 16 * index
+    }
+
+    fn port_status(&self, index: usize) -> u32 {
+        self.regs.read(self.port_offset(index))
+    }
+
+    fn write_port(&self, index: usize, change: u32) {
+        let status = self.port_status(index);
+        self.regs
+            .write(self.port_offset(index), (status & PORT_RW_BITS) | change);
+    }
+
+    fn reset_port(&self, index: usize, protocol: Protocol) -> Result<u16, Error> {
+        if protocol.major == 2 {
+            timer::wait_until_ticks(deadline(100));
+            let status = self.port_status(index);
+            if status & CONNECTED == 0 || status & CONNECT_CHANGE != 0 {
+                return Err(Error::Disconnected);
+            }
+            self.reset_and_wait(index, PORT_RESET, RESET_CHANGE)?;
+            timer::wait_until_ticks(deadline(10));
+        } else if self.port_status(index) & PORT_ENABLED == 0 {
+            self.reset_and_wait(index, WARM_RESET, WARM_RESET_CHANGE)?;
+        }
+
+        let status = self.port_status(index);
+        if status & (CONNECTED | PORT_ENABLED) != CONNECTED | PORT_ENABLED
+            || status & CONNECT_CHANGE != 0
+        {
+            return Err(Error::Disconnected);
+        }
+        let packet = protocol.packet_sizes[((status >> 10) & 0xf) as usize];
+        if packet == 0 {
+            return Err(Error::Speed);
+        }
+        Ok(packet)
+    }
+
+    fn reset_and_wait(&self, index: usize, reset: u32, change: u32) -> Result<(), Error> {
+        self.write_port(index, change);
+        self.write_port(index, reset);
+        wait(250, "port reset", || {
+            let status = self.port_status(index);
+            status & CONNECTED == 0 || status & change != 0 && status & reset == 0
+        })
+    }
+
+    pub(super) fn poll(&mut self) -> Result<(), Error> {
+        // Drain root-port events. PORTSC is authoritative, including on boot.
+        for _ in 0..EVENT_TRBS {
+            if self.event()?.is_none() {
+                break;
+            }
+        }
+        self.finish_events();
+        self.ports_changed = false;
+        for index in 0..self.caps.ports.len() {
+            let Some(protocol) = self.caps.ports[index].protocol else {
+                continue;
+            };
+            let status = self.port_status(index);
+            let changes = status & PORT_CHANGE_BITS;
+            if changes != 0 {
+                self.write_port(index, changes);
+            }
+            if status & CONNECTED == 0 || changes & CONNECT_CHANGE != 0 {
+                if self.caps.ports[index].device.is_some() {
+                    self.remove_device(index)?;
+                    self.log(Level::Info, format_args!("port {} disconnected", index + 1));
+                }
+                self.caps.ports[index].attempted = false;
+            }
+            if status & (CONNECTED | PORT_POWER) != CONNECTED | PORT_POWER
+                || self.caps.ports[index].attempted
+            {
+                continue;
+            }
+            self.caps.ports[index].attempted = true;
+            match self.enumerate(index, protocol) {
+                Ok(()) => {}
+                Err(error @ (Error::Host | Error::SlotCleanup(_) | Error::Timeout("command"))) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    self.remove_device(index)?;
+                    self.log(Level::Warn, format_args!("port {}: {}", index + 1, error));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn release_slot(&mut self, slot: u8) -> Result<(), Error> {
+        match self.command(DISABLE_SLOT, 0, u32::from(slot) << 24) {
+            Ok(_) | Err(Error::Command(DISABLE_SLOT, SLOT_NOT_ENABLED)) => {
+                self.dcbaa.write64(usize::from(slot) * 8, 0);
+                Ok(())
+            }
+            Err(Error::Command(_, code)) => Err(Error::SlotCleanup(code)),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remove_device(&mut self, index: usize) -> Result<(), Error> {
+        if let Some(device) = &self.caps.ports[index].device {
+            self.release_slot(device.slot)?;
+            self.caps.ports[index].device = None;
+        }
+        Ok(())
+    }
+
+    fn enumerate(&mut self, index: usize, protocol: Protocol) -> Result<(), Error> {
+        let mut packet = self.reset_port(index, protocol)?;
+        let speed_id = (self.port_status(index) >> 10) & 0xf;
+        let memory = Dma::new(0)?;
+        let slot = self.command(ENABLE_SLOT, 0, protocol.slot_type << 16)?;
+        if slot == 0 || slot > self.caps.slots {
+            return Err(Error::Host);
+        }
+        let dma_address = memory.physical();
+        self.pending_device = Some(Device {
+            slot,
+            memory,
+            ep0: Producer::new(),
+        });
+        self.dcbaa.write64(usize::from(slot) * 8, dma_address);
+
+        let context = self.caps.context_size;
+        let slot_flags = u32::from(slot) << 24;
+        self.input.clear();
+        self.input.write32(4, 3); // Add Slot and Endpoint 0.
+        self.input.write32(context, (speed_id << 20) | (1 << 27));
+        self.input.write32(context + 4, ((index + 1) as u32) << 16);
+        self.input.write32(
+            2 * context + 4,
+            (u32::from(packet) << 16) | (4 << 3) | (3 << 1),
+        );
+        self.input
+            .write64(2 * context + 8, (dma_address + EP0_OFFSET as u64) | 1);
+        self.input.write32(2 * context + 16, 8);
+        match self.command(ADDRESS_DEVICE, self.input.physical(), slot_flags) {
+            Ok(_) => self.caps.ports[index].device = self.pending_device.take(),
+            Err(error @ Error::Command(_, code)) => {
+                // Enabled slots must be released even if SET_ADDRESS failed.
+                // A Slot Not Enabled result means there is no slot to disable.
+                if code == SLOT_NOT_ENABLED {
+                    self.dcbaa.write64(usize::from(slot) * 8, 0);
+                } else {
+                    self.release_slot(slot)?;
+                }
+                self.pending_device = None;
+                return Err(error);
+            }
+            // Keep the DMA context until shutdown if command execution is unknown.
+            Err(error) => return Err(error),
+        }
+        timer::wait_until_ticks(deadline(2));
+
+        if protocol.major == 2 && packet == 8 {
+            let mut initial = [0; 8];
+            if self.get_descriptor(index, 1, &mut initial)? < initial.len() {
+                return Err(Error::Descriptor);
+            }
+            let actual = u16::from(initial[7]);
+            if !matches!(actual, 8 | 16 | 32 | 64) {
+                return Err(Error::Descriptor);
+            }
+            if actual != packet {
+                packet = actual;
+                self.input.clear();
+                self.input.write32(4, 2);
+                self.input.write32(2 * context + 4, u32::from(packet) << 16);
+                self.command(EVALUATE_CONTEXT, self.input.physical(), slot_flags)?;
+            }
+        }
+
+        // Read up to one common EP0 packet, then validate the descriptor's
+        // actual length independently of the transfer's requested length.
+        let mut descriptor = [0; 64];
+        if self.get_descriptor(index, 1, &mut descriptor)? < DEVICE_DESCRIPTOR_SIZE {
+            return Err(Error::Descriptor);
+        }
+        let version = u16::from_le_bytes([descriptor[2], descriptor[3]]);
+        if version < 0x0200 {
+            return Err(Error::LegacyDevice);
+        }
+        let packet_field = if protocol.major == 3 { 9 } else { packet as u8 };
+        if usize::from(descriptor[0]) != DEVICE_DESCRIPTOR_SIZE
+            || descriptor[1] != 1
+            || descriptor[7] != packet_field
+            || descriptor[17] == 0
+        {
+            return Err(Error::Descriptor);
+        }
+        let mut configuration = [0; 9];
+        if self.get_descriptor(index, 2, &mut configuration)? < configuration.len() {
+            return Err(Error::Descriptor);
+        }
+        let total_length = u16::from_le_bytes([configuration[2], configuration[3]]);
+        if configuration[0] != 9
+            || configuration[1] != 2
+            || total_length < 9
+            || configuration[5] == 0
+        {
+            return Err(Error::Descriptor);
+        }
+        let vendor = u16::from_le_bytes([descriptor[8], descriptor[9]]);
+        let product = u16::from_le_bytes([descriptor[10], descriptor[11]]);
+        self.log(
+            Level::Info,
+            format_args!(
+                "port {}: USB {}.{:02x} {:04x}:{:04x} (bcdUSB {:04x}, {} interfaces)",
+                index + 1,
+                protocol.major,
+                protocol.minor,
+                vendor,
+                product,
+                version,
+                configuration[4]
+            ),
+        );
+        Ok(())
+    }
+
+    fn get_descriptor(
+        &mut self,
+        index: usize,
+        kind: u8,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        // One IN data TD. The device cannot DMA beyond the declared buffer.
+        if output.is_empty() || output.len() > PAGE {
+            return Err(Error::Descriptor);
+        }
+        let size = output.len() as u32;
+        let setup = 0x0680 | (u64::from(kind) << 24) | (u64::from(size) << 48);
+        let device = self.caps.ports[index]
+            .device
+            .as_mut()
+            .ok_or(Error::Disconnected)?;
+        let slot = device.slot;
+        let [setup_trb, data_trb, status_trb] = device.ep0.submit(
+            &device.memory,
+            EP0_OFFSET,
+            EP0_TRBS,
+            [
+                Trb::new(2, setup, 8, (3 << 16) | (1 << 6)), // IN data, immediate SETUP
+                Trb::new(3, self.buffer.physical(), size, (1 << 16) | (1 << 2)),
+                Trb::new(4, 0, 0, 1 << 5), // IOC, OUT status stage
+            ],
+        );
+        fence(Ordering::Release);
+        self.regs
+            .write(self.caps.doorbells + 4 * usize::from(slot), 1);
+        let mut received = size;
+        loop {
+            let event = self.wait_event(500, "control transfer", |event| {
+                event.kind() == TRANSFER_EVENT
+                    && event.slot() == slot
+                    && (event.control >> 16) & 0x1f == 1
+                    && [setup_trb, data_trb, status_trb].contains(&event.parameter)
+            });
+            let event = match event {
+                Err(error @ Error::Timeout(_)) => {
+                    match self.command(STOP_ENDPOINT, 0, (u32::from(slot) << 24) | (1 << 16)) {
+                        // A concurrently halted endpoint can reject Stop Endpoint.
+                        // Disable Slot still releases it before the buffer is reused.
+                        Ok(_) | Err(Error::Command(..)) => return Err(error),
+                        Err(error) => return Err(error),
+                    }
+                }
+                other => other?,
+            };
+            match (event.completion(), event.parameter) {
+                (SHORT_PACKET, address) if address == data_trb => {
+                    let residue = event.status & 0x00ff_ffff;
+                    received = size.checked_sub(residue).ok_or(Error::Host)?;
+                }
+                (SUCCESS, address) if address == status_trb => break,
+                (code, _) => return Err(Error::Transfer(code)),
+            }
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(
+                self.buffer.address as *const u8,
+                output.as_mut_ptr(),
+                received as usize,
+            )
+        };
+        Ok(received as usize)
+    }
+}

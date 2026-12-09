@@ -28,6 +28,7 @@ pub mod scheduler;
 mod serial;
 mod smp;
 mod timer;
+mod usb;
 mod userspace;
 mod vga;
 pub mod vm;

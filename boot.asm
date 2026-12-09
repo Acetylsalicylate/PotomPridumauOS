@@ -131,6 +131,7 @@ long_mode_start:
 extern keyboard_handler_inner
 extern timer_handler_inner
 extern schedule_handler_inner
+extern xhci_irq_handler
 
 %macro irq_stub 2
 global %1
@@ -183,6 +184,7 @@ global %1
 
 ; IRQ1 is the keyboard; IRQ0 is the PIT timer.
 irq_stub keyboard_isr_stub, keyboard_handler_inner
+irq_stub xhci_isr_stub, xhci_irq_handler
 
 %macro scheduling_irq_stub 2
 global %1

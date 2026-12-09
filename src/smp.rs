@@ -145,6 +145,14 @@ pub fn current_cpu_index() -> Option<usize> {
     (0..MAX_CPUS).find(|&index| APIC_IDS[index].load(Ordering::Acquire) == id)
 }
 
+/// Physical-destination MSI address for the current xAPIC.
+pub(crate) fn local_msi_address() -> Option<u32> {
+    if APIC_BASE.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    Some(0xfee0_0000 | (local_apic_id() << 12))
+}
+
 pub fn eoi_local() {
     if APIC_BASE.load(Ordering::Acquire) != 0 {
         lapic_write(APIC_EOI, 0);

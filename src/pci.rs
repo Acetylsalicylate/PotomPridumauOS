@@ -89,44 +89,36 @@ pub struct PciDevice {
     pub subclass: u8,
 }
 
-pub fn find_ac97() -> Option<PciDevice> {
-    // В простом QEMU почти всё висит на bus 0, но можно пройтись по всем 256 шинам
+pub(crate) fn find_device(mut matches: impl FnMut(PciDevice, u8) -> bool) -> Option<PciDevice> {
     for bus in 0..=255u8 {
         for slot in 0..32u8 {
-            // Сначала проверяем функцию 0
-            let id = pci_read_u32(bus, slot, 0, 0x00);
-            let vendor_id = (id & 0xFFFF) as u16;
-            if vendor_id == 0xFFFF {
-                continue; // Слот пуст
+            let id = pci_read_u32(bus, slot, 0, 0);
+            if id as u16 == u16::MAX {
+                continue;
             }
-
-            // Проверяем бит 7 в Header Type (смещение 0x0C, байт 2),
-            // чтобы узнать, многофункциональное ли это устройство
-            let header_type = ((pci_read_u32(bus, slot, 0, 0x0C) >> 16) & 0xFF) as u8;
-            let max_func = if (header_type & 0x80) != 0 { 8 } else { 1 };
-
-            for func in 0..max_func {
-                let reg0 = pci_read_u32(bus, slot, func, 0x00);
-                let v_id = (reg0 & 0xFFFF) as u16;
-                if v_id == 0xFFFF {
+            let header = pci_read_u32(bus, slot, 0, 0x0c);
+            let functions = if header & (1 << 23) != 0 { 8 } else { 1 };
+            for func in 0..functions {
+                let id = if func == 0 {
+                    id
+                } else {
+                    pci_read_u32(bus, slot, func, 0)
+                };
+                if id as u16 == u16::MAX {
                     continue;
                 }
-                let d_id = ((reg0 >> 16) & 0xFFFF) as u16;
-
-                let reg8 = pci_read_u32(bus, slot, func, 0x08);
-                let class_code = ((reg8 >> 24) & 0xFF) as u8;
-                let subclass = ((reg8 >> 16) & 0xFF) as u8;
-
-                if v_id == 0x8086 && d_id == 0x2415 {
-                    return Some(PciDevice {
-                        bus,
-                        slot,
-                        func,
-                        vendor_id: v_id,
-                        device_id: d_id,
-                        class_code,
-                        subclass,
-                    });
+                let class = pci_read_u32(bus, slot, func, 0x08);
+                let device = PciDevice {
+                    bus,
+                    slot,
+                    func,
+                    vendor_id: id as u16,
+                    device_id: (id >> 16) as u16,
+                    class_code: (class >> 24) as u8,
+                    subclass: (class >> 16) as u8,
+                };
+                if matches(device, (class >> 8) as u8) {
+                    return Some(device);
                 }
             }
         }
@@ -134,7 +126,123 @@ pub fn find_ac97() -> Option<PciDevice> {
     None
 }
 
+pub fn find_ac97() -> Option<PciDevice> {
+    find_device(|device, _| device.vendor_id == 0x8086 && device.device_id == 0x2415)
+}
+
 impl PciDevice {
+    /// Probe a memory BAR while memory decoding is disabled.
+    pub(crate) fn memory_bar(&self, index: u8) -> Option<(u64, u64)> {
+        if index >= 6 {
+            return None;
+        }
+        let offset = 0x10 + 4 * index;
+        with_config(|| unsafe {
+            let select = |offset| {
+                outl(
+                    CONFIG_ADDRESS,
+                    pci_address(self.bus, self.slot, self.func, offset),
+                )
+            };
+
+            let mut previous = 0x10;
+            while previous < offset {
+                select(previous);
+                previous += if inl(CONFIG_DATA) & 7 == 4 { 8 } else { 4 };
+            }
+            if previous != offset {
+                return None;
+            }
+
+            select(offset);
+            let low = inl(CONFIG_DATA);
+            let wide = match low & 7 {
+                0 => false,
+                4 if index < 5 => true,
+                _ => return None,
+            };
+            let mut high = 0;
+            if wide {
+                select(offset + 4);
+                high = inl(CONFIG_DATA);
+            }
+
+            select(4);
+            let command = inw(CONFIG_DATA);
+            outw(CONFIG_DATA, command & !0x02);
+
+            select(offset);
+            outl(CONFIG_DATA, u32::MAX);
+            if wide {
+                select(offset + 4);
+                outl(CONFIG_DATA, u32::MAX);
+            }
+            select(offset);
+            let low_mask = inl(CONFIG_DATA) & !0xf;
+            outl(CONFIG_DATA, low);
+            let high_mask = if wide {
+                select(offset + 4);
+                let mask = inl(CONFIG_DATA);
+                outl(CONFIG_DATA, high);
+                mask
+            } else {
+                u32::MAX
+            };
+            select(4);
+            outw(CONFIG_DATA, command);
+
+            let base = (u64::from(high) << 32) | u64::from(low & !0xf);
+            let mask = (u64::from(high_mask) << 32) | u64::from(low_mask);
+            let size = (!mask).wrapping_add(1);
+            (base != 0 && size.is_power_of_two() && base & (size - 1) == 0).then_some((base, size))
+        })
+    }
+
+    pub(crate) fn capability(&self, id: u8) -> Option<u8> {
+        if pci_read_u32(self.bus, self.slot, self.func, 4) & (1 << 20) == 0 {
+            return None;
+        }
+        let mut offset = pci_read_u32(self.bus, self.slot, self.func, 0x34) as u8;
+        let mut visited = 0u64;
+        while offset >= 0x40 && offset & 3 == 0 {
+            let bit = 1u64 << (offset / 4);
+            if visited & bit != 0 {
+                break;
+            }
+            visited |= bit;
+            let header = pci_read_u32(self.bus, self.slot, self.func, offset);
+            if header as u8 == id {
+                return Some(offset);
+            }
+            offset = (header >> 8) as u8;
+        }
+        None
+    }
+
+    pub(crate) fn update_capability_control(&self, offset: u8, clear: u16, set: u16) {
+        with_config(|| unsafe {
+            outl(
+                CONFIG_ADDRESS,
+                pci_address(self.bus, self.slot, self.func, offset),
+            );
+            let control_port = CONFIG_DATA + 2;
+            outw(control_port, (inw(control_port) & !clear) | set);
+        });
+    }
+
+    /// Modify the PCI command register without writing to PCI Status.
+    pub(crate) fn update_command(&self, clear: u16, set: u16) -> u16 {
+        with_config(|| unsafe {
+            outl(
+                CONFIG_ADDRESS,
+                pci_address(self.bus, self.slot, self.func, 4),
+            );
+            let old = inw(CONFIG_DATA);
+            outw(CONFIG_DATA, (old & !clear) | set);
+            old
+        })
+    }
+
     pub fn read_bar_io(&self, bar_index: u8) -> Option<u16> {
         if bar_index >= 6 {
             return None;

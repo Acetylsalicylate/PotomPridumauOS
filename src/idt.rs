@@ -68,6 +68,7 @@ unsafe extern "C" {
     fn keyboard_isr_stub();
     fn timer_isr_stub();
     fn schedule_isr_stub();
+    fn xhci_isr_stub();
     fn default_irq_stub();
     fn default_isr_stub();
     fn user_syscall_stub();
@@ -88,6 +89,7 @@ pub unsafe fn init() {
         IDT.0[33].set_handler(keyboard_isr_stub as *const () as usize);
         IDT.0[32].set_handler(timer_isr_stub as *const () as usize);
         IDT.0[64].set_handler(schedule_isr_stub as *const () as usize);
+        IDT.0[usize::from(crate::usb::IRQ_VECTOR)].set_handler(xhci_isr_stub as *const () as usize);
 
         IDT.0[0x80].set_handler(user_syscall_stub as *const () as usize);
         IDT.0[0x80].type_attr = 0xEE; // Interrupt gate callable from ring 3.

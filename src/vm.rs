@@ -110,6 +110,39 @@ pub fn map_page(
     physical_address: u64,
     flags: PageFlags,
 ) -> Result<(), VirtualMemoryError> {
+    map_page_below(
+        virtual_address,
+        physical_address,
+        flags,
+        mem::MAX_MANAGED_PHYSICAL_ADDRESS,
+    )
+}
+
+/// Map a PCI MMIO page, including BARs above the frame allocator's RAM range.
+pub(crate) fn map_mmio_page(
+    virtual_address: u64,
+    physical_address: u64,
+) -> Result<(), VirtualMemoryError> {
+    use core::arch::x86_64::__cpuid;
+    let bits = if __cpuid(0x8000_0000).eax >= 0x8000_0008 {
+        (__cpuid(0x8000_0008).eax & 0xff).min(52)
+    } else {
+        36
+    };
+    map_page_below(
+        virtual_address,
+        physical_address,
+        PageFlags::KERNEL_READ_WRITE | PageFlags::CACHE_DISABLE | PageFlags::WRITE_THROUGH,
+        1 << bits,
+    )
+}
+
+fn map_page_below(
+    virtual_address: u64,
+    physical_address: u64,
+    flags: PageFlags,
+    physical_limit: u64,
+) -> Result<(), VirtualMemoryError> {
     let _lock = VmLock::acquire();
     ensure_initialized()?;
     validate_virtual_address(virtual_address)?;
@@ -119,7 +152,7 @@ pub fn map_page(
     if physical_address & PAGE_MASK != 0 {
         return Err(VirtualMemoryError::UnalignedPhysicalAddress);
     }
-    if physical_address >= mem::MAX_MANAGED_PHYSICAL_ADDRESS {
+    if physical_address >= physical_limit {
         return Err(VirtualMemoryError::PhysicalAddressOutOfRange);
     }
     if flags.0 & PRESENT == 0 {

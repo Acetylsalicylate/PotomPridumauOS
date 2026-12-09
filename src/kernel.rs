@@ -164,6 +164,7 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
     );
 
     check_scheduler();
+    let mut usb = crate::usb::initialize();
     crate::userspace::boot_examples(multiboot_info_addr);
     debug::log(
         Level::Info,
@@ -171,6 +172,7 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
     );
 
     loop {
+        usb.poll();
         unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) }
     }
 }
