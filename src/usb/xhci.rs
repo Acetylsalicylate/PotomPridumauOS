@@ -1,5 +1,4 @@
 use alloc::vec::Vec;
-use core::arch::asm;
 use core::fmt;
 use core::ptr;
 use core::sync::atomic::{Ordering, fence};
@@ -42,8 +41,11 @@ const PORT_RW_BITS: u32 = (0xf << 5) | PORT_POWER | (3 << 14) | (7 << 25);
 const ENABLE_SLOT: u32 = 9;
 const DISABLE_SLOT: u32 = 10;
 const ADDRESS_DEVICE: u32 = 11;
+const CONFIGURE_ENDPOINT: u32 = 12;
 const EVALUATE_CONTEXT: u32 = 13;
+const RESET_ENDPOINT: u32 = 14;
 const STOP_ENDPOINT: u32 = 15;
+const SET_TR_DEQUEUE: u32 = 16;
 const TRANSFER_EVENT: u32 = 32;
 const COMMAND_EVENT: u32 = 33;
 const PORT_EVENT: u32 = 34;
@@ -70,6 +72,9 @@ pub(super) enum Error {
     SlotCleanup(u8),
     Transfer(u8),
     Disconnected,
+    Storage,
+    Scsi,
+    StorageRecovery,
     Speed,
     Descriptor,
     LegacyDevice,
@@ -104,7 +109,7 @@ fn wait(
         if timer::ticks() >= end {
             return Err(Error::Timeout(name));
         }
-        timer::wait_until_ticks(timer::ticks() + 1);
+        timer::wait_for_io_interrupt();
     }
 }
 
@@ -387,6 +392,9 @@ struct Device {
     slot: u8,
     memory: Dma,
     ep0: Producer,
+    storage: Option<StoragePipes>,
+    retired: bool,
+    generation: u64,
 }
 
 struct Port {
@@ -560,6 +568,7 @@ pub(super) struct Controller {
     pending_device: Option<Device>,
     event_dequeue_dirty: bool,
     ports_changed: bool,
+    failed: bool,
     dcbaa: Dma,
     commands: Dma,
     events: Dma,
@@ -571,6 +580,8 @@ pub(super) struct Controller {
     command_ring: Producer,
     event_index: usize,
     event_cycle: bool,
+    next_generation: u64,
+    next_tag: u32,
 }
 
 impl Controller {
@@ -623,6 +634,7 @@ impl Controller {
             pending_device: None,
             event_dequeue_dirty: false,
             ports_changed: false,
+            failed: false,
             dcbaa: Dma::new(0)?,
             commands: Dma::new(0)?,
             events: Dma::new(0)?,
@@ -634,6 +646,8 @@ impl Controller {
             command_ring: Producer::new(),
             event_index: 0,
             event_cycle: true,
+            next_generation: 0,
+            next_tag: 0,
         };
         controller.msix = Msix::enable(pci);
         match controller.start() {
@@ -694,7 +708,7 @@ impl Controller {
 
     pub(super) fn needs_service(&self, signaled: bool, polling: bool) -> bool {
         if self.has_msix() {
-            signaled || self.ports_changed
+            signaled || self.ports_changed || self.failed
         } else {
             polling
         }
@@ -702,6 +716,15 @@ impl Controller {
 
     fn has_msix(&self) -> bool {
         self.msix.is_some()
+    }
+
+    // A syscall can stop hardware, but releasing DMA and page tables must
+    // wait until the BSP returns to its kernel address space.
+    pub(super) fn quarantine(&mut self) {
+        self.failed = true;
+        self.regs.write(self.caps.operational, 0);
+        drop(self.msix.take());
+        self.pci.update_command(4, 1 << 10);
     }
 
     pub(super) fn shutdown(mut self) {
@@ -795,7 +818,7 @@ impl Controller {
                 if timer::ticks() < end {
                     // An MSI-X notification wakes us immediately. PIT also
                     // wakes us for polling controllers and bounds the timeout.
-                    unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) };
+                    timer::wait_for_io_interrupt();
                 }
             }
             if timer::ticks() >= end {
@@ -873,6 +896,9 @@ impl Controller {
     }
 
     pub(super) fn poll(&mut self) -> Result<(), Error> {
+        if self.failed {
+            return Err(Error::Host);
+        }
         // Drain root-port events. PORTSC is authoritative, including on boot.
         for _ in 0..EVENT_TRBS {
             if self.event()?.is_none() {
@@ -885,6 +911,13 @@ impl Controller {
             let Some(protocol) = self.caps.ports[index].protocol else {
                 continue;
             };
+            if self.caps.ports[index]
+                .device
+                .as_ref()
+                .is_some_and(|device| device.retired)
+            {
+                self.caps.ports[index].device = None;
+            }
             let status = self.port_status(index);
             let changes = status & PORT_CHANGE_BITS;
             if changes != 0 {
@@ -945,10 +978,14 @@ impl Controller {
             return Err(Error::Host);
         }
         let dma_address = memory.physical();
+        self.next_generation = self.next_generation.wrapping_add(1);
         self.pending_device = Some(Device {
             slot,
             memory,
             ep0: Producer::new(),
+            storage: None,
+            retired: false,
+            generation: self.next_generation,
         });
         self.dcbaa.write64(usize::from(slot) * 8, dma_address);
 
@@ -1020,16 +1057,29 @@ impl Controller {
             return Err(Error::Descriptor);
         }
         let mut configuration = [0; 9];
-        if self.get_descriptor(index, 2, &mut configuration)? < configuration.len() {
+        if self.get_descriptor(index, 2, &mut configuration)? != configuration.len() {
             return Err(Error::Descriptor);
         }
-        let total_length = u16::from_le_bytes([configuration[2], configuration[3]]);
+        let total_length = usize::from(u16::from_le_bytes([configuration[2], configuration[3]]));
         if configuration[0] != 9
             || configuration[1] != 2
-            || total_length < 9
+            || !(9..=PAGE).contains(&total_length)
             || configuration[5] == 0
         {
             return Err(Error::Descriptor);
+        }
+        let mut descriptors = Vec::new();
+        descriptors
+            .try_reserve_exact(total_length)
+            .map_err(|_| Error::Allocation)?;
+        descriptors.resize(total_length, 0);
+        if self.get_descriptor(index, 2, &mut descriptors)? != total_length
+            || descriptors[..9] != configuration
+        {
+            return Err(Error::Descriptor);
+        }
+        if let Some(layout) = super::msc::find_interface(&descriptors, protocol.major)? {
+            self.configure_storage(index, configuration[5], layout)?;
         }
         let vendor = u16::from_le_bytes([descriptor[8], descriptor[9]]);
         let product = u16::from_le_bytes([descriptor[10], descriptor[11]]);
@@ -1055,27 +1105,49 @@ impl Controller {
         kind: u8,
         output: &mut [u8],
     ) -> Result<usize, Error> {
-        // One IN data TD. The device cannot DMA beyond the declared buffer.
-        if output.is_empty() || output.len() > PAGE {
+        let size = u16::try_from(output.len()).map_err(|_| Error::Descriptor)?;
+        self.control(
+            index,
+            [0x80, 6, 0, kind, 0, 0, size as u8, (size >> 8) as u8],
+            output,
+        )
+    }
+
+    fn control(&mut self, index: usize, setup: [u8; 8], output: &mut [u8]) -> Result<usize, Error> {
+        if output.len() > PAGE {
             return Err(Error::Descriptor);
         }
         let size = output.len() as u32;
-        let setup = 0x0680 | (u64::from(kind) << 24) | (u64::from(size) << 48);
+        let setup = u64::from_le_bytes(setup);
         let device = self.caps.ports[index]
             .device
             .as_mut()
             .ok_or(Error::Disconnected)?;
         let slot = device.slot;
-        let [setup_trb, data_trb, status_trb] = device.ep0.submit(
-            &device.memory,
-            EP0_OFFSET,
-            EP0_TRBS,
-            [
-                Trb::new(2, setup, 8, (3 << 16) | (1 << 6)), // IN data, immediate SETUP
-                Trb::new(3, self.buffer.physical(), size, (1 << 16) | (1 << 2)),
-                Trb::new(4, 0, 0, 1 << 5), // IOC, OUT status stage
-            ],
-        );
+        let (setup_trb, data_trb, status_trb) = if size == 0 {
+            let [setup_trb, status_trb] = device.ep0.submit(
+                &device.memory,
+                EP0_OFFSET,
+                EP0_TRBS,
+                [
+                    Trb::new(2, setup, 8, 1 << 6),
+                    Trb::new(4, 0, 0, (1 << 16) | (1 << 5)),
+                ],
+            );
+            (setup_trb, None, status_trb)
+        } else {
+            let [setup_trb, data_trb, status_trb] = device.ep0.submit(
+                &device.memory,
+                EP0_OFFSET,
+                EP0_TRBS,
+                [
+                    Trb::new(2, setup, 8, (3 << 16) | (1 << 6)),
+                    Trb::new(3, self.buffer.physical(), size, (1 << 16) | (1 << 2)),
+                    Trb::new(4, 0, 0, 1 << 5),
+                ],
+            );
+            (setup_trb, Some(data_trb), status_trb)
+        };
         fence(Ordering::Release);
         self.regs
             .write(self.caps.doorbells + 4 * usize::from(slot), 1);
@@ -1085,13 +1157,13 @@ impl Controller {
                 event.kind() == TRANSFER_EVENT
                     && event.slot() == slot
                     && (event.control >> 16) & 0x1f == 1
-                    && [setup_trb, data_trb, status_trb].contains(&event.parameter)
+                    && (event.parameter == setup_trb
+                        || event.parameter == status_trb
+                        || data_trb == Some(event.parameter))
             });
             let event = match event {
                 Err(error @ Error::Timeout(_)) => {
                     match self.command(STOP_ENDPOINT, 0, (u32::from(slot) << 24) | (1 << 16)) {
-                        // A concurrently halted endpoint can reject Stop Endpoint.
-                        // Disable Slot still releases it before the buffer is reused.
                         Ok(_) | Err(Error::Command(..)) => return Err(error),
                         Err(error) => return Err(error),
                     }
@@ -1099,21 +1171,297 @@ impl Controller {
                 other => other?,
             };
             match (event.completion(), event.parameter) {
-                (SHORT_PACKET, address) if address == data_trb => {
-                    let residue = event.status & 0x00ff_ffff;
-                    received = size.checked_sub(residue).ok_or(Error::Host)?;
+                (SHORT_PACKET, address) if data_trb == Some(address) => {
+                    received = size
+                        .checked_sub(event.status & 0x00ff_ffff)
+                        .ok_or(Error::Host)?;
                 }
                 (SUCCESS, address) if address == status_trb => break,
                 (code, _) => return Err(Error::Transfer(code)),
             }
         }
-        unsafe {
-            ptr::copy_nonoverlapping(
-                self.buffer.address as *const u8,
-                output.as_mut_ptr(),
-                received as usize,
-            )
-        };
+        if received != 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    self.buffer.address as *const u8,
+                    output.as_mut_ptr(),
+                    received as usize,
+                )
+            };
+        }
         Ok(received as usize)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Endpoint {
+    pub address: u8,
+    pub packet: u16,
+    pub burst: u8,
+}
+
+impl Endpoint {
+    fn dci(self) -> u32 {
+        (u32::from(self.address & 0xf) << 1) | u32::from(self.address >> 7)
+    }
+}
+
+struct Pipe {
+    endpoint: Endpoint,
+    ring: Dma,
+    producer: Producer,
+}
+
+impl Pipe {
+    fn new(endpoint: Endpoint) -> Result<Self, Error> {
+        Ok(Self {
+            endpoint,
+            ring: Dma::new(0)?,
+            producer: Producer::new(),
+        })
+    }
+}
+
+struct StoragePipes {
+    interface: u8,
+    input: Pipe,
+    output: Pipe,
+}
+
+impl StoragePipes {
+    fn pipe(&mut self, input: bool) -> &mut Pipe {
+        if input {
+            &mut self.input
+        } else {
+            &mut self.output
+        }
+    }
+}
+
+pub(super) enum BulkData<'a> {
+    In(&'a mut [u8]),
+    Out(&'a [u8]),
+}
+
+impl Controller {
+    fn configure_storage(
+        &mut self,
+        index: usize,
+        configuration: u8,
+        layout: super::msc::Layout,
+    ) -> Result<(), Error> {
+        let pipes = StoragePipes {
+            interface: layout.interface,
+            input: Pipe::new(layout.input)?,
+            output: Pipe::new(layout.output)?,
+        };
+        let device = self.caps.ports[index]
+            .device
+            .as_mut()
+            .ok_or(Error::Disconnected)?;
+        let slot = device.slot;
+        let context = self.caps.context_size;
+        let input_dci = layout.input.dci();
+        let output_dci = layout.output.dci();
+        self.input.clear();
+        self.input
+            .write32(4, 1 | (1 << input_dci) | (1 << output_dci));
+        for offset in [0, 4, 8] {
+            self.input
+                .write32(context + offset, device.memory.read32(offset));
+        }
+        self.input.write32(
+            context,
+            (device.memory.read32(0) & 0x07ff_ffff) | (input_dci.max(output_dci) << 27),
+        );
+        for (pipe, ep_type) in [(&pipes.input, 6), (&pipes.output, 2)] {
+            let offset = (pipe.endpoint.dci() as usize + 1) * context;
+            self.input.write32(
+                offset + 4,
+                (u32::from(pipe.endpoint.packet) << 16)
+                    | (u32::from(pipe.endpoint.burst) << 8)
+                    | (ep_type << 3)
+                    | (3 << 1),
+            );
+            self.input.write64(offset + 8, pipe.ring.physical() | 1);
+            self.input
+                .write32(offset + 16, u32::from(pipe.endpoint.packet));
+        }
+        // Keep the rings alive if the command times out before reporting a result.
+        device.storage = Some(pipes);
+        self.command(
+            CONFIGURE_ENDPOINT,
+            self.input.physical(),
+            u32::from(slot) << 24,
+        )?;
+        self.control(index, [0, 9, configuration, 0, 0, 0, 0, 0], &mut [])?;
+        Ok(())
+    }
+
+    pub(super) fn storage_ports(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
+        self.caps
+            .ports
+            .iter()
+            .enumerate()
+            .filter_map(|(index, port)| {
+                let device = port.device.as_ref()?;
+                (device.storage.is_some() && !device.retired).then_some((index, device.generation))
+            })
+    }
+
+    pub(super) fn owns_storage(&self, index: usize, generation: u64) -> bool {
+        !self.failed
+            && self
+                .caps
+                .ports
+                .get(index)
+                .and_then(|port| port.device.as_ref())
+                .is_some_and(|device| {
+                    device.generation == generation && device.storage.is_some() && !device.retired
+                })
+            && self.port_status(index) & (CONNECTED | PORT_ENABLED | CONNECT_CHANGE)
+                == CONNECTED | PORT_ENABLED
+    }
+
+    pub(super) fn identity(&self) -> (u8, u8, u8) {
+        (self.pci.bus, self.pci.slot, self.pci.func)
+    }
+
+    pub(super) fn tag(&mut self) -> u32 {
+        self.next_tag = self.next_tag.wrapping_add(1);
+        self.next_tag
+    }
+
+    pub(super) fn bulk(&mut self, index: usize, data: BulkData<'_>) -> Result<usize, Error> {
+        if self.port_status(index) & (CONNECTED | PORT_ENABLED | CONNECT_CHANGE)
+            != CONNECTED | PORT_ENABLED
+        {
+            return Err(Error::Disconnected);
+        }
+        let length = match &data {
+            BulkData::In(bytes) => bytes.len(),
+            BulkData::Out(bytes) => bytes.len(),
+        };
+        if length == 0 || length > PAGE {
+            return Err(Error::Storage);
+        }
+        let input = matches!(data, BulkData::In(_));
+        let device = self.caps.ports[index]
+            .device
+            .as_mut()
+            .ok_or(Error::Disconnected)?;
+        let pipe = device.storage.as_mut().ok_or(Error::Storage)?.pipe(input);
+        let dci = pipe.endpoint.dci();
+        let slot = device.slot;
+        if let BulkData::Out(bytes) = &data {
+            unsafe {
+                ptr::copy_nonoverlapping(bytes.as_ptr(), self.buffer.address as *mut u8, length)
+            };
+        }
+        let [address] = pipe.producer.submit(
+            &pipe.ring,
+            0,
+            PAGE / 16,
+            [Trb::new(1, self.buffer.physical(), length as u32, 1 << 5)],
+        );
+        fence(Ordering::Release);
+        self.regs
+            .write(self.caps.doorbells + 4 * usize::from(slot), dci);
+        let event = self.wait_event(2000, "bulk transfer", |event| {
+            event.kind() == TRANSFER_EVENT
+                && event.slot() == slot
+                && (event.control >> 16) & 0x1f == dci
+                && event.parameter == address
+        })?;
+        if !matches!(event.completion(), SUCCESS | SHORT_PACKET) {
+            return Err(Error::Transfer(event.completion()));
+        }
+        let length = length
+            .checked_sub((event.status & 0x00ff_ffff) as usize)
+            .ok_or(Error::Host)?;
+        if let BulkData::In(bytes) = data {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    self.buffer.address as *const u8,
+                    bytes.as_mut_ptr(),
+                    length,
+                )
+            };
+        }
+        Ok(length)
+    }
+
+    pub(super) fn clear_bulk_halt(&mut self, index: usize, input: bool) -> Result<(), Error> {
+        let device = self.caps.ports[index]
+            .device
+            .as_mut()
+            .ok_or(Error::Disconnected)?;
+        let endpoint = device
+            .storage
+            .as_mut()
+            .ok_or(Error::Storage)?
+            .pipe(input)
+            .endpoint;
+        self.control(index, [2, 1, 0, 0, endpoint.address, 0, 0, 0], &mut [])?;
+        Ok(())
+    }
+
+    pub(super) fn reset_bulk_ring(&mut self, index: usize, input: bool) -> Result<(), Error> {
+        const RUNNING: u32 = 1;
+        const HALTED: u32 = 2;
+        const STOPPED: u32 = 3;
+        const ERROR: u32 = 4;
+        let device = self.caps.ports[index]
+            .device
+            .as_mut()
+            .ok_or(Error::Disconnected)?;
+        let pipe = device.storage.as_mut().ok_or(Error::Storage)?.pipe(input);
+        let dci = pipe.endpoint.dci();
+        let flags = (u32::from(device.slot) << 24) | (dci << 16);
+        fence(Ordering::Acquire);
+        let state = device.memory.read32(dci as usize * self.caps.context_size) & 7;
+        match state {
+            RUNNING => {
+                self.command(STOP_ENDPOINT, 0, flags)?;
+            }
+            HALTED => {
+                self.command(RESET_ENDPOINT, 0, flags)?;
+            }
+            ERROR | STOPPED => {}
+            _ => return Err(Error::Storage),
+        }
+        let device = self.caps.ports[index]
+            .device
+            .as_mut()
+            .ok_or(Error::Disconnected)?;
+        let pipe = device.storage.as_mut().ok_or(Error::Storage)?.pipe(input);
+        pipe.ring.clear();
+        pipe.producer = Producer::new();
+        let dequeue = pipe.ring.physical() | 1;
+        self.command(SET_TR_DEQUEUE, dequeue, flags)?;
+        Ok(())
+    }
+
+    pub(super) fn mass_storage_reset(&mut self, index: usize) -> Result<(), Error> {
+        let interface = self.caps.ports[index]
+            .device
+            .as_ref()
+            .and_then(|device| device.storage.as_ref())
+            .ok_or(Error::Disconnected)?
+            .interface;
+        self.control(index, [0x21, 0xff, 0, 0, interface, 0, 0, 0], &mut [])?;
+        Ok(())
+    }
+
+    pub(super) fn retire_storage(&mut self, index: usize) -> Result<(), Error> {
+        let device = self.caps.ports[index]
+            .device
+            .as_ref()
+            .ok_or(Error::Disconnected)?;
+        self.release_slot(device.slot)?;
+        // Keep the allocation until the kernel can reap it outside userspace.
+        self.caps.ports[index].device.as_mut().unwrap().retired = true;
+        self.ports_changed = true;
+        Ok(())
     }
 }

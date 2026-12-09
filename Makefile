@@ -10,18 +10,19 @@ TARGET    := x86_64-unknown-none
 RUST_LIB  := target/$(TARGET)/release/libPotomPridumauOS.a
 BUILD_DIR := build
 ISO_DIR   := $(BUILD_DIR)/isodir
-FS_ISO_DIR := $(BUILD_DIR)/isodir-fs
 USER_ELF  := $(BUILD_DIR)/hello.elf
 STD_ELF   := $(BUILD_DIR)/std-demo.elf
 ROOTFS_DIR ?= rootfs
 AUDIO_BACKEND ?= pa
 DATA_IMG  ?= potom-data.img
+USB_DISK  ?=
 ROOTFS_IMG := $(BUILD_DIR)/rootfs.img
 KERNEL    := $(BUILD_DIR)/kernel.elf
 ISO       := $(BUILD_DIR)/PotomPridumauOS.iso
 FS_ISO    := $(BUILD_DIR)/PotomPridumauOS-fs.iso
+USB_ISO   := $(BUILD_DIR)/PotomPridumauOS-usb.iso
 
-.PHONY: all rust run run-audio run-fs disk clean force-rootfs
+.PHONY: all rust run run-audio run-fs run-usb run-usb-host disk clean force-rootfs
 
 all: $(ISO)
 
@@ -60,14 +61,14 @@ $(ISO): $(KERNEL) grub.cfg
 	cp grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
 	grub-mkrescue -o $@ $(ISO_DIR)
 
-$(FS_ISO): $(KERNEL) grub.cfg Makefile
-	mkdir -p $(FS_ISO_DIR)/boot/grub
-	cp $(KERNEL) $(FS_ISO_DIR)/boot/kernel.elf
-	sed 's/^set default=0$$/set default=fs-shell/' grub.cfg > $(FS_ISO_DIR)/boot/grub/grub.cfg
-	grub-mkrescue -o $@ $(FS_ISO_DIR)
+$(FS_ISO) $(USB_ISO): $(BUILD_DIR)/PotomPridumauOS-%.iso: $(KERNEL) grub.cfg Makefile
+	mkdir -p $(BUILD_DIR)/isodir-$*/boot/grub
+	cp $(KERNEL) $(BUILD_DIR)/isodir-$*/boot/kernel.elf
+	sed 's/^set default=0$$/set default=$*-shell/' grub.cfg > $(BUILD_DIR)/isodir-$*/boot/grub/grub.cfg
+	grub-mkrescue -o $@ $(BUILD_DIR)/isodir-$*
 
 run: $(ISO)
-	qemu-system-x86_64 -smp 4 -cdrom $(ISO)
+	qemu-system-x86_64 -smp 4 -cdrom $(ISO) -serial stdio -monitor none
 
 run-audio: $(ISO)
 	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(ISO) -serial stdio -monitor none \
@@ -82,6 +83,14 @@ $(DATA_IMG):
 run-fs: $(FS_ISO) $(DATA_IMG)
 	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(FS_ISO) -boot order=d \
 		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" -display none -serial stdio -monitor none
+
+run-usb: $(USB_ISO) $(DATA_IMG)
+	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(USB_ISO) -boot order=d \
+		-device qemu-xhci,id=xhci -drive "file=$(DATA_IMG),format=raw,if=none,id=usbdata" \
+		-device usb-storage,bus=xhci.0,drive=usbdata -display none -serial stdio -monitor none
+
+run-usb-host: $(USB_ISO)
+	python3 tools/run-usb-host.py "$(USB_DISK)" "$(USB_ISO)"
 
 clean:
 	$(CARGO) clean

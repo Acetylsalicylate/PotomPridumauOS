@@ -2,7 +2,7 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::{slice, str};
 
-use crate::{ata, diskfs, fs_abi as abi, vm};
+use crate::{diskfs, fs_abi as abi, vm};
 
 const BAD_FD: i64 = -9;
 const BAD_ADDRESS: i64 = -14;
@@ -269,7 +269,7 @@ struct Handle {
 
 struct Process {
     cwd: Location,
-    disk: Option<ata::Disk>,
+    disk: Option<diskfs::MountedDisk>,
     handles: [Option<Handle>; 32],
 }
 
@@ -357,15 +357,19 @@ pub(crate) fn syscall(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
         .map_or_else(|error| error, |value| value as i64)
 }
 
-pub(crate) fn mount_data() -> Result<(), i64> {
+pub(crate) fn mount_data(from_usb: bool) -> Result<(), i64> {
     with_process(|process| {
-        process.disk = Some(diskfs::probe()?);
+        process.disk = Some(if from_usb {
+            diskfs::probe_usb()?
+        } else {
+            diskfs::probe_ide()?
+        });
         Ok(())
     })
 }
 
 fn with_volume<T>(
-    disk: Option<&mut ata::Disk>,
+    disk: Option<&mut diskfs::MountedDisk>,
     operation: impl FnOnce(Option<&diskfs::Volume<'_>>) -> Result<T, i64>,
 ) -> Result<T, i64> {
     match disk {

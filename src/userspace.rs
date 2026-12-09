@@ -54,13 +54,21 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
         .find(|tag| tag.typ == 1)
         .and_then(tag_as_str)
         .unwrap_or("");
-    if command_line
+    let usb_data = command_line
         .split_ascii_whitespace()
-        .any(|word| word == "--data-disk")
+        .any(|word| word == "--usb-data");
+    if usb_data
+        || command_line
+            .split_ascii_whitespace()
+            .any(|word| word == "--data-disk")
     {
-        match fs::mount_data() {
-            Ok(()) => debug::log(Level::Info, format_args!("mounted IDE FAT32 at /data")),
-            Err(error) => debug::log(Level::Warn, format_args!("data disk unavailable ({error})")),
+        let name = if usb_data { "USB" } else { "IDE" };
+        match fs::mount_data(usb_data) {
+            Ok(()) => debug::log(Level::Info, format_args!("mounted {} FAT32 at /data", name)),
+            Err(error) => debug::log(
+                Level::Warn,
+                format_args!("{} data disk unavailable ({})", name, error),
+            ),
         }
     }
     let free_frames = crate::mem::free_frame_count().expect("count free frames");

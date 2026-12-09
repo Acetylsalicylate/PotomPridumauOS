@@ -7,6 +7,7 @@ mod ac97;
 mod ata;
 #[path = "../userspace/src/audio_abi.rs"]
 mod audio_abi;
+mod block;
 mod debug;
 mod diskfs;
 mod fs;

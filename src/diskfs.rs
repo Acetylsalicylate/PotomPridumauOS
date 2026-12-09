@@ -1,11 +1,11 @@
-//! FAT32 over the boot-selected IDE image.
+//! FAT32 over a boot-selected block device or partition.
 use core::{char, str};
 
 use lamfat::{self, IoBase, Read, Seek, SeekFrom, Write};
 
-use crate::{ata, fs_abi as abi, rtc};
+use crate::{ata, block, fs_abi as abi, rtc, usb};
 
-type FatError = lamfat::Error<ata::Error>;
+type FatError = lamfat::Error<block::Error>;
 pub(crate) type Volume<'a> = lamfat::FileSystem<Cursor<'a>, FatClock>;
 type Dir<'a, 'disk> = lamfat::Dir<'a, Cursor<'disk>, FatClock, lamfat::LossyOemCpConverter>;
 type Entry<'a, 'disk> = lamfat::DirEntry<'a, Cursor<'disk>, FatClock, lamfat::LossyOemCpConverter>;
@@ -31,7 +31,7 @@ impl lamfat::TimeProvider for FatClock {
     }
 }
 
-impl lamfat::IoError for ata::Error {
+impl lamfat::IoError for block::Error {
     fn is_interrupted(&self) -> bool {
         false
     }
@@ -43,11 +43,11 @@ impl lamfat::IoError for ata::Error {
     }
 }
 
-fn device_error(error: ata::Error) -> i64 {
+fn device_error(error: block::Error) -> i64 {
     match error {
-        ata::Error::NoDevice => -19,
-        ata::Error::Io => -5,
-        ata::Error::Invalid => -22,
+        block::Error::NoDevice => -19,
+        block::Error::Io => -5,
+        block::Error::Invalid => -22,
     }
 }
 
@@ -64,18 +64,28 @@ fn errno(error: FatError) -> i64 {
     }
 }
 
+pub(crate) struct MountedDisk {
+    disk: block::Disk,
+    start: u64,
+    length: u64,
+}
+
 pub(crate) struct Cursor<'a> {
-    disk: &'a mut ata::Disk,
+    disk: &'a mut MountedDisk,
     position: u64,
 }
 
 impl IoBase for Cursor<'_> {
-    type Error = ata::Error;
+    type Error = block::Error;
 }
 
 impl Read for Cursor<'_> {
     fn read(&mut self, output: &mut [u8]) -> Result<usize, Self::Error> {
-        let count = self.disk.read(self.position, output)?;
+        let available = (self.disk.length - self.position).min(output.len() as u64) as usize;
+        let count = self
+            .disk
+            .disk
+            .read(self.disk.start + self.position, &mut output[..available])?;
         self.position += count as u64;
         Ok(count)
     }
@@ -83,32 +93,46 @@ impl Read for Cursor<'_> {
 
 impl Write for Cursor<'_> {
     fn write(&mut self, bytes: &[u8]) -> Result<usize, Self::Error> {
-        let count = self.disk.write(self.position, bytes)?;
+        let available = (self.disk.length - self.position).min(bytes.len() as u64) as usize;
+        let count = self
+            .disk
+            .disk
+            .write(self.disk.start + self.position, &bytes[..available])?;
         self.position += count as u64;
         Ok(count)
     }
+
     fn flush(&mut self) -> Result<(), Self::Error> {
-        self.disk.commit()
+        self.disk.disk.commit()
     }
 }
 
 impl Seek for Cursor<'_> {
     fn seek(&mut self, position: SeekFrom) -> Result<u64, Self::Error> {
-        let length = self.disk.length();
+        let length = self.disk.length;
         self.position = match position {
             SeekFrom::Start(start) => Some(start),
             SeekFrom::End(offset) => length.checked_add_signed(offset),
             SeekFrom::Current(offset) => self.position.checked_add_signed(offset),
         }
         .filter(|&position| position <= length)
-        .ok_or(ata::Error::Invalid)?;
+        .ok_or(block::Error::Invalid)?;
         Ok(self.position)
     }
 }
 
-pub(crate) fn probe() -> Result<ata::Disk, i64> {
-    let mut disk = ata::Disk::probe().map_err(device_error)?;
-    access(&mut disk, |volume| {
+pub(crate) fn probe_ide() -> Result<MountedDisk, i64> {
+    let disk = block::Disk::Ide(
+        ata::Disk::probe()
+            .map_err(block::Error::from)
+            .map_err(device_error)?,
+    );
+    let mut mounted = MountedDisk {
+        length: disk.length(),
+        disk,
+        start: 0,
+    };
+    access(&mut mounted, |volume| {
         if volume.fat_type() != lamfat::FatType::Fat32
             || volume.volume_label_as_bytes() != b"POTOMDATA"
         {
@@ -116,14 +140,96 @@ pub(crate) fn probe() -> Result<ata::Disk, i64> {
         }
         Ok(())
     })?;
-    Ok(disk)
+    Ok(mounted)
+}
+
+pub(crate) fn probe_usb() -> Result<MountedDisk, i64> {
+    let mut error = -19;
+    for id in usb::storage_devices().map_err(device_error)? {
+        match usb::Disk::open(id)
+            .map(block::Disk::Usb)
+            .and_then(find_fat32)
+        {
+            Ok(disk) => return Ok(disk),
+            Err(cause) => error = device_error(cause),
+        }
+    }
+    Err(error)
+}
+
+fn find_fat32(disk: block::Disk) -> Result<MountedDisk, block::Error> {
+    let sector_size = disk.sector_size() as u64;
+    let disk_length = disk.length();
+    let mut mounted = MountedDisk {
+        disk,
+        start: 0,
+        length: disk_length,
+    };
+    let mut boot = [0; 512];
+    if mounted.disk.read(0, &mut boot)? != boot.len() || boot[510..] != [0x55, 0xaa] {
+        return Err(block::Error::Invalid);
+    }
+
+    // A direct FAT32 volume has no partition table.
+    if fat32_boot_sector(&boot, sector_size, disk_length) && validate_fat32(&mut mounted)? {
+        return Ok(mounted);
+    }
+
+    // Each MBR entry is in units of the device's logical sector size.
+    let mut partition_boot = [0; 512];
+    for entry in boot[446..510].chunks_exact(16) {
+        // Some tools leave the Linux partition type after formatting to FAT32.
+        if !matches!(entry[4], 0x0b | 0x0c | 0x83) {
+            continue;
+        }
+        let start = u64::from(u32::from_le_bytes(entry[8..12].try_into().unwrap())) * sector_size;
+        let length = u64::from(u32::from_le_bytes(entry[12..16].try_into().unwrap())) * sector_size;
+        if start == 0 || length == 0 || start + length > disk_length {
+            continue;
+        }
+        if mounted.disk.read(start, &mut partition_boot)? == partition_boot.len()
+            && fat32_boot_sector(&partition_boot, sector_size, length)
+        {
+            mounted.start = start;
+            mounted.length = length;
+            if validate_fat32(&mut mounted)? {
+                return Ok(mounted);
+            }
+        }
+    }
+    Err(block::Error::Invalid)
+}
+
+fn validate_fat32(disk: &mut MountedDisk) -> Result<bool, block::Error> {
+    match access(disk, |volume| {
+        Ok(volume.fat_type() == lamfat::FatType::Fat32)
+    }) {
+        Ok(valid) => Ok(valid),
+        Err(-19) => Err(block::Error::NoDevice),
+        Err(-5) => Err(block::Error::Io),
+        Err(_) => Ok(false),
+    }
+}
+
+fn fat32_boot_sector(boot: &[u8; 512], sector_size: u64, length: u64) -> bool {
+    let bytes_per_sector = u64::from(u16::from_le_bytes([boot[11], boot[12]]));
+    let total_sectors = u64::from(u32::from_le_bytes(boot[32..36].try_into().unwrap()));
+    matches!(boot[0], 0xeb | 0xe9)
+        && boot[510..] == [0x55, 0xaa]
+        && bytes_per_sector == sector_size
+        && boot[13].is_power_of_two()
+        && boot[17..19] == [0; 2]
+        && boot[22..24] == [0; 2]
+        && boot[36..40] != [0; 4]
+        && total_sectors != 0
+        && total_sectors <= length / sector_size
 }
 
 // FAT objects borrow a short-lived volume. Flushing its metadata at the syscall
 // boundary keeps independently opened descriptors coherent without caching
 // directory entries in the descriptor table.
 pub(crate) fn access<T>(
-    disk: &mut ata::Disk,
+    disk: &mut MountedDisk,
     operation: impl FnOnce(&Volume<'_>) -> Result<T, i64>,
 ) -> Result<T, i64> {
     let volume = Volume::new(
@@ -133,7 +239,7 @@ pub(crate) fn access<T>(
     .map_err(errno)?;
     let result = operation(&volume);
     let unmount = volume.unmount().map_err(errno);
-    let commit = disk.commit().map_err(device_error);
+    let commit = disk.disk.commit().map_err(device_error);
     result.and_then(|value| {
         unmount?;
         commit?;
@@ -141,8 +247,8 @@ pub(crate) fn access<T>(
     })
 }
 
-pub(crate) fn sync(disk: &mut ata::Disk) -> Result<(), i64> {
-    disk.sync().map_err(device_error)
+pub(crate) fn sync(disk: &mut MountedDisk) -> Result<(), i64> {
+    disk.disk.sync().map_err(device_error)
 }
 
 fn directory<'a, 'disk>(volume: &'a Volume<'disk>, path: &str) -> Result<Dir<'a, 'disk>, i64> {

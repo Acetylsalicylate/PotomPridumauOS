@@ -1,10 +1,13 @@
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::block;
 use crate::debug::{self, Level};
 use crate::pci;
 use crate::timer;
 
+mod msc;
 mod xhci;
 
 pub(crate) const IRQ_VECTOR: u8 = 0x51;
@@ -18,13 +21,13 @@ extern "C" fn xhci_irq_handler() {
     crate::smp::eoi_local();
 }
 
-pub(crate) struct Usb {
+struct Usb {
     controllers: Vec<xhci::Controller>,
     next_poll: u64,
     seen_interrupts: u64,
 }
 
-pub(crate) fn initialize() -> Usb {
+pub(crate) fn initialize() {
     let mut usb = Usb {
         controllers: Vec::new(),
         next_poll: 0,
@@ -54,11 +57,11 @@ pub(crate) fn initialize() -> Usb {
         false
     });
     usb.service(true, true);
-    usb
+    with_usb(|state| *state = Some(usb));
 }
 
 impl Usb {
-    pub(crate) fn poll(&mut self) {
+    fn poll(&mut self) {
         let interrupts = INTERRUPTS.load(Ordering::Acquire);
         let signaled = interrupts != self.seen_interrupts;
         self.seen_interrupts = interrupts;
@@ -87,5 +90,197 @@ impl Usb {
                 }
             }
         }
+    }
+}
+
+struct UsbState {
+    busy: AtomicBool,
+    controller_set: UnsafeCell<Option<Usb>>,
+}
+
+// The BSP owns USB I/O. The MSI-X handler only increments the interrupt count.
+unsafe impl Sync for UsbState {}
+
+static STATE: UsbState = UsbState {
+    busy: AtomicBool::new(false),
+    controller_set: UnsafeCell::new(None),
+};
+
+fn with_usb<T>(operation: impl FnOnce(&mut Option<Usb>) -> T) -> T {
+    assert!(!STATE.busy.swap(true, Ordering::Acquire));
+    let result = operation(unsafe { &mut *STATE.controller_set.get() });
+    STATE.busy.store(false, Ordering::Release);
+    result
+}
+
+pub(crate) fn poll() {
+    with_usb(|state| {
+        if let Some(usb) = state {
+            usb.poll();
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DriveId {
+    pci: (u8, u8, u8),
+    port: usize,
+    generation: u64,
+}
+
+pub(crate) fn storage_devices() -> Result<Vec<DriveId>, block::Error> {
+    with_usb(|state| {
+        let usb = state.as_ref().ok_or(block::Error::NoDevice)?;
+        let mut disks = Vec::new();
+        for controller in &usb.controllers {
+            for (port, generation) in controller.storage_ports() {
+                disks.try_reserve(1).map_err(|_| block::Error::Io)?;
+                disks.push(DriveId {
+                    pci: controller.identity(),
+                    port,
+                    generation,
+                });
+            }
+        }
+        Ok(disks)
+    })
+}
+
+impl DriveId {
+    fn access<T>(
+        self,
+        operation: impl FnOnce(&mut xhci::Controller, usize) -> Result<T, xhci::Error>,
+    ) -> Result<T, block::Error> {
+        with_usb(|state| {
+            let usb = state.as_mut().ok_or(block::Error::NoDevice)?;
+            let index = usb
+                .controllers
+                .iter()
+                .position(|controller| {
+                    controller.identity() == self.pci
+                        && controller.owns_storage(self.port, self.generation)
+                })
+                .ok_or(block::Error::NoDevice)?;
+
+            let controller = &mut usb.controllers[index];
+            match operation(controller, self.port) {
+                Ok(result) => Ok(result),
+                Err(xhci::Error::Disconnected) => Err(block::Error::NoDevice),
+                Err(error) => {
+                    let stop = match error {
+                        xhci::Error::Host | xhci::Error::Timeout("command") => true,
+                        xhci::Error::StorageRecovery => {
+                            controller.retire_storage(self.port).is_err()
+                        }
+                        _ => false,
+                    };
+                    controller.log(
+                        Level::Warn,
+                        format_args!("USB disk port {}: {}", self.port + 1, error),
+                    );
+                    if stop {
+                        controller.quarantine();
+                    }
+                    Err(block::Error::Io)
+                }
+            }
+        })
+    }
+}
+
+pub(crate) struct Disk {
+    id: DriveId,
+    geometry: msc::Geometry,
+    cached_block: Option<u32>,
+    buffer: Vec<u8>,
+    dirty: bool,
+}
+
+impl Disk {
+    pub(crate) fn open(id: DriveId) -> Result<Self, block::Error> {
+        let geometry = id.access(msc::probe)?;
+        let mut buffer = Vec::new();
+        buffer
+            .try_reserve_exact(geometry.bytes_per_block)
+            .map_err(|_| block::Error::Io)?;
+        buffer.resize(geometry.bytes_per_block, 0);
+        Ok(Self {
+            id,
+            geometry,
+            cached_block: None,
+            buffer,
+            dirty: false,
+        })
+    }
+
+    pub(crate) fn sector_size(&self) -> usize {
+        self.geometry.bytes_per_block
+    }
+
+    pub(crate) fn length(&self) -> u64 {
+        self.geometry.blocks * self.sector_size() as u64
+    }
+
+    fn select(&mut self, offset: u64) -> Result<usize, block::Error> {
+        if offset >= self.length() {
+            return Err(block::Error::Invalid);
+        }
+        let size = self.sector_size() as u64;
+        let lba = (offset / size) as u32;
+        if self.cached_block == Some(lba) {
+            self.id.access(|_, _| Ok(()))?;
+        } else {
+            self.commit()?;
+            self.cached_block = None;
+            self.id
+                .access(|controller, port| msc::read(controller, port, lba, &mut self.buffer))?;
+            self.cached_block = Some(lba);
+        }
+        Ok((offset % size) as usize)
+    }
+
+    pub(crate) fn read(&mut self, offset: u64, bytes: &mut [u8]) -> Result<usize, block::Error> {
+        if offset == self.length() || bytes.is_empty() {
+            return Ok(0);
+        }
+        let start = self.select(offset)?;
+        let count = bytes.len().min(self.buffer.len() - start);
+        bytes[..count].copy_from_slice(&self.buffer[start..start + count]);
+        Ok(count)
+    }
+
+    pub(crate) fn write(&mut self, offset: u64, bytes: &[u8]) -> Result<usize, block::Error> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let start = self.select(offset)?;
+        let count = bytes.len().min(self.buffer.len() - start);
+        self.buffer[start..start + count].copy_from_slice(&bytes[..count]);
+        self.dirty = true;
+        Ok(count)
+    }
+
+    pub(crate) fn commit(&mut self) -> Result<(), block::Error> {
+        if self.dirty {
+            let lba = self
+                .cached_block
+                .expect("USB cache must have a block when dirty");
+            let result = self
+                .id
+                .access(|controller, port| msc::write(controller, port, lba, &self.buffer));
+            self.dirty = false;
+            if result.is_err() {
+                // Reload the media after a failed write so reads do not see
+                // uncommitted bytes from the write cache.
+                self.cached_block = None;
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn sync(&mut self) -> Result<(), block::Error> {
+        self.commit()?;
+        self.id.access(msc::sync)
     }
 }

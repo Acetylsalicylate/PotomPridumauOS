@@ -27,8 +27,8 @@ impl Read for Stdin {
                 crate::sys::pal::abi::syscall(3, buffer.as_mut_ptr().addr() as u64, length as u64)
                     as i64;
             if count == -11 {
-                // Poll in ring 3 so hardware interrupts remain enabled.
-                core::hint::spin_loop();
+                // Give the vCPU back to the host while waiting for more input.
+                crate::thread::sleep(core::time::Duration::from_millis(1));
                 continue;
             }
             if count < 0 {

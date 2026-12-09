@@ -68,6 +68,19 @@ pub fn wait_until_ticks(target: u64) {
     }
 }
 
+/// Wait for an IRQ during synchronous USB I/O, including from a syscall.
+pub(crate) fn wait_for_io_interrupt() {
+    let flags: u64;
+    unsafe { asm!("pushfq; pop {}", out(reg) flags) };
+    if flags & (1 << 9) != 0 {
+        unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) };
+    } else {
+        WAITING_FROM_USERSPACE.store(true, Ordering::Relaxed);
+        unsafe { asm!("sti; hlt; cli", options(nostack)) };
+        WAITING_FROM_USERSPACE.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Sleep on the BSP from a userspace interrupt gate, returning with IRQs disabled.
 pub(crate) fn sleep_from_userspace(duration: Duration) {
     if duration.is_zero() {
