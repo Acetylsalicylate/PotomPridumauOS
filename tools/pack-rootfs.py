@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Pack the boot filesystem from a directory of ordinary files."""
 
+import argparse
 import filecmp
 import os
 from pathlib import Path
@@ -45,7 +46,7 @@ def read_tree(directory):
     }
 
 
-def main(directory, image, utilities):
+def main(directory, image, utilities, video, doom_data):
     tree = read_tree(directory)
     if utilities:
         binaries = tree.setdefault(b"bin", {})
@@ -56,6 +57,17 @@ def main(directory, image, utilities):
             if name in binaries:
                 raise ValueError(f"built utility conflicts with an entry in {directory / 'bin' / utility.name}")
             binaries[name] = utility
+    if video:
+        videos = tree.setdefault(b"video", {})
+        if not isinstance(videos, dict) or b"bad-apple.pav" in videos:
+            raise ValueError("cannot install the generated /video/bad-apple.pav")
+        videos[b"bad-apple.pav"] = video
+    if doom_data:
+        doom = tree.setdefault(b"doom", {})
+        if not isinstance(doom, dict):
+            raise ValueError("/doom must be a directory to install the Freedoom files")
+        for source in sorted(doom_data.iterdir()):
+            doom.setdefault(os.fsencode(source.name), source)
     # Publish only complete images and leave the timestamp alone on identical builds.
     with tempfile.NamedTemporaryFile(dir=image.parent, delete=False) as output:
         temporary = Path(output.name)
@@ -70,7 +82,14 @@ def main(directory, image, utilities):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("image", type=Path)
+    parser.add_argument("utilities", type=Path, nargs="*")
+    parser.add_argument("--video", type=Path)
+    parser.add_argument("--doom-data", type=Path)
+    args = parser.parse_args()
     try:
-        main(Path(sys.argv[1]), Path(sys.argv[2]), list(map(Path, sys.argv[3:])))
+        main(args.directory, args.image, args.utilities, args.video, args.doom_data)
     except (OSError, ValueError, struct.error, RecursionError) as error:
         raise SystemExit(f"rootfs: {error}")

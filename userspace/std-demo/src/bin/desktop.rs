@@ -148,9 +148,28 @@ struct Desktop {
     dragging: Option<u32>,
     captured: Option<u32>,
     key_owner: [Option<u32>; 512],
+    status: &'static str,
 }
 
 impl Desktop {
+    fn foreground(&mut self, program: &str, arguments: &[&str]) {
+        let result = os::spawn_foreground(Path::new(program), arguments).and_then(os::wait);
+        self.status = match result {
+            Ok(os::ExitStatus::Exited(0)) => "",
+            Ok(os::ExitStatus::Exited(_)) => "APP FAILED   SEE SERIAL LOG",
+            Ok(os::ExitStatus::Faulted) => "APP FAULTED   SEE SERIAL LOG",
+            Err(error) => {
+                eprintln!("desktop: {program}: {error}");
+                "APP UNAVAILABLE   SEE SERIAL LOG"
+            }
+        };
+        self.left = false;
+        self.dragging = None;
+        self.captured = None;
+        self.key_owner.fill(None);
+        self.invalidate(self.screen);
+    }
+
     fn invalidate(&mut self, area: Rect) {
         self.damage = Some(self.damage.map_or(area, |previous| previous.union(area)));
     }
@@ -364,16 +383,20 @@ impl Desktop {
         canvas.fill(Rect::new(0, BAR - 2, self.screen.width, 2), 0x438d99);
         canvas.text(20, 14, "POTOMPRIDUMAUOS", 2, 0xffffff);
         canvas.text(
-            self.screen.width - 283,
+            self.screen.width - 435,
             14,
-            "F1 TERMINAL   ESC EXIT",
+            "F1 TERMINAL   F2 VIDEO   F3 DOOM",
             2,
             0xb9d8eb,
         );
         canvas.text(
             20,
             self.screen.height - 32,
-            "TAB SWITCHES WINDOWS   PGUP AND PGDN SCROLL TERMINAL",
+            if self.status.is_empty() {
+                "TAB SWITCHES WINDOWS   PGUP PGDN SCROLL   ESC EXIT"
+            } else {
+                self.status
+            },
             2,
             0xadc4d4,
         );
@@ -412,6 +435,7 @@ fn run() -> io::Result<()> {
         dragging: None,
         captured: None,
         key_owner: [None; 512],
+        status: "",
     };
     desktop.open_terminal()?;
     let mut packet = [0; ipc::MAX_MESSAGE_BYTES];
@@ -460,6 +484,20 @@ fn run() -> io::Result<()> {
                     ..
                 }) => {
                     desktop.open_terminal()?;
+                }
+                Some(gui::Event::Key {
+                    scan_code: 0x3c,
+                    pressed: true,
+                    ..
+                }) => {
+                    desktop.foreground("/bin/bad-apple", &[]);
+                }
+                Some(gui::Event::Key {
+                    scan_code: 0x3d,
+                    pressed: true,
+                    ..
+                }) => {
+                    desktop.foreground("/bin/doom", &[]);
                 }
                 Some(gui::Event::Key {
                     scan_code,

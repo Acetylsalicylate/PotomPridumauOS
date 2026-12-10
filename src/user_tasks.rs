@@ -141,6 +141,7 @@ struct Session {
     tasks: [Option<Task>; MAX_TASKS],
     current: Option<usize>,
     next_pid: u32,
+    foreground: Option<u32>,
 }
 
 impl Session {
@@ -179,6 +180,9 @@ impl Session {
         task.space = None;
         fs::reset_task(slot);
         ac97::reset_process(pid);
+        if self.foreground == Some(pid) {
+            self.foreground = None;
+        }
         if tty::shell() == Some(pid) {
             tty::close();
             for child in 0..MAX_TASKS {
@@ -229,6 +233,7 @@ static SESSION: SessionCell = SessionCell(UnsafeCell::new(Session {
     tasks: [const { None }; MAX_TASKS],
     current: None,
     next_pid: 1,
+    foreground: None,
 }));
 
 fn with_session<T>(operation: impl FnOnce(&mut Session) -> T) -> T {
@@ -288,6 +293,7 @@ pub(crate) fn run(image: Image) -> i64 {
             *task = None;
             fs::reset_task(slot);
         }
+        session.foreground = None;
     });
     tty::close();
     unsafe { asm!("sti", options(nomem, nostack)) };
@@ -299,7 +305,30 @@ pub(crate) fn active() -> bool {
 }
 
 pub(crate) fn display_owner() -> bool {
-    with_session(|session| session.current.is_none_or(|slot| slot == 0))
+    with_session(|session| match session.current {
+        None => true,
+        Some(slot) => match session.foreground {
+            None => slot == 0,
+            Some(pid) => session.tasks[slot].as_ref().unwrap().pid == pid,
+        },
+    })
+}
+
+pub(crate) fn compositor() -> bool {
+    with_session(|session| session.current == Some(0))
+}
+
+pub(crate) fn spawn_foreground(image: Image) -> i64 {
+    with_session(|session| {
+        if session.foreground.is_some() {
+            return Err(-16);
+        }
+        let parent = session.current().pid;
+        let pid = session.add(Some(parent), image)?;
+        session.foreground = Some(pid);
+        Ok(i64::from(pid))
+    })
+    .unwrap_or_else(|error| error)
 }
 
 pub(crate) fn pid(parent: bool) -> i64 {

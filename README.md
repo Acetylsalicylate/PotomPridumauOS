@@ -295,7 +295,7 @@ in GRUB.
 
 ```sh
 make
-qemu-system-x86_64 -smp 1 -cdrom build/PotomPridumauOS.iso -serial stdio -monitor none
+qemu-system-x86_64 -m 256M -smp 1 -cdrom build/PotomPridumauOS.iso -serial stdio -monitor none
 ```
 
 Expect `scheduler self-test passed`, both `Hello from userspace` messages,
@@ -357,3 +357,22 @@ The `nanomp3` decoder and its core are vendored under `userspace/vendor/`
 for offline builds. The demo reads and decodes the file in blocks and waits
 for free DMA slots using the PIT. An MP3 track must keep a constant sample
 rate and channel count throughout the stream.
+
+### Doom and Bad Apple in QEMU
+
+Run `make run-doom` to fetch the published id Software engine and the free
+Freedoom Phase 2 IWAD, build the port, and start the desktop. Press **F3** to
+launch Doom and **F12** to return to the desktop. An IWAD such as
+`/data/doom2.wad` or `/data/doom.wad` takes priority over the bundled
+Freedoom IWAD. The port builds with an x86-64 C compiler and GNU linker.
+It supports single-player gameplay and sound effects. Doom music and
+network play are currently unavailable.
+
+Press **F2** to play Bad Apple and **Esc** to return to the desktop. With
+`rootfs/video/bad apple.mp4` present, the build uses host FFmpeg to package
+320×180 grayscale frames at 30 FPS and a PCM track. The guest streams the
+result and sends audio to AC’97.
+
+Engine source and assets are fetched under `build/`.
+[id Software source](https://github.com/id-Software/DOOM) ·
+[Freedoom 0.13.0](https://github.com/freedoom/freedoom/releases/tag/v0.13.0)

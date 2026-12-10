@@ -256,15 +256,19 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
         process_abi::SPAWN if managed => program(frame.rdi, frame.rsi, frame.rdx, frame.rcx)
             .map_or_else(|error| error, |image| user_tasks::spawn(image, false))
             as u64,
-        process_abi::TTY_SPAWN if managed && user_tasks::display_owner() => {
+        process_abi::SPAWN_FOREGROUND if user_tasks::compositor() => {
+            program(frame.rdi, frame.rsi, frame.rdx, frame.rcx)
+                .map_or_else(|error| error, user_tasks::spawn_foreground) as u64
+        }
+        process_abi::TTY_SPAWN if user_tasks::compositor() => {
             program(frame.rdi, frame.rsi, frame.rdx, frame.rcx)
                 .map_or_else(|error| error, |image| user_tasks::spawn(image, true))
                 as u64
         }
-        process_abi::TTY_INPUT if managed && user_tasks::display_owner() => {
+        process_abi::TTY_INPUT if user_tasks::compositor() => {
             tty::feed(frame.rdi, frame.rsi) as u64
         }
-        process_abi::TTY_OUTPUT if managed && user_tasks::display_owner() => {
+        process_abi::TTY_OUTPUT if user_tasks::compositor() => {
             tty::drain(frame.rdi, frame.rsi) as u64
         }
         process_abi::TERMINATE if managed => user_tasks::terminate(frame.rdi) as u64,

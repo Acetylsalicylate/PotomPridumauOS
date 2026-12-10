@@ -12,6 +12,7 @@ pub const TTY_SPAWN: u64 = 40;
 pub const TTY_INPUT: u64 = 41;
 pub const TTY_OUTPUT: u64 = 42;
 pub const TERMINATE: u64 = 43;
+pub const SPAWN_FOREGROUND: u64 = 44;
 
 pub const WAIT_PENDING: u64 = RUN_FAULT + 1;
 pub const MAX_MESSAGE_BYTES: usize = 4096;

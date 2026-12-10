@@ -37,6 +37,11 @@ pub fn spawn(path: &Path, args: &[impl AsRef<OsStr>]) -> io::Result<u32> {
     launch(abi::SPAWN, path, args).map(|pid| pid as u32)
 }
 
+/// Start a child that owns the display and raw input until it exits.
+pub fn spawn_foreground(path: &Path, args: &[impl AsRef<OsStr>]) -> io::Result<u32> {
+    launch(abi::SPAWN_FOREGROUND, path, args).map(|pid| pid as u32)
+}
+
 fn launch(number: u64, path: &Path, args: &[impl AsRef<OsStr>]) -> io::Result<u64> {
     let path = path.as_os_str().as_encoded_bytes();
     let mut arguments = Vec::new();

@@ -494,12 +494,12 @@ impl Drop for VmLock {
     }
 }
 
-/// The boot programs own one 2 MiB window in an otherwise shared kernel map.
+/// User programs own a sparse 32 MiB window in an otherwise shared kernel map.
 pub(crate) const USER_BASE: u64 = 1 << 39;
-pub(crate) const USER_END: u64 = USER_BASE + 2 * 1024 * 1024;
+pub(crate) const USER_END: u64 = USER_BASE + 32 * 1024 * 1024;
 
 pub(crate) struct UserSpace {
-    tables: [u64; 4],
+    tables: [u64; 3],
 }
 
 impl UserSpace {
@@ -511,7 +511,7 @@ impl UserSpace {
         if read_entry(root, indexes[0])? & (PRESENT | USER) == PRESENT {
             return Err(VirtualMemoryError::AlreadyMapped);
         }
-        let mut space = Self { tables: [0; 4] };
+        let mut space = Self { tables: [0; 3] };
         for table in &mut space.tables {
             *table = allocate_table_frame()?;
         }
@@ -523,7 +523,7 @@ impl UserSpace {
         }
         for (level, index) in page_table_indexes(USER_BASE)
             .into_iter()
-            .take(3)
+            .take(2)
             .enumerate()
         {
             write_entry(
@@ -552,8 +552,17 @@ impl UserSpace {
         if contents.len() > PAGE_SIZE || writable && executable {
             return Err(VirtualMemoryError::InvalidFlags);
         }
-        let table = self.tables[3];
-        let index = page_table_indexes(address)[3];
+        let indexes = page_table_indexes(address);
+        let directory = self.tables[2];
+        let entry = read_entry(directory, indexes[2])?;
+        let table = if entry & PRESENT != 0 {
+            entry & PAGE_TABLE_ADDRESS_MASK
+        } else {
+            let table = allocate_table_frame()?;
+            write_entry(directory, indexes[2], table | PRESENT | WRITABLE | USER)?;
+            table
+        };
+        let index = indexes[3];
         if read_entry(table, index)? & PRESENT != 0 {
             return Err(VirtualMemoryError::AlreadyMapped);
         }
@@ -571,13 +580,24 @@ impl UserSpace {
 
 impl Drop for UserSpace {
     fn drop(&mut self) {
-        let leaf = self.tables[3];
-        if leaf != 0 {
-            for index in 0..ENTRY_COUNT {
-                let entry = read_entry(leaf, index).expect("private leaf table");
-                if entry & PRESENT != 0 {
-                    mem::free_frame(entry & PAGE_TABLE_ADDRESS_MASK).expect("private user frame");
+        let directory = self.tables[2];
+        if directory != 0 {
+            let first = page_table_indexes(USER_BASE)[2];
+            let last = page_table_indexes(USER_END - 1)[2];
+            for index in first..=last {
+                let entry = read_entry(directory, index).expect("private user directory");
+                if entry & PRESENT == 0 {
+                    continue;
                 }
+                let leaf = entry & PAGE_TABLE_ADDRESS_MASK;
+                for index in 0..ENTRY_COUNT {
+                    let entry = read_entry(leaf, index).expect("private leaf table");
+                    if entry & PRESENT != 0 {
+                        mem::free_frame(entry & PAGE_TABLE_ADDRESS_MASK)
+                            .expect("private user frame");
+                    }
+                }
+                mem::free_frame(leaf).expect("private user page table");
             }
         }
         for table in self.tables.into_iter().rev().filter(|&table| table != 0) {
