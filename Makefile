@@ -65,7 +65,8 @@ $(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(DOOM_ELF) $(DOOM_ASSETS) $
 	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(DOOM_ELF) \
 		$(if $(VIDEO),--video $(VIDEO)) $(if $(DOOM_ASSETS),--doom-data $(dir $(DOOM_ASSETS)))
 
-$(BUILD_DIR)/bin/doom: tools/build-doom.py userspace/linker.ld $(wildcard userspace/doom/* $(DOOM_SRC)/linuxdoom-1.10/*.[ch]) | $(BUILD_DIR)
+$(BUILD_DIR)/bin/doom: tools/build-doom.py userspace/linker.ld userspace/src/abi.rs \
+                      $(wildcard userspace/src/*_abi.rs userspace/doom/* $(DOOM_SRC)/linuxdoom-1.10/*.[ch]) | $(BUILD_DIR)
 	CC="$(CC)" python3 tools/build-doom.py "$(DOOM_SRC)" $@
 
 doom-source: $(DOOM_SRC)/linuxdoom-1.10/doomdef.h

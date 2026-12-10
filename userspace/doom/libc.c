@@ -183,8 +183,7 @@ long strtol(const char *str, char **end, int radix)
 
 void exit(int status)
 {
-    kernel_call(1, (unsigned)status, 0, 0, 0);
-    __builtin_trap();
+    potom_exit(status);
 }
 
 /* Path and I/O calls use the host C headers for their public types. */
@@ -197,24 +196,24 @@ int open(const char *path, int flags, ...)
     if (flags & O_CREAT) bits |= 16;
     if (flags & O_TRUNC) bits |= 32;
     if (flags & O_EXCL) bits |= 64;
-    long result = kernel_call(6, (uintptr_t)path, strlen(path), bits, 0);
+    int64_t result = potom_open(path, strlen(path), bits);
     return result < 0 ? -1 : (int)result;
 }
 
-int close(int fd) { return kernel_call(7, fd, 0, 0, 0) < 0 ? -1 : 0; }
+int close(int fd) { return potom_close(fd) < 0 ? -1 : 0; }
 
 static ssize_t transfer(int fd, uintptr_t bytes, size_t length, int writing)
 {
     size_t done = 0;
     while (done < length) {
         size_t count = length - done;
-        long result;
+        int64_t result;
         if (count > 4096) count = 4096;
-        if (writing && (fd == 1 || fd == 2))
-            result = kernel_call(0, bytes + done, count, 0, 0);
+        if (writing)
+            result = potom_write(fd, (const void *)(bytes + done), count);
         else
-            result = kernel_call(writing ? 21 : 8, fd, bytes + done, count, 0);
-        if (result == -11 && writing && (fd == 1 || fd == 2)) { pause_ms(1); continue; }
+            result = potom_read(fd, (void *)(bytes + done), count);
+        if (result == -11 && writing && (fd == 1 || fd == 2)) { potom_pause_ms(1); continue; }
         if (result < 0) return done ? (ssize_t)done : -1;
         if (!result) break;
         done += result;
@@ -227,13 +226,13 @@ ssize_t write(int fd, const void *buffer, size_t count) { return transfer(fd, (u
 
 off_t lseek(int fd, off_t offset, int origin)
 {
-    long result = kernel_call(9, fd, offset, origin, 0);
+    int64_t result = potom_seek(fd, offset, origin);
     return result < 0 ? (off_t)-1 : (off_t)result;
 }
 
 int fstat(int fd, struct stat *info)
 {
-    long result = kernel_call(11, fd, 0, 0, 0);
+    int64_t result = potom_fstat(fd);
     if (result < 0) return -1;
     memset(info, 0, sizeof *info);
     info->st_size = (uint32_t)result;
@@ -243,13 +242,13 @@ int fstat(int fd, struct stat *info)
 int access(const char *path, int mode)
 {
     (void)mode;
-    return kernel_call(10, (uintptr_t)path, strlen(path), 0, 0) < 0 ? -1 : 0;
+    return potom_stat(path, strlen(path)) < 0 ? -1 : 0;
 }
 
 int mkdir(const char *path, mode_t mode)
 {
     (void)mode;
-    return kernel_call(24, (uintptr_t)path, strlen(path), 0, 0) < 0 ? -1 : 0;
+    return potom_mkdir(path, strlen(path)) < 0 ? -1 : 0;
 }
 
 typedef struct { int fd, eof; } Stream;

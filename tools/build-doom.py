@@ -130,12 +130,19 @@ def build(checkout, output):
                                 capture_output=True, text=True)
         if result.returncode:
             raise SystemExit(result.stderr)
+    bridge = work / "bridge.o"
+    subprocess.run([
+        "rustc", "--edition=2024", "--crate-type=lib", "--emit=obj",
+        "--target=x86_64-unknown-none", "-C", "panic=abort", "-C", "opt-level=2",
+        "-C", "relocation-model=static", "-C", "code-model=large", "-C", "no-redzone=yes",
+        PORT / "bridge.rs", "-o", bridge,
+    ], check=True)
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp = output.with_suffix(".new")
     subprocess.run([
         "ld", "-T", REPO / "userspace/linker.ld", "--defsym=__heap_size=16777216",
         "--build-id=none", "-z", "max-page-size=4096", "-z", "noexecstack",
-        "--gc-sections", "-o", tmp, *objects,
+        "--gc-sections", "-o", tmp, *objects, bridge,
     ], check=True)
     tmp.replace(output)
 
