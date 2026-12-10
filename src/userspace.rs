@@ -5,8 +5,9 @@ use core::time::Duration;
 use crate::debug::{self, Level};
 use crate::multiboot2::{MultibootInfo, tag_as_str};
 use crate::serial::{self, SerialWriter};
+use crate::user_tasks::{self, FxState, Image, UserFrame};
 use crate::vm::{self, PAGE_SIZE, USER_BASE, USER_END, UserSpace, VirtualMemoryError};
-use crate::{ac97, audio_abi, fs, fs_abi, process_abi};
+use crate::{ac97, audio_abi, framebuffer, fs, fs_abi, gui_abi, input, process_abi, tty};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 // Userspace decoders keep per-frame scratch space on the stack.
@@ -84,12 +85,44 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
     let elf = unsafe { linked_bytes(&raw const user_elf_start, &raw const user_elf_end) };
     run_elf("ELF", elf, "hello", core::iter::empty());
 
-    let std_elf = unsafe { linked_bytes(&raw const std_elf_start, &raw const std_elf_end) };
     let arguments = command_line
         .split_ascii_whitespace()
         .skip_while(|&word| word != "--")
         .skip(1);
-    run_elf("std ELF", std_elf, "std-demo", arguments);
+    let desktop = arguments.clone().any(|word| word == "--desktop");
+    if desktop && framebuffer::available() {
+        const PATH: &str = "/bin/desktop";
+        match fs::executable(PATH.as_bytes()) {
+            Ok(elf) => {
+                let program = load_image(elf, core::iter::once(PATH.as_bytes()));
+                report("desktop", program.map(user_tasks::run));
+            }
+            Err(error) => debug::log(
+                Level::Error,
+                format_args!("{PATH} could not be opened ({error})"),
+            ),
+        }
+    } else if arguments.clone().any(|word| word == "--gui") {
+        const PATH: &str = "/bin/gui-demo";
+        match fs::executable(PATH.as_bytes()) {
+            Ok(elf) => run_elf("GUI", elf, PATH, core::iter::empty()),
+            Err(error) => debug::log(
+                Level::Error,
+                format_args!("{PATH} could not be opened ({error})"),
+            ),
+        }
+    } else {
+        let std_elf = unsafe { linked_bytes(&raw const std_elf_start, &raw const std_elf_end) };
+        if desktop {
+            debug::log(
+                Level::Warn,
+                format_args!("framebuffer unavailable, opening the serial shell"),
+            );
+            run_elf("std ELF", std_elf, "std-demo", core::iter::once("--shell"));
+        } else {
+            run_elf("std ELF", std_elf, "std-demo", arguments);
+        }
+    }
     assert_eq!(
         crate::mem::free_frame_count(),
         Ok(free_frames),
@@ -105,7 +138,7 @@ fn run(space: &UserSpace, entry: u64, argc: usize, argv: u64) -> Result<i64, Vir
     map_stack(space)?;
     // Match SysV function-entry alignment, with a zero return address.
     let status = unsafe { user_enter(entry, USER_END - 8, space.root(), argc, argv) };
-    ac97::reset_process();
+    ac97::reset_process(0);
     fs::reset_process();
     Ok(status)
 }
@@ -167,42 +200,81 @@ fn report(label: &str, status: Result<i64, ElfError>) {
 }
 
 pub(crate) fn abort() -> ! {
+    if user_tasks::active() {
+        user_tasks::exit(FAULT_STATUS);
+    }
     unsafe { user_leave(FAULT_STATUS) }
 }
 
-#[repr(C)]
-struct SyscallFrame {
-    r15_through_rbp: [u64; 9],
-    rdi: u64,
-    rsi: u64,
-    rdx: u64,
-    rcx: u64,
-    rbx: u64,
-    rax: u64,
-}
-
 #[unsafe(no_mangle)]
-extern "C" fn user_syscall(frame: &mut SyscallFrame) {
+extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
+    let managed = user_tasks::active();
+    let terminal = managed && user_tasks::attached_to_terminal();
     frame.rax = match frame.rax {
+        0 if terminal => tty::write(frame.rdi, frame.rsi) as u64,
         0 => write(frame.rdi, frame.rsi) as u64,
+        1 if managed => user_tasks::exit(i64::from(frame.rdi as i32)),
         1 => unsafe { user_leave(i64::from(frame.rdi as i32)) },
         2 => crate::timer::elapsed_nanos(),
+        3 if terminal => tty::read(frame.rdi, frame.rsi) as u64,
         3 => read(frame.rdi, frame.rsi) as u64,
         4 => crate::rtc::unix_seconds().map_or((-5i64) as u64, |seconds| seconds),
         5 if frame.rsi < 1_000_000_000 => {
-            crate::timer::sleep_from_userspace(Duration::new(frame.rdi, frame.rsi as u32));
+            let duration = Duration::new(frame.rdi, frame.rsi as u32);
+            if managed && !duration.is_zero() {
+                user_tasks::sleep(frame, fpu, crate::timer::sleep_ticks(duration));
+            }
+            crate::timer::sleep_from_userspace(duration);
             0
         }
         5 => (-22i64) as u64,
         fs_abi::OPEN..=fs_abi::CHDIR | fs_abi::WRITE..=fs_abi::SYNC_VOLUME => {
             fs::syscall(frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64
         }
-        audio_abi::START..=audio_abi::STOP if !fs::child_active() => {
-            ac97::syscall(frame.rax, frame.rdi, frame.rsi) as u64
+        audio_abi::START..=audio_abi::STOP if managed || !fs::child_active() => {
+            let owner = if managed {
+                user_tasks::pid(false) as u32
+            } else {
+                0
+            };
+            ac97::syscall(owner, frame.rax, frame.rdi, frame.rsi) as u64
         }
         audio_abi::START..=audio_abi::STOP => (-95i64) as u64,
-        process_abi::RUN => run_child(frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64,
+        process_abi::RUN if !managed => {
+            run_child(frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64
+        }
+        process_abi::RUN => (-95i64) as u64,
         process_abi::IS_TERMINAL => fs::is_terminal(frame.rdi) as u64,
+        gui_abi::DISPLAY_INFO => framebuffer::info() as u64,
+        gui_abi::DISPLAY_BLIT if user_tasks::display_owner() => {
+            framebuffer::blit(frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64
+        }
+        gui_abi::INPUT_POLL if user_tasks::display_owner() => {
+            input::poll(frame.rdi, frame.rsi) as u64
+        }
+        gui_abi::DISPLAY_BLIT | gui_abi::INPUT_POLL => (-13i64) as u64,
+        process_abi::SPAWN if managed => program(frame.rdi, frame.rsi, frame.rdx, frame.rcx)
+            .map_or_else(|error| error, |image| user_tasks::spawn(image, false))
+            as u64,
+        process_abi::TTY_SPAWN if managed && user_tasks::display_owner() => {
+            program(frame.rdi, frame.rsi, frame.rdx, frame.rcx)
+                .map_or_else(|error| error, |image| user_tasks::spawn(image, true))
+                as u64
+        }
+        process_abi::TTY_INPUT if managed && user_tasks::display_owner() => {
+            tty::feed(frame.rdi, frame.rsi) as u64
+        }
+        process_abi::TTY_OUTPUT if managed && user_tasks::display_owner() => {
+            tty::drain(frame.rdi, frame.rsi) as u64
+        }
+        process_abi::TERMINATE if managed => user_tasks::terminate(frame.rdi) as u64,
+        process_abi::WAIT if managed => user_tasks::wait(frame, fpu) as u64,
+        process_abi::GETPID if managed => user_tasks::pid(false) as u64,
+        process_abi::GETPPID if managed => user_tasks::pid(true) as u64,
+        process_abi::IPC_SEND if managed => {
+            user_tasks::send(frame.rdi, frame.rsi, frame.rdx) as u64
+        }
+        process_abi::IPC_RECEIVE if managed => user_tasks::receive(frame, fpu) as u64,
         _ => (-38i64) as u64,
     };
 }
@@ -212,28 +284,18 @@ fn run_child(path: u64, path_len: u64, args: u64, args_len: u64) -> i64 {
         if fs::child_active() {
             return Err(-95);
         }
-        if args_len > process_abi::MAX_ARGUMENT_BYTES as u64 {
-            return Err(-7);
-        }
-        let (space, entry, argc) = fs::with_input(path, path_len, |path| {
-            fs::with_input(args, args_len, |args| {
-                if !args.is_empty() && !args.ends_with(&[0]) {
-                    return Err(-22);
-                }
-                let elf = fs::executable(path)?;
-                let (space, entry) = load_elf(elf).map_err(ElfError::errno)?;
-                let arguments = args
-                    .split_inclusive(|&byte| byte == 0)
-                    .map(|arg| &arg[..arg.len() - 1]);
-                let argc = map_arguments(&space, core::iter::once(path).chain(arguments))
-                    .map_err(ElfError::errno)?;
-                map_stack(&space).map_err(|error| ElfError::Memory(error).errno())?;
-                Ok((space, entry, argc))
-            })
-        })?;
+        let image = program(path, path_len, args, args_len)?;
 
         fs::begin_child();
-        let status = unsafe { user_enter(entry, USER_END - 8, space.root(), argc, ARGV_PAGE) };
+        let status = unsafe {
+            user_enter(
+                image.entry,
+                image.stack,
+                image.space.root(),
+                image.argc,
+                image.argv,
+            )
+        };
         fs::reset_process();
         Ok(if status == FAULT_STATUS {
             process_abi::RUN_FAULT as i64
@@ -242,6 +304,40 @@ fn run_child(path: u64, path_len: u64, args: u64, args_len: u64) -> i64 {
         })
     })();
     result.unwrap_or_else(|error| error)
+}
+
+fn program(path: u64, path_len: u64, args: u64, args_len: u64) -> Result<Image, i64> {
+    if args_len > process_abi::MAX_ARGUMENT_BYTES as u64 {
+        return Err(-7);
+    }
+    fs::with_input(path, path_len, |path| {
+        fs::with_input(args, args_len, |args| {
+            if !args.is_empty() && !args.ends_with(&[0]) {
+                return Err(-22);
+            }
+            let elf = fs::executable(path)?;
+            let arguments = args
+                .split_inclusive(|&byte| byte == 0)
+                .map(|arg| &arg[..arg.len() - 1]);
+            load_image(elf, core::iter::once(path).chain(arguments)).map_err(ElfError::errno)
+        })
+    })
+}
+
+fn load_image<'a>(
+    elf: &[u8],
+    arguments: impl Iterator<Item = &'a [u8]>,
+) -> Result<Image, ElfError> {
+    let (space, entry) = load_elf(elf)?;
+    let argc = map_arguments(&space, arguments)?;
+    map_stack(&space)?;
+    Ok(Image {
+        space,
+        entry,
+        stack: USER_END - 8,
+        argc,
+        argv: ARGV_PAGE,
+    })
 }
 
 fn write(address: u64, length: u64) -> i64 {

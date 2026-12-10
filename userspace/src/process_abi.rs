@@ -2,3 +2,16 @@ pub const RUN: u64 = 29;
 pub const IS_TERMINAL: u64 = 30;
 pub const MAX_ARGUMENT_BYTES: usize = 4096;
 pub const RUN_FAULT: u64 = u32::MAX as u64 + 1;
+pub const SPAWN: u64 = 34;
+pub const WAIT: u64 = 35;
+pub const GETPID: u64 = 36;
+pub const GETPPID: u64 = 37;
+pub const IPC_SEND: u64 = 38;
+pub const IPC_RECEIVE: u64 = 39;
+pub const TTY_SPAWN: u64 = 40;
+pub const TTY_INPUT: u64 = 41;
+pub const TTY_OUTPUT: u64 = 42;
+pub const TERMINATE: u64 = 43;
+
+pub const WAIT_PENDING: u64 = RUN_FAULT + 1;
+pub const MAX_MESSAGE_BYTES: usize = 4096;

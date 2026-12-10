@@ -2,6 +2,7 @@ use alloc::alloc::{alloc, dealloc};
 use core::alloc::Layout;
 use core::fmt::Write;
 
+use crate::framebuffer;
 use crate::heap::{self, HeapError};
 use crate::mem::{self, FrameAllocatorError, PhysicalMemoryRegion};
 use crate::multiboot2::{
@@ -38,10 +39,14 @@ pub enum InitError {
     HeapSelfCheckFailed,
 }
 
-pub fn multiboot2_info(addr: usize, vga: &mut VgaWriter) -> Result<(), InitError> {
+pub fn multiboot2_info(
+    addr: usize,
+    vga: &mut VgaWriter,
+) -> Result<Option<framebuffer::Mode>, InitError> {
     let info =
         unsafe { MultibootInfo::try_from_addr(addr) }.map_err(InitError::InvalidMultibootInfo)?;
-    let reserved_ranges = reserved_memory_ranges(addr, info.total_size());
+    let display = info.tags().find_map(framebuffer::Mode::from_tag);
+    let reserved_ranges = reserved_memory_ranges(addr, info.total_size(), display);
     let physical_regions = reserved_ranges.map(|range| PhysicalMemoryRegion {
         start: range.start,
         end: range.end,
@@ -145,7 +150,7 @@ pub fn multiboot2_info(addr: usize, vga: &mut VgaWriter) -> Result<(), InitError
         return Err(InitError::MissingMemoryMap);
     }
 
-    Ok(())
+    Ok(display)
 }
 
 fn check_physical_allocator(expected_free_frames: usize) -> Result<(), InitError> {
@@ -228,11 +233,18 @@ fn check_heap_allocator() -> Result<(), InitError> {
     Ok(())
 }
 
-fn reserved_memory_ranges(info_addr: usize, info_size: usize) -> [MemoryRange; 3] {
+fn reserved_memory_ranges(
+    info_addr: usize,
+    info_size: usize,
+    display: Option<framebuffer::Mode>,
+) -> [MemoryRange; 4] {
     let kernel_start = core::ptr::addr_of!(_kernel_start) as u64;
     let kernel_end = core::ptr::addr_of!(_kernel_end) as u64;
     let info_start = info_addr as u64;
     let info_end = info_start.saturating_add(info_size as u64);
+    let (display_start, display_end) = display.map_or((0, 0), |mode| {
+        (mode.physical, mode.physical + mode.byte_len())
+    });
 
     [
         MemoryRange {
@@ -249,6 +261,11 @@ fn reserved_memory_ranges(info_addr: usize, info_size: usize) -> [MemoryRange; 3
             start: info_start,
             end: info_end,
             label: "Used (Multiboot2 information)",
+        },
+        MemoryRange {
+            start: display_start,
+            end: display_end,
+            label: "Used (framebuffer)",
         },
     ]
 }
@@ -267,7 +284,7 @@ fn write_memory_map(
         }
 
         // Split each firmware range at reservation boundaries before labeling it.
-        let mut boundaries = [0u64; 8];
+        let mut boundaries = [0u64; 2 + 2 * 4];
         let mut boundary_count = 2;
         boundaries[0] = entry_start;
         boundaries[1] = entry_end;

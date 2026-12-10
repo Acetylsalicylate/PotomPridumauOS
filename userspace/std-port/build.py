@@ -35,7 +35,7 @@ def configure_std(library):
         mod unsupported;
         mod potompridumau;
         pub use potompridumau::*;
-        pub(crate) use potompridumau::{abi, fs_abi, heap, process_abi};
+        pub(crate) use potompridumau::{abi, fs_abi, gui_abi, heap, process_abi};
     }''')
     add_branch(std / "fs/mod.rs", '''    target_os = "potompridumau" => {
         mod potompridumau;
@@ -132,12 +132,15 @@ def configure_std(library):
         (PORT / "io_error.rs", std / "io/error/potompridumau.rs"),
         (PORT / "is_terminal.rs", std / "io/is_terminal/potompridumau.rs"),
         (PORT / "process.rs", library / "std/src/os/potompridumau.rs"),
+        (PORT / "gui.rs", library / "std/src/os/potompridumau/gui.rs"),
         (PORT / "pal.rs", pal / "mod.rs"),
         (USERSPACE / "src/abi.rs", pal / "abi.rs"),
         (USERSPACE / "src/fs_abi.rs", pal / "fs_abi.rs"),
+        (USERSPACE / "src/gui_abi.rs", pal / "gui_abi.rs"),
         (USERSPACE / "src/process_abi.rs", pal / "process_abi.rs"),
         (USERSPACE / "src/heap.rs", pal / "heap.rs"),
     ]:
+        destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, destination)
 
 
@@ -152,6 +155,7 @@ def main():
     inputs = [*sorted(PORT.glob("*.rs")), *sorted(PORT.glob("*.json")), Path(__file__),
               USERSPACE / "src/heap.rs", USERSPACE / "src/abi.rs",
               USERSPACE / "src/fs_abi.rs", USERSPACE / "src/process_abi.rs",
+              USERSPACE / "src/gui_abi.rs",
               USERSPACE / "linker.ld"]
     fingerprint = hashlib.sha256(subprocess.check_output(["rustc", "-vV"]))
     fingerprint.update((upstream / "Cargo.lock").read_bytes())

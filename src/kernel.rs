@@ -4,14 +4,13 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::debug::{self, Level};
-use crate::idt;
-use crate::io::inb;
 use crate::keyboard;
 use crate::pic;
 use crate::scheduler;
 use crate::smp;
 use crate::timer::{self, DEFAULT_FREQUENCY_HZ, TimerError};
 use crate::vga::{Color, ColorCode, VgaWriter};
+use crate::{framebuffer, idt, input};
 use crate::{init, is_ok};
 
 #[unsafe(no_mangle)]
@@ -53,18 +52,31 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
     }
 
     let mut vga = VgaWriter::new();
-    if let Err(error) = init::multiboot2_info(multiboot_info_addr, &mut vga) {
-        debug::log(
-            Level::Error,
-            format_args!("memory and heap initialization failed: {:?}", error),
-        );
-        vga.set_color(Color::White, Color::Red);
-        let _ = writeln!(vga, "ERROR: Kernel initialization failed: {:?}", error);
-        halt();
+    let mode = match init::multiboot2_info(multiboot_info_addr, &mut vga) {
+        Ok(mode) => mode,
+        Err(error) => {
+            debug::log(
+                Level::Error,
+                format_args!("memory and heap initialization failed: {:?}", error),
+            );
+            vga.set_color(Color::White, Color::Red);
+            let _ = writeln!(vga, "ERROR: Kernel initialization failed: {:?}", error);
+            halt();
+        }
+    };
+    if let Some(mode) = mode {
+        if let Err(error) = framebuffer::initialize(mode) {
+            debug::log(
+                Level::Warn,
+                format_args!("framebuffer mapping failed: {error:?}"),
+            );
+        }
     }
     debug::log(Level::Info, format_args!("memory self-tests completed"));
 
-    vga.enable_cursor();
+    if !framebuffer::available() {
+        vga.enable_cursor();
+    }
     vga.set_color(Color::LightGreen, Color::Black);
     let _ = writeln!(vga, "PotomPridumauOS v0.1");
     vga.set_color(Color::LightCyan, Color::Black);
@@ -141,13 +153,13 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
     let _ = writeln!(vga);
     vga.set_color(Color::White, Color::Black);
     let _ = write!(vga, "> ");
-    vga.update_cursor();
+    if !framebuffer::available() {
+        vga.update_cursor();
+    }
 
     unsafe { keyboard::set_vga(vga) };
+    input::initialize(framebuffer::available());
     unsafe {
-        while (inb(0x64) & 1) != 0 {
-            let _ = inb(0x60);
-        }
         asm!("sti", options(nomem, nostack));
     }
 
@@ -156,12 +168,15 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
         Level::Info,
         format_args!("PIT timer self-test passed with {} ticks", timer::ticks()),
     );
-    let mut timer_status = VgaWriter::at(24, 0, ColorCode::new(Color::LightGreen, Color::Black));
-    let _ = write!(
-        timer_status,
-        "Timer self-test passed ({} ticks).",
-        timer::ticks()
-    );
+    if !framebuffer::available() {
+        let mut timer_status =
+            VgaWriter::at(24, 0, ColorCode::new(Color::LightGreen, Color::Black));
+        let _ = write!(
+            timer_status,
+            "Timer self-test passed ({} ticks).",
+            timer::ticks()
+        );
+    }
 
     check_scheduler();
     crate::usb::initialize();

@@ -11,6 +11,25 @@ mod audio;
 mod shell;
 
 fn main() {
+    let arguments: Vec<_> = env::args().collect();
+    if arguments.iter().any(|argument| argument == "--shell") {
+        if let Err(error) = shell::run() {
+            eprintln!("shell: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(index) = arguments.iter().position(|argument| argument == "--play") {
+        let Some(path) = arguments.get(index + 1) else {
+            eprintln!("audio: --play needs an MP3 or WAV path");
+            std::process::exit(1);
+        };
+        if let Err(error) = audio::play(path) {
+            eprintln!("audio: {path}: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut values: Vec<_> = (1..=5).map(|value| value * value).collect();
     values.push(36);
     let summary = format!("std: {:?}, sum={}", values, values.iter().sum::<i32>());
@@ -45,25 +64,7 @@ fn main() {
         println!("std: slept for {elapsed:?} (requested {delay:?})");
     }
 
-    let arguments: Vec<_> = env::args().collect();
     println!("std: argv={arguments:?}");
-    if arguments.iter().any(|argument| argument == "--shell") {
-        if let Err(error) = shell::run() {
-            eprintln!("shell: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    if let Some(index) = arguments.iter().position(|argument| argument == "--play") {
-        let Some(path) = arguments.get(index + 1) else {
-            eprintln!("audio: --play needs an MP3 or WAV path");
-            std::process::exit(1);
-        };
-        if let Err(error) = audio::play(path) {
-            eprintln!("audio: {path}: {error}");
-            std::process::exit(1);
-        }
-    }
     check_filesystem(&arguments);
 
     let key = "POTOM_STD_DEMO";

@@ -10,12 +10,16 @@ mod audio_abi;
 mod block;
 mod debug;
 mod diskfs;
+mod framebuffer;
 mod fs;
 #[path = "../userspace/src/fs_abi.rs"]
 mod fs_abi;
+#[path = "../userspace/src/gui_abi.rs"]
+mod gui_abi;
 pub mod heap;
 mod idt;
 mod init;
+mod input;
 mod io;
 mod is_ok;
 mod kernel;
@@ -31,7 +35,9 @@ pub mod scheduler;
 mod serial;
 mod smp;
 mod timer;
+mod tty;
 mod usb;
+mod user_tasks;
 mod userspace;
 mod vga;
 pub mod vm;

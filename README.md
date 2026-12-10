@@ -134,9 +134,9 @@ Run the kernel in QEMU through the Makefile:
 make run
 ```
 
-This command builds the ISO image first and then starts it as a bootable CD-ROM
-in QEMU with four virtual CPUs (`-smp 4`). Adjust the `-smp` option in the
-`Makefile` to change the number of virtual CPUs.
+This boots directly into the desktop with a terminal window. QEMU attaches
+an AC’97 device and a FAT32 image mounted at `/data`. Enter `ls /music`,
+`play`, or `stop` in the terminal.
 
 ## Cleaning
 
@@ -185,9 +185,9 @@ exit. Both runtimes use the same allocator, which honors alignment,
 reuses freed space, and reports exhaustion to fallible allocation APIs.
 
 The `std` port supports ordinary Rust `fn main()`, allocation through
-`std::alloc::System`, process exit, all three standard streams on COM1,
-and `std::env::args`. GRUB kernel arguments after the first `--` are
-split on ASCII whitespace and passed to `std-demo`. The executable name
+`std::alloc::System`, process exit, standard streams over COM1 or the
+graphical terminal, and `std::env::args`. GRUB kernel arguments after the
+first `--` are split on ASCII whitespace and passed to `std-demo`. The executable name
 comes first, with up to 63 additional arguments in one read-only page.
 For example, `multiboot2 /boot/kernel.elf -- demo 42` supplies
 `["std-demo", "demo", "42"]`.
@@ -290,11 +290,12 @@ child fault, or a negative errno on a launch error.
 `potompridumau_process` feature. Syscall 30 (`IS_TERMINAL`) supports
 `std::io::IsTerminal` for the COM1 standard streams.
 
-To see the checks in QEMU:
+To see the checks in QEMU, select **Diagnostics → Rust runtime self-test**
+in GRUB.
 
 ```sh
 make
-qemu-system-x86_64 -smp 1 -cdrom build/PotomPridumauOS.iso -display none -serial stdio -monitor none
+qemu-system-x86_64 -smp 1 -cdrom build/PotomPridumauOS.iso -serial stdio -monitor none
 ```
 
 Expect `scheduler self-test passed`, both `Hello from userspace` messages,
@@ -302,23 +303,55 @@ the `std` demo output, three exit statuses of 0, and
 `kernel resumed after userspace examples`.
 The kernel remains running after the checks.
 
-For interactive input, run the same QEMU command with the display
-enabled by removing `-display none`. Select **PotomPridumauOS (COM1 input
-demo)** in the GRUB window, then type into the terminal attached to
+For interactive serial input, select **Diagnostics → COM1 input demo**
+in GRUB, then type into the terminal attached to
 `-serial stdio`. The demo reads and prints lines until the serial stream
 receives Ctrl+D. COM1 accepts LF, CR, and CRLF line endings.
 
+### Graphical demo in QEMU
+
+Run `make run-gui` or choose **Diagnostics → Single graphical application** in
+GRUB. The boot entry requests an 800×600 framebuffer and starts
+`/bin/gui-demo`. Click **Add one** or press Space or Enter to increment the
+counter. The wheel adjusts the count and Esc closes the demo.
+
+The application draws in userspace through `std::os::potompridumau::gui`
+with the `potompridumau_gui` feature. Syscalls 31–33 return the display
+dimensions, copy a rectangle of up to 32,768 RGB pixels and poll for the next
+PS/2 input event. The kernel keeps the hardware framebuffer mapped in kernel
+space. This boot mode runs one foreground graphical application.
+
+### Desktop in QEMU
+
+The default boot starts the desktop with a terminal, counter and clock.
+The terminal runs the same shell as the serial recovery console. Click a
+window or press Tab to focus it. Drag a title bar to move a window and
+use its **X** button to close it. F1 opens or focuses the terminal,
+Page Up and Page Down scroll its output and Esc ends the session.
+
+The compositor owns the framebuffer and raw PS/2 input. Each application
+draws its own surface and sends pixel tiles via IPC. The compositor shows
+a surface after receiving all its tiles and delivers input to the focused
+client. The boot CPU time-slices up to eight user processes in a desktop
+session. Sleep and blocking waits let other processes run.
+
+The `std::os::potompridumau` process extension exposes spawn, wait, process IDs
+and IPC on syscalls 34–39. Each mailbox holds up to 32 messages of 1–4096
+bytes, and the receiver gets the sender's PID from the kernel.
+Syscalls 40–42 attach shell I/O to the terminal window. Child processes
+inherit those streams. Syscall 43 terminates a child process so that the
+shell can stop background playback.
+
 ### AC'97 audio in QEMU
 
-Run `make run-audio` and select **PotomPridumauOS (AC97 audio demo)** in
-GRUB to play `/music/snp1.mp3`. The QEMU backend defaults to PulseAudio.
-Use `make run-audio AUDIO_BACKEND=pipewire` to select PipeWire.
+Enter `play` in the desktop terminal to play `/music/snp1.mp3` in the
+background. Pass a path to play a different file, such as
+`play /data/track.wav`. Enter `stop` to end playback. QEMU uses
+PulseAudio by default. Use `make run AUDIO_BACKEND=pipewire` for PipeWire.
 
-The demo plays MP3 and signed 16-bit PCM WAV files from the boot filesystem.
+The player supports MP3 and signed 16-bit PCM WAV files.
 It supports mono and stereo from 8 to 48 kHz and programs the AC’97 DAC
 to match the file's sample rate. Mono is sent to both output channels.
-Put your file in the ISO and edit the path after `--play` on the GRUB
-`multiboot2` line, for example `--play /music/track.mp3`.
 
 The `nanomp3` decoder and its core are vendored under `userspace/vendor/`
 for offline builds. The demo reads and decodes the file in blocks and waits
