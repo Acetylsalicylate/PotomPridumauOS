@@ -266,6 +266,30 @@ inspect the image with `fsck.fat -n potom-data.img` or
 Filesystem syscalls 21–28 cover writes, resizing, syncing, and directory
 changes alongside the original read operations.
 
+`make` builds `echo`, `pwd`, and `wc` as separate Rust programs and installs
+them in `/bin`. The shell searches `/bin` for external commands and accepts
+explicit paths to executables in the boot filesystem.
+
+```text
+/> echo "Hello from an ELF"
+/> cd /examples
+/examples> pwd
+/examples> wc -lwc hello.txt
+1 5 32 hello.txt
+```
+
+`echo -n` suppresses the final newline. `wc` takes one or more file
+operands and counts lines, ASCII-whitespace-delimited words, and bytes.
+Syscall 29 (`RUN`) takes a path (RDI/RSI) and NUL-terminated arguments
+(RDX/RCX). It runs one child ELF synchronously, uses the path as `argv[0]`,
+and passes on the working directory and COM1 streams. The argument vector
+fits on one page and holds up to 64 entries including `argv[0]`.
+The call returns a 32-bit exit code in the low bits, `0x100000000` on a
+child fault, or a negative errno on a launch error.
+`std::os::potompridumau::run` exposes this call behind the
+`potompridumau_process` feature. Syscall 30 (`IS_TERMINAL`) supports
+`std::io::IsTerminal` for the COM1 standard streams.
+
 To see the checks in QEMU:
 
 ```sh

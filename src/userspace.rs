@@ -6,7 +6,7 @@ use crate::debug::{self, Level};
 use crate::multiboot2::{MultibootInfo, tag_as_str};
 use crate::serial::{self, SerialWriter};
 use crate::vm::{self, PAGE_SIZE, USER_BASE, USER_END, UserSpace, VirtualMemoryError};
-use crate::{ac97, audio_abi, fs, fs_abi};
+use crate::{ac97, audio_abi, fs, fs_abi, process_abi};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 // Userspace decoders keep per-frame scratch space on the stack.
@@ -15,7 +15,7 @@ const ARGV_PAGE: u64 = STACK_START - 2 * PAGE; // Guard page between argv and st
 const MAX_ARGS: usize = 64;
 const POINTER_BYTES: usize = size_of::<u64>();
 const MAX_IO: u64 = 4096;
-const FAULT_STATUS: i64 = -1;
+const FAULT_STATUS: i64 = i64::MIN;
 
 unsafe extern "C" {
     static builtin_user_start: u8;
@@ -102,9 +102,7 @@ unsafe fn linked_bytes(start: *const u8, end: *const u8) -> &'static [u8] {
 }
 
 fn run(space: &UserSpace, entry: u64, argc: usize, argv: u64) -> Result<i64, VirtualMemoryError> {
-    for address in (STACK_START..USER_END).step_by(PAGE_SIZE) {
-        space.map(address, &[], true, false)?;
-    }
+    map_stack(space)?;
     // Match SysV function-entry alignment, with a zero return address.
     let status = unsafe { user_enter(entry, USER_END - 8, space.root(), argc, argv) };
     ac97::reset_process();
@@ -112,10 +110,20 @@ fn run(space: &UserSpace, entry: u64, argc: usize, argv: u64) -> Result<i64, Vir
     Ok(status)
 }
 
+fn map_stack(space: &UserSpace) -> Result<(), VirtualMemoryError> {
+    for address in (STACK_START..USER_END).step_by(PAGE_SIZE) {
+        space.map(address, &[], true, false)?;
+    }
+    Ok(())
+}
+
 fn run_elf<'a>(label: &str, elf: &[u8], name: &'a str, arguments: impl Iterator<Item = &'a str>) {
     let result = (|| {
         let (space, entry) = load_elf(elf)?;
-        let argc = map_arguments(&space, core::iter::once(name).chain(arguments))?;
+        let argc = map_arguments(
+            &space,
+            core::iter::once(name).chain(arguments).map(str::as_bytes),
+        )?;
         Ok(run(&space, entry, argc, ARGV_PAGE)?)
     })();
     report(label, result);
@@ -123,14 +131,13 @@ fn run_elf<'a>(label: &str, elf: &[u8], name: &'a str, arguments: impl Iterator<
 
 fn map_arguments<'a>(
     space: &UserSpace,
-    arguments: impl Iterator<Item = &'a str>,
+    arguments: impl Iterator<Item = &'a [u8]>,
 ) -> Result<usize, ElfError> {
     // Start with a zeroed pointer table so argv[argc] is a null pointer.
     let mut page = [0; PAGE_SIZE];
     let mut next_string = (MAX_ARGS + 1) * POINTER_BYTES;
     let mut argc = 0;
-    for argument in arguments {
-        let bytes = argument.as_bytes();
+    for bytes in arguments {
         if argc == MAX_ARGS || bytes.len() >= PAGE_SIZE - next_string {
             return Err(ElfError::TooManyArguments);
         }
@@ -147,6 +154,7 @@ fn map_arguments<'a>(
 
 fn report(label: &str, status: Result<i64, ElfError>) {
     match status {
+        Ok(FAULT_STATUS) => debug::log(Level::Error, format_args!("{label} userspace faulted")),
         Ok(code) => debug::log(
             Level::Info,
             format_args!("{label} userspace exited with status {code}"),
@@ -189,9 +197,51 @@ extern "C" fn user_syscall(frame: &mut SyscallFrame) {
         fs_abi::OPEN..=fs_abi::CHDIR | fs_abi::WRITE..=fs_abi::SYNC_VOLUME => {
             fs::syscall(frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64
         }
-        audio_abi::START..=audio_abi::STOP => ac97::syscall(frame.rax, frame.rdi, frame.rsi) as u64,
+        audio_abi::START..=audio_abi::STOP if !fs::child_active() => {
+            ac97::syscall(frame.rax, frame.rdi, frame.rsi) as u64
+        }
+        audio_abi::START..=audio_abi::STOP => (-95i64) as u64,
+        process_abi::RUN => run_child(frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64,
+        process_abi::IS_TERMINAL => fs::is_terminal(frame.rdi) as u64,
         _ => (-38i64) as u64,
     };
+}
+
+fn run_child(path: u64, path_len: u64, args: u64, args_len: u64) -> i64 {
+    let result = (|| {
+        if fs::child_active() {
+            return Err(-95);
+        }
+        if args_len > process_abi::MAX_ARGUMENT_BYTES as u64 {
+            return Err(-7);
+        }
+        let (space, entry, argc) = fs::with_input(path, path_len, |path| {
+            fs::with_input(args, args_len, |args| {
+                if !args.is_empty() && !args.ends_with(&[0]) {
+                    return Err(-22);
+                }
+                let elf = fs::executable(path)?;
+                let (space, entry) = load_elf(elf).map_err(ElfError::errno)?;
+                let arguments = args
+                    .split_inclusive(|&byte| byte == 0)
+                    .map(|arg| &arg[..arg.len() - 1]);
+                let argc = map_arguments(&space, core::iter::once(path).chain(arguments))
+                    .map_err(ElfError::errno)?;
+                map_stack(&space).map_err(|error| ElfError::Memory(error).errno())?;
+                Ok((space, entry, argc))
+            })
+        })?;
+
+        fs::begin_child();
+        let status = unsafe { user_enter(entry, USER_END - 8, space.root(), argc, ARGV_PAGE) };
+        fs::reset_process();
+        Ok(if status == FAULT_STATUS {
+            process_abi::RUN_FAULT as i64
+        } else {
+            i64::from(status as u32)
+        })
+    })();
+    result.unwrap_or_else(|error| error)
 }
 
 fn write(address: u64, length: u64) -> i64 {
@@ -242,6 +292,19 @@ enum ElfError {
     TooManyArguments,
     UnsupportedImage,
     Memory(VirtualMemoryError),
+}
+
+impl ElfError {
+    fn errno(self) -> i64 {
+        match self {
+            Self::TooManyArguments => -7,
+            Self::Memory(VirtualMemoryError::PhysicalMemory(
+                crate::mem::FrameAllocatorError::OutOfMemory,
+            )) => -12,
+            Self::Memory(_) => -8,
+            Self::InvalidImage | Self::UnsupportedImage => -8,
+        }
+    }
 }
 
 impl From<VirtualMemoryError> for ElfError {

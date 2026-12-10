@@ -508,7 +508,7 @@ impl UserSpace {
         ensure_initialized()?;
         let root = read_cr3() & PAGE_TABLE_ADDRESS_MASK;
         let indexes = page_table_indexes(USER_BASE);
-        if read_entry(root, indexes[0])? & PRESENT != 0 {
+        if read_entry(root, indexes[0])? & (PRESENT | USER) == PRESENT {
             return Err(VirtualMemoryError::AlreadyMapped);
         }
         let mut space = Self { tables: [0; 4] };
@@ -516,7 +516,10 @@ impl UserSpace {
             *table = allocate_table_frame()?;
         }
         for index in 0..ENTRY_COUNT {
-            write_entry(space.root(), index, read_entry(root, index)? & !USER)?;
+            // A child gets a fresh user subtree while sharing kernel mappings.
+            if index != indexes[0] {
+                write_entry(space.root(), index, read_entry(root, index)? & !USER)?;
+            }
         }
         for (level, index) in page_table_indexes(USER_BASE)
             .into_iter()

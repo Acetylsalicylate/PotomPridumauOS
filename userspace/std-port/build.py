@@ -35,7 +35,7 @@ def configure_std(library):
         mod unsupported;
         mod potompridumau;
         pub use potompridumau::*;
-        pub(crate) use potompridumau::{abi, fs_abi, heap};
+        pub(crate) use potompridumau::{abi, fs_abi, heap, process_abi};
     }''')
     add_branch(std / "fs/mod.rs", '''    target_os = "potompridumau" => {
         mod potompridumau;
@@ -98,6 +98,13 @@ def configure_std(library):
         mod potompridumau;
         pub use potompridumau::*;
     }''')
+    add_branch(std / "io/mod.rs", '''        target_os = "potompridumau" => {
+            mod potompridumau;
+            pub use potompridumau::*;
+        }''')
+    os_module = library / "std/src/os/mod.rs"
+    with os_module.open("a") as output:
+        output.write('\n#[cfg(target_os = "potompridumau")]\npub mod potompridumau;\n')
     random = std / "random/mod.rs"
     upstream = random.read_text()
     marker = '    target_os = "l4re",'
@@ -123,9 +130,12 @@ def configure_std(library):
         (PORT / "args.rs", std / "args/potompridumau.rs"),
         (PORT / "fs.rs", std / "fs/potompridumau.rs"),
         (PORT / "io_error.rs", std / "io/error/potompridumau.rs"),
+        (PORT / "is_terminal.rs", std / "io/is_terminal/potompridumau.rs"),
+        (PORT / "process.rs", library / "std/src/os/potompridumau.rs"),
         (PORT / "pal.rs", pal / "mod.rs"),
         (USERSPACE / "src/abi.rs", pal / "abi.rs"),
         (USERSPACE / "src/fs_abi.rs", pal / "fs_abi.rs"),
+        (USERSPACE / "src/process_abi.rs", pal / "process_abi.rs"),
         (USERSPACE / "src/heap.rs", pal / "heap.rs"),
     ]:
         shutil.copyfile(source, destination)
@@ -141,7 +151,8 @@ def main():
 
     inputs = [*sorted(PORT.glob("*.rs")), *sorted(PORT.glob("*.json")), Path(__file__),
               USERSPACE / "src/heap.rs", USERSPACE / "src/abi.rs",
-              USERSPACE / "src/fs_abi.rs", USERSPACE / "linker.ld"]
+              USERSPACE / "src/fs_abi.rs", USERSPACE / "src/process_abi.rs",
+              USERSPACE / "linker.ld"]
     fingerprint = hashlib.sha256(subprocess.check_output(["rustc", "-vV"]))
     fingerprint.update((upstream / "Cargo.lock").read_bytes())
     for path in inputs:
@@ -179,7 +190,11 @@ def main():
         "--manifest-path", USERSPACE / "std-demo/Cargo.toml",
         "--target", target, "--target-dir", work / "target",
     ], env=cargo_env, check=True)
-    shutil.copyfile(work / "target" / target.stem / "release/std-demo", output)
+    binaries = work / "target" / target.stem / "release"
+    shutil.copyfile(binaries / "std-demo", output)
+    for path in map(Path, sys.argv[2:]):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(binaries / path.name, path)
 
 
 if __name__ == "__main__":

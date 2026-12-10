@@ -443,12 +443,12 @@ bits 64
 section .bss
 alignb 16
 user_tss: resb 104
+alignb 16
 user_interrupt_stack: resb 65536
 user_interrupt_stack_top:
+child_interrupt_stack: resb 65536
+child_interrupt_stack_top:
 saved_kernel_rsp: resq 1
-saved_kernel_cr3: resq 1
-alignb 16
-saved_kernel_fpu: resb 512
 
 section .rodata
 align 16
@@ -522,10 +522,22 @@ user_enter:                         ; entry, user RSP, user CR3, argc, argv
     push r13
     push r14
     push r15
-    mov [rel saved_kernel_rsp], rsp
+    ; Keep the return context on the caller's stack. A child takes interrupts
+    ; on its own stack while the parent's syscall frame is suspended.
+    sub rsp, 544
+    fxsave64 [rsp]
     mov rax, cr3
-    mov [rel saved_kernel_cr3], rax
-    fxsave64 [rel saved_kernel_fpu]
+    mov [rsp + 512], rax
+    mov rax, [rel saved_kernel_rsp]
+    mov [rsp + 520], rax
+    mov r9, [rel user_tss + 4]
+    mov [rsp + 528], r9
+    test rax, rax
+    jz .enter
+    lea r9, [rel child_interrupt_stack_top]
+    mov [rel user_tss + 4], r9
+.enter:
+    mov [rel saved_kernel_rsp], rsp
     fxrstor64 [rel initial_user_fpu]
     mov cr3, rdx
     push 0x23
@@ -553,10 +565,15 @@ user_enter:                         ; entry, user RSP, user CR3, argc, argv
 global user_leave
 user_leave:                         ; return status to the caller of user_enter
     cli
-    mov rax, [rel saved_kernel_cr3]
-    mov cr3, rax
     mov rsp, [rel saved_kernel_rsp]
-    fxrstor64 [rel saved_kernel_fpu]
+    mov rax, [rsp + 512]
+    mov cr3, rax
+    mov rax, [rsp + 520]
+    mov [rel saved_kernel_rsp], rax
+    mov rax, [rsp + 528]
+    mov [rel user_tss + 4], rax
+    fxrstor64 [rsp]
+    add rsp, 544
     mov rax, rdi
     pop r15
     pop r14

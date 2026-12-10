@@ -12,6 +12,7 @@ BUILD_DIR := build
 ISO_DIR   := $(BUILD_DIR)/isodir
 USER_ELF  := $(BUILD_DIR)/hello.elf
 STD_ELF   := $(BUILD_DIR)/std-demo.elf
+UTILITY_ELFS := $(addprefix $(BUILD_DIR)/bin/,echo pwd wc)
 ROOTFS_DIR ?= rootfs
 AUDIO_BACKEND ?= pa
 DATA_IMG  ?= potom-data.img
@@ -34,20 +35,20 @@ $(USER_ELF): userspace/Cargo.toml userspace/Cargo.lock userspace/build.rs usersp
 		$(CARGO) build --release --locked --manifest-path userspace/Cargo.toml --target-dir $(BUILD_DIR)/userspace
 	cp $(BUILD_DIR)/userspace/$(TARGET)/release/hello $@
 
-$(STD_ELF): userspace/linker.ld userspace/src/abi.rs userspace/src/audio_abi.rs userspace/src/fs_abi.rs userspace/src/heap.rs \
+$(STD_ELF) $(UTILITY_ELFS) &: Makefile userspace/linker.ld userspace/src/abi.rs userspace/src/audio_abi.rs userspace/src/fs_abi.rs userspace/src/process_abi.rs userspace/src/heap.rs \
            $(wildcard userspace/vendor/*/Cargo.toml userspace/vendor/*/src/*.rs userspace/vendor/*/src/*/*.rs) \
-           $(wildcard userspace/std-port/* userspace/std-demo/Cargo.* userspace/std-demo/src/*.rs) | $(BUILD_DIR)
-	python3 userspace/std-port/build.py $@
+           $(wildcard userspace/std-port/* userspace/std-demo/Cargo.* userspace/std-demo/src/*.rs userspace/std-demo/src/bin/*.rs) | $(BUILD_DIR)
+	python3 userspace/std-port/build.py $(STD_ELF) $(UTILITY_ELFS)
 
-$(ROOTFS_IMG): tools/pack-rootfs.py force-rootfs | $(BUILD_DIR)
-	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@
+$(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) force-rootfs | $(BUILD_DIR)
+	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS)
 
 $(BUILD_DIR)/boot.o: boot.asm $(USER_ELF) $(STD_ELF) $(ROOTFS_IMG) | $(BUILD_DIR)
 	$(AS) $(ASFLAGS) $< -o $@
 
 rust: $(RUST_LIB)
 
-$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml userspace/src/audio_abi.rs userspace/src/fs_abi.rs $(wildcard src/*.rs src/usb/*.rs) \
+$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml userspace/src/audio_abi.rs userspace/src/fs_abi.rs userspace/src/process_abi.rs $(wildcard src/*.rs src/usb/*.rs) \
              $(wildcard userspace/vendor/*/Cargo.toml userspace/vendor/*/src/*.rs userspace/vendor/*/src/*/*.rs)
 	$(CARGO) build --release --locked --offline
 

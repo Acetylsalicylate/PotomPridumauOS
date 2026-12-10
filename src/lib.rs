@@ -24,6 +24,8 @@ pub mod mem;
 mod multiboot2;
 pub mod pci;
 mod pic;
+#[path = "../userspace/src/process_abi.rs"]
+mod process_abi;
 mod rtc;
 pub mod scheduler;
 mod serial;

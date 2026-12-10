@@ -1,5 +1,6 @@
 use std::arch::asm;
 use std::io::{self, Read, Write};
+use std::os::potompridumau;
 use std::path::Path;
 use std::{env, fs};
 
@@ -117,8 +118,8 @@ fn command(words: &[String]) -> io::Result<bool> {
             println!("mkdir DIR     rmdir DIR       rm FILE");
             println!("touch FILE    write FILE TEXT append FILE TEXT");
             println!("truncate FILE LENGTH          sync       exit");
+            println!("echo [-n] [TEXT ...]   wc [-lwc] FILE ...");
         }
-        ["pwd"] => println!("{}", env::current_dir()?.display()),
         ["cd", path] => env::set_current_dir(path)?,
         ["ls"] => ls(".")?,
         ["ls", path] => ls(path)?,
@@ -161,11 +162,19 @@ fn command(words: &[String]) -> io::Result<bool> {
             sync_if_mounted()?;
             return Ok(true);
         }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unknown command or wrong arguments; type help",
-            ));
+        [name, arguments @ ..] => {
+            let path = if name.contains('/') {
+                Path::new(name).to_path_buf()
+            } else {
+                Path::new("/bin").join(name)
+            };
+            // Flush the prompt and any previous output before entering the child.
+            io::stdout().flush()?;
+            match potompridumau::run(&path, arguments)? {
+                Some(0) => {}
+                Some(status) => eprintln!("{name}: exited with status {status}"),
+                None => eprintln!("{name}: terminated by a fault"),
+            }
         }
     }
     Ok(false)

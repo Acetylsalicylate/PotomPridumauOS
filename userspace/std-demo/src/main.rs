@@ -1,5 +1,7 @@
+#![feature(potompridumau_process)]
+
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -103,6 +105,9 @@ fn main() {
 
 fn check_filesystem(arguments: &[String]) {
     assert_eq!(env::current_dir().unwrap(), Path::new("/"));
+    assert!(io::stdin().is_terminal());
+    assert!(io::stdout().is_terminal());
+    assert!(io::stderr().is_terminal());
     assert!(!fs::exists("").unwrap());
     let root: Vec<_> = fs::read_dir("/")
         .unwrap()
@@ -132,6 +137,7 @@ fn check_filesystem(arguments: &[String]) {
         .unwrap();
     assert!(entry.file_type().unwrap().is_file());
     let mut file = fs::File::open(entry.path()).unwrap();
+    assert!(!file.is_terminal());
     let length = file.metadata().unwrap().len();
     assert_eq!(entry.metadata().unwrap().len(), length);
     let mut clone = file.try_clone().unwrap();

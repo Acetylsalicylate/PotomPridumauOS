@@ -269,7 +269,6 @@ struct Handle {
 
 struct Process {
     cwd: Location,
-    disk: Option<diskfs::MountedDisk>,
     handles: [Option<Handle>; 32],
 }
 
@@ -277,7 +276,6 @@ impl Process {
     const fn new() -> Self {
         Self {
             cwd: Location::Boot(0),
-            disk: None,
             handles: [const { None }; 32],
         }
     }
@@ -293,7 +291,14 @@ impl Process {
 
 struct ProcessStorage {
     busy: AtomicBool,
-    process: UnsafeCell<Process>,
+    state: UnsafeCell<Filesystem>,
+}
+
+struct Filesystem {
+    disk: Option<diskfs::MountedDisk>,
+    parent: Process,
+    child: Process,
+    child_active: bool,
 }
 
 // The userspace interrupt gate disables IRQs and only the BSP runs userspace.
@@ -302,26 +307,78 @@ unsafe impl Sync for ProcessStorage {}
 
 static PROCESS: ProcessStorage = ProcessStorage {
     busy: AtomicBool::new(false),
-    process: UnsafeCell::new(Process::new()),
+    state: UnsafeCell::new(Filesystem {
+        disk: None,
+        parent: Process::new(),
+        child: Process::new(),
+        child_active: false,
+    }),
 };
 
-fn with_process<T>(f: impl FnOnce(&mut Process) -> T) -> T {
+fn with_fs<T>(f: impl FnOnce(&mut Filesystem) -> T) -> T {
     assert!(!PROCESS.busy.swap(true, Ordering::Acquire));
-    let result = f(unsafe { &mut *PROCESS.process.get() });
+    let result = f(unsafe { &mut *PROCESS.state.get() });
     PROCESS.busy.store(false, Ordering::Release);
     result
 }
 
 pub(crate) fn reset_process() {
-    with_process(|process| {
+    with_fs(|fs| {
+        let process = if fs.child_active {
+            &mut fs.child
+        } else {
+            &mut fs.parent
+        };
         process.cwd = Location::Boot(0);
         for handle in &mut process.handles {
             *handle = None;
         }
+        fs.child_active = false;
     });
 }
 
-fn with_input<T>(
+pub(crate) fn child_active() -> bool {
+    with_fs(|fs| fs.child_active)
+}
+
+pub(crate) fn is_terminal(fd: u64) -> i64 {
+    if fd < FIRST_FD {
+        return 1;
+    }
+    with_fs(|fs| {
+        let process = if fs.child_active {
+            &fs.child
+        } else {
+            &fs.parent
+        };
+        match Process::index(fd) {
+            Ok(index) if process.handles[index].is_some() => 0,
+            _ => BAD_FD,
+        }
+    })
+}
+
+pub(crate) fn begin_child() {
+    with_fs(|fs| {
+        assert!(!fs.child_active);
+        fs.child.cwd = fs.parent.cwd.clone();
+        fs.child_active = true;
+    });
+}
+
+pub(crate) fn executable(path: &[u8]) -> Result<&'static [u8], i64> {
+    with_fs(|fs| {
+        with_volume(fs.disk.as_mut(), |volume| {
+            let (location, _) = resolve(volume, &fs.parent.cwd, path, false)?;
+            match location {
+                Location::Boot(offset) => entry(offset).unwrap().data.ok_or(IS_DIR),
+                Location::Fat(_) => Err(-13),
+            }
+        })
+    })
+}
+
+pub(crate) fn with_input<T>(
     address: u64,
     length: u64,
     f: impl FnOnce(&[u8]) -> Result<T, i64>,
@@ -353,13 +410,20 @@ fn with_output<T>(
 }
 
 pub(crate) fn syscall(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
-    with_process(|process| dispatch(process, number, a, b, c, d))
-        .map_or_else(|error| error, |value| value as i64)
+    with_fs(|fs| {
+        let (process, suspended) = if fs.child_active {
+            (&mut fs.child, Some(&fs.parent))
+        } else {
+            (&mut fs.parent, None)
+        };
+        dispatch(process, suspended, &mut fs.disk, number, a, b, c, d)
+    })
+    .map_or_else(|error| error, |value| value as i64)
 }
 
 pub(crate) fn mount_data(from_usb: bool) -> Result<(), i64> {
-    with_process(|process| {
-        process.disk = Some(if from_usb {
+    with_fs(|fs| {
+        fs.disk = Some(if from_usb {
             diskfs::probe_usb()?
         } else {
             diskfs::probe_ide()?
@@ -380,13 +444,15 @@ fn with_volume<T>(
 
 fn dispatch(
     process: &mut Process,
+    suspended: Option<&Process>,
+    disk: &mut Option<diskfs::MountedDisk>,
     number: u64,
     a: u64,
     b: u64,
     c: u64,
     d: u64,
 ) -> Result<u64, i64> {
-    let Process { cwd, disk, handles } = process;
+    let Process { cwd, handles } = process;
     match number {
         abi::GETCWD => with_output(a, b.min(abi::MAX_PATH as u64), |output| {
             cwd.absolute(output).map(|length| length as u64)
@@ -444,7 +510,7 @@ fn dispatch(
                         if number == abi::UNLINK && is_dir(attr) {
                             return Err(IS_DIR);
                         }
-                        can_mutate(cwd, handles, path, attr)?;
+                        can_mutate(cwd, handles, suspended, path, attr)?;
                         diskfs::remove(volume, path.as_str()).map(|()| 0)
                     }
                     _ => {
@@ -464,7 +530,7 @@ fn dispatch(
                         if is_dir(attr) && inside(to, from) {
                             return Err(INVALID);
                         }
-                        can_mutate(cwd, handles, from, attr)?;
+                        can_mutate(cwd, handles, suspended, from, attr)?;
                         diskfs::rename(disk_volume, from.as_str(), to.as_str()).map(|()| 0)
                     }
                 }
@@ -530,17 +596,22 @@ fn inside(candidate: &FatPath, path: &FatPath) -> bool {
 fn can_mutate(
     cwd: &Location,
     handles: &[Option<Handle>],
+    suspended: Option<&Process>,
     path: &FatPath,
     attr: u64,
 ) -> Result<(), i64> {
     if attr & abi::READ_ONLY != 0 {
         return Err(-13);
     }
-    if matches!(cwd, Location::Fat(current) if inside(current, path))
-        || handles
-            .iter()
-            .flatten()
-            .any(|handle| matches!(&handle.location, Location::Fat(open) if inside(open, path)))
+    let in_use = |cwd: &Location, handles: &[Option<Handle>]| {
+        matches!(cwd, Location::Fat(current) if inside(current, path))
+            || handles
+                .iter()
+                .flatten()
+                .any(|handle| matches!(&handle.location, Location::Fat(open) if inside(open, path)))
+    };
+    if in_use(cwd, handles)
+        || suspended.is_some_and(|process| in_use(&process.cwd, &process.handles))
     {
         return Err(-16);
     }
