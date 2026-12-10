@@ -134,9 +134,9 @@ Run the kernel in QEMU through the Makefile:
 make run
 ```
 
-This command builds the ISO image first and then starts it as a bootable CD-ROM
-in QEMU with four virtual CPUs (`-smp 4`). Adjust the `-smp` option in the
-`Makefile` to change the number of virtual CPUs.
+This boots directly into the desktop with a terminal window. QEMU attaches
+an AC’97 device and a FAT32 image mounted at `/data`. Enter `ls /music`,
+`play`, or `stop` in the terminal.
 
 ## Cleaning
 
@@ -185,9 +185,9 @@ exit. Both runtimes use the same allocator, which honors alignment,
 reuses freed space, and reports exhaustion to fallible allocation APIs.
 
 The `std` port supports ordinary Rust `fn main()`, allocation through
-`std::alloc::System`, process exit, all three standard streams on COM1,
-and `std::env::args`. GRUB kernel arguments after the first `--` are
-split on ASCII whitespace and passed to `std-demo`. The executable name
+`std::alloc::System`, process exit, standard streams over COM1 or the
+graphical terminal, and `std::env::args`. GRUB kernel arguments after the
+first `--` are split on ASCII whitespace and passed to `std-demo`. The executable name
 comes first, with up to 63 additional arguments in one read-only page.
 For example, `multiboot2 /boot/kernel.elf -- demo 42` supplies
 `["std-demo", "demo", "42"]`.
@@ -266,11 +266,36 @@ inspect the image with `fsck.fat -n potom-data.img` or
 Filesystem syscalls 21–28 cover writes, resizing, syncing, and directory
 changes alongside the original read operations.
 
-To see the checks in QEMU:
+`make` builds `echo`, `pwd`, and `wc` as separate Rust programs and installs
+them in `/bin`. The shell searches `/bin` for external commands and accepts
+explicit paths to executables in the boot filesystem.
+
+```text
+/> echo "Hello from an ELF"
+/> cd /examples
+/examples> pwd
+/examples> wc -lwc hello.txt
+1 5 32 hello.txt
+```
+
+`echo -n` suppresses the final newline. `wc` takes one or more file
+operands and counts lines, ASCII-whitespace-delimited words, and bytes.
+Syscall 29 (`RUN`) takes a path (RDI/RSI) and NUL-terminated arguments
+(RDX/RCX). It runs one child ELF synchronously, uses the path as `argv[0]`,
+and passes on the working directory and COM1 streams. The argument vector
+fits on one page and holds up to 64 entries including `argv[0]`.
+The call returns a 32-bit exit code in the low bits, `0x100000000` on a
+child fault, or a negative errno on a launch error.
+`std::os::potompridumau::run` exposes this call behind the
+`potompridumau_process` feature. Syscall 30 (`IS_TERMINAL`) supports
+`std::io::IsTerminal` for the COM1 standard streams.
+
+To see the checks in QEMU, select **Diagnostics → Rust runtime self-test**
+in GRUB.
 
 ```sh
 make
-qemu-system-x86_64 -smp 1 -cdrom build/PotomPridumauOS.iso -display none -serial stdio -monitor none
+qemu-system-x86_64 -m 256M -smp 1 -cdrom build/PotomPridumauOS.iso -serial stdio -monitor none
 ```
 
 Expect `scheduler self-test passed`, both `Hello from userspace` messages,
@@ -278,25 +303,76 @@ the `std` demo output, three exit statuses of 0, and
 `kernel resumed after userspace examples`.
 The kernel remains running after the checks.
 
-For interactive input, run the same QEMU command with the display
-enabled by removing `-display none`. Select **PotomPridumauOS (COM1 input
-demo)** in the GRUB window, then type into the terminal attached to
+For interactive serial input, select **Diagnostics → COM1 input demo**
+in GRUB, then type into the terminal attached to
 `-serial stdio`. The demo reads and prints lines until the serial stream
 receives Ctrl+D. COM1 accepts LF, CR, and CRLF line endings.
 
+### Graphical demo in QEMU
+
+Run `make run-gui` or choose **Diagnostics → Single graphical application** in
+GRUB. The boot entry requests an 800×600 framebuffer and starts
+`/bin/gui-demo`. Click **Add one** or press Space or Enter to increment the
+counter. The wheel adjusts the count and Esc closes the demo.
+
+The application draws in userspace through `std::os::potompridumau::gui`
+with the `potompridumau_gui` feature. Syscalls 31–33 return the display
+dimensions, copy a rectangle of up to 32,768 RGB pixels and poll for the next
+PS/2 input event. The kernel keeps the hardware framebuffer mapped in kernel
+space. This boot mode runs one foreground graphical application.
+
+### Desktop in QEMU
+
+The default boot starts the desktop with a terminal, counter and clock.
+The terminal runs the same shell as the serial recovery console. Click a
+window or press Tab to focus it. Drag a title bar to move a window and
+use its **X** button to close it. F1 opens or focuses the terminal,
+Page Up and Page Down scroll its output and Esc ends the session.
+
+The compositor owns the framebuffer and raw PS/2 input. Each application
+draws its own surface and sends pixel tiles via IPC. The compositor shows
+a surface after receiving all its tiles and delivers input to the focused
+client. The boot CPU time-slices up to eight user processes in a desktop
+session. Sleep and blocking waits let other processes run.
+
+The `std::os::potompridumau` process extension exposes spawn, wait, process IDs
+and IPC on syscalls 34–39. Each mailbox holds up to 32 messages of 1–4096
+bytes, and the receiver gets the sender's PID from the kernel.
+Syscalls 40–42 attach shell I/O to the terminal window. Child processes
+inherit those streams. Syscall 43 terminates a child process so that the
+shell can stop background playback.
+
 ### AC'97 audio in QEMU
 
-Run `make run-audio` and select **PotomPridumauOS (AC97 audio demo)** in
-GRUB to play `/music/snp1.mp3`. The QEMU backend defaults to PulseAudio.
-Use `make run-audio AUDIO_BACKEND=pipewire` to select PipeWire.
+Enter `play` in the desktop terminal to play `/music/snp1.mp3` in the
+background. Pass a path to play a different file, such as
+`play /data/track.wav`. Enter `stop` to end playback. QEMU uses
+PulseAudio by default. Use `make run AUDIO_BACKEND=pipewire` for PipeWire.
 
-The demo plays MP3 and signed 16-bit PCM WAV files from the boot filesystem.
+The player supports MP3 and signed 16-bit PCM WAV files.
 It supports mono and stereo from 8 to 48 kHz and programs the AC’97 DAC
 to match the file's sample rate. Mono is sent to both output channels.
-Put your file in the ISO and edit the path after `--play` on the GRUB
-`multiboot2` line, for example `--play /music/track.mp3`.
 
 The `nanomp3` decoder and its core are vendored under `userspace/vendor/`
 for offline builds. The demo reads and decodes the file in blocks and waits
 for free DMA slots using the PIT. An MP3 track must keep a constant sample
 rate and channel count throughout the stream.
+
+### Doom and Bad Apple in QEMU
+
+Run `make run-doom` to fetch the published id Software engine and the free
+Freedoom Phase 2 IWAD, build the port, and start the desktop. Press **F3** to
+launch Doom and **F12** to return to the desktop. An IWAD such as
+`/data/doom2.wad` or `/data/doom.wad` takes priority over the bundled
+Freedoom IWAD. The port builds with an x86-64 C compiler and GNU linker.
+It supports single-player gameplay and sound effects. Doom music and
+network play are currently unavailable.
+
+Press **F2** to play Bad Apple and **Esc** to return to the desktop. With
+`rootfs/video/bad apple.mp4` present, the build uses host FFmpeg to package
+320×180 grayscale frames at 30 FPS and a PCM track. The guest streams the
+result and sends audio to AC’97.
+
+Engine source and assets are fetched under `build/`.
+[id Software source](https://github.com/id-Software/DOOM) ·
+[Freedoom 0.13.0](https://github.com/freedoom/freedoom/releases/tag/v0.13.0)

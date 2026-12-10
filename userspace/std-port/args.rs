@@ -25,8 +25,8 @@ pub fn args() -> Args {
         .iter()
         .map(|&pointer| {
             let argument = unsafe { CStr::from_ptr(pointer.cast()) };
-            // GRUB arguments have been validated as UTF-8 by the kernel.
-            OsString::from(argument.to_string_lossy().into_owned())
+            // OsString uses arbitrary bytes on this target.
+            unsafe { OsString::from_encoded_bytes_unchecked(argument.to_bytes().to_vec()) }
         })
         .collect();
     Args::new(args)

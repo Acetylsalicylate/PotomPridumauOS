@@ -19,6 +19,13 @@ header_start:
     dd 14
     dd 15
 
+    ; Advertise support for a bootloader-provided framebuffer.
+    dw 5
+    dw 1                            ; optional for text-mode boots
+    dd 20
+    dd 800, 600, 32
+    align 8, db 0
+
     ; nessesary ending tag
     dw 0                            ; type = 0
     dw 0                            ; flags = 0
@@ -129,6 +136,7 @@ long_mode_start:
     jmp .hang
 
 extern keyboard_handler_inner
+extern mouse_handler_inner
 extern timer_handler_inner
 extern schedule_handler_inner
 extern xhci_irq_handler
@@ -184,6 +192,7 @@ global %1
 
 ; IRQ1 is the keyboard; IRQ0 is the PIT timer.
 irq_stub keyboard_isr_stub, keyboard_handler_inner
+irq_stub mouse_isr_stub, mouse_handler_inner
 irq_stub xhci_isr_stub, xhci_irq_handler
 
 %macro scheduling_irq_stub 2
@@ -443,12 +452,12 @@ bits 64
 section .bss
 alignb 16
 user_tss: resb 104
+alignb 16
 user_interrupt_stack: resb 65536
 user_interrupt_stack_top:
+child_interrupt_stack: resb 65536
+child_interrupt_stack_top:
 saved_kernel_rsp: resq 1
-saved_kernel_cr3: resq 1
-alignb 16
-saved_kernel_fpu: resb 512
 
 section .rodata
 align 16
@@ -512,8 +521,7 @@ user_tss_init:
     ltr ax
     ret
 
-global user_enter
-user_enter:                         ; entry, user RSP, user CR3, argc, argv
+%macro SAVE_USER_RETURN 0
     pushfq
     cli
     push rbx
@@ -522,10 +530,27 @@ user_enter:                         ; entry, user RSP, user CR3, argc, argv
     push r13
     push r14
     push r15
-    mov [rel saved_kernel_rsp], rsp
+    ; Keep the return context on the caller's stack. A child takes interrupts
+    ; on its own stack while the parent's syscall frame is suspended.
+    sub rsp, 544
+    fxsave64 [rsp]
     mov rax, cr3
-    mov [rel saved_kernel_cr3], rax
-    fxsave64 [rel saved_kernel_fpu]
+    mov [rsp + 512], rax
+    mov rax, [rel saved_kernel_rsp]
+    mov [rsp + 520], rax
+    mov r9, [rel user_tss + 4]
+    mov [rsp + 528], r9
+    test rax, rax
+    jz %%enter
+    lea r9, [rel child_interrupt_stack_top]
+    mov [rel user_tss + 4], r9
+%%enter:
+    mov [rel saved_kernel_rsp], rsp
+%endmacro
+
+global user_enter
+user_enter:                         ; entry, user RSP, user CR3, argc, argv
+    SAVE_USER_RETURN
     fxrstor64 [rel initial_user_fpu]
     mov cr3, rdx
     push 0x23
@@ -550,13 +575,26 @@ user_enter:                         ; entry, user RSP, user CR3, argc, argv
     xor r15d, r15d
     iretq
 
+global user_resume
+user_resume:                        ; saved frame, FXSAVE state, user CR3
+    SAVE_USER_RETURN
+    fxrstor64 [rsi]
+    mov cr3, rdx
+    mov rsp, rdi
+    jmp restore_user_frame
+
 global user_leave
 user_leave:                         ; return status to the caller of user_enter
     cli
-    mov rax, [rel saved_kernel_cr3]
-    mov cr3, rax
     mov rsp, [rel saved_kernel_rsp]
-    fxrstor64 [rel saved_kernel_fpu]
+    mov rax, [rsp + 512]
+    mov cr3, rax
+    mov rax, [rsp + 520]
+    mov [rel saved_kernel_rsp], rax
+    mov rax, [rsp + 528]
+    mov [rel user_tss + 4], rax
+    fxrstor64 [rsp]
+    add rsp, 544
     mov rax, rdi
     pop r15
     pop r14
@@ -576,10 +614,12 @@ user_syscall_stub:
     sub rsp, 528
     mov [rsp], rdi
     fxsave64 [rsp + 16]
+    lea rsi, [rsp + 16]
     cld
     call user_syscall
     fxrstor64 [rsp + 16]
     mov rsp, [rsp]
+restore_user_frame:
     pop r15
     pop r14
     pop r13

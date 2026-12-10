@@ -64,13 +64,14 @@ static mut DMA: Dma = Dma {
 };
 
 struct Playback {
+    owner: u32,
     bus_master: u16,
     next: u8,
     running: bool,
 }
 
 impl Playback {
-    fn open(rate: u16) -> Result<Self, i64> {
+    fn open(rate: u16, owner: u32) -> Result<Self, i64> {
         let device = pci::find_ac97().ok_or(-19i64)?;
         let mixer = device
             .read_bar_io(0)
@@ -108,6 +109,7 @@ impl Playback {
             );
         }
         Ok(Self {
+            owner,
             bus_master,
             next: 0,
             running: false,
@@ -215,21 +217,36 @@ fn stop(playback: &mut Option<Playback>) {
     }
 }
 
-pub(crate) fn reset_process() {
-    with_playback(stop);
+pub(crate) fn reset_process(owner: u32) {
+    with_playback(|playback| {
+        if playback
+            .as_ref()
+            .is_some_and(|stream| stream.owner == owner)
+        {
+            stop(playback);
+        }
+    });
 }
 
-pub(crate) fn syscall(number: u64, address: u64, length: u64) -> i64 {
-    with_playback(|playback| dispatch(playback, number, address, length))
+pub(crate) fn syscall(owner: u32, number: u64, address: u64, length: u64) -> i64 {
+    with_playback(|playback| dispatch(playback, owner, number, address, length))
         .unwrap_or_else(|error| error)
 }
 
 fn dispatch(
     playback: &mut Option<Playback>,
+    owner: u32,
     number: u64,
     address: u64,
     length: u64,
 ) -> Result<i64, i64> {
+    if number != abi::START
+        && playback
+            .as_ref()
+            .is_some_and(|stream| stream.owner != owner)
+    {
+        return Err(-13);
+    }
     match number {
         abi::START => {
             if playback.is_some() {
@@ -244,7 +261,7 @@ fn dispatch(
                 }
                 _ => return Err(-22),
             };
-            *playback = Some(Playback::open(rate)?);
+            *playback = Some(Playback::open(rate, owner)?);
             Ok(0)
         }
         abi::QUEUE => {

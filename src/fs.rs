@@ -269,7 +269,6 @@ struct Handle {
 
 struct Process {
     cwd: Location,
-    disk: Option<diskfs::MountedDisk>,
     handles: [Option<Handle>; 32],
 }
 
@@ -277,7 +276,6 @@ impl Process {
     const fn new() -> Self {
         Self {
             cwd: Location::Boot(0),
-            disk: None,
             handles: [const { None }; 32],
         }
     }
@@ -293,7 +291,15 @@ impl Process {
 
 struct ProcessStorage {
     busy: AtomicBool,
-    process: UnsafeCell<Process>,
+    state: UnsafeCell<Filesystem>,
+}
+
+const FIRST_TASK_SLOT: usize = 2;
+
+struct Filesystem {
+    disk: Option<diskfs::MountedDisk>,
+    processes: [Process; FIRST_TASK_SLOT + crate::user_tasks::MAX_TASKS],
+    active: usize,
 }
 
 // The userspace interrupt gate disables IRQs and only the BSP runs userspace.
@@ -302,26 +308,92 @@ unsafe impl Sync for ProcessStorage {}
 
 static PROCESS: ProcessStorage = ProcessStorage {
     busy: AtomicBool::new(false),
-    process: UnsafeCell::new(Process::new()),
+    state: UnsafeCell::new(Filesystem {
+        disk: None,
+        processes: [const { Process::new() }; FIRST_TASK_SLOT + crate::user_tasks::MAX_TASKS],
+        active: 0,
+    }),
 };
 
-fn with_process<T>(f: impl FnOnce(&mut Process) -> T) -> T {
+fn with_fs<T>(f: impl FnOnce(&mut Filesystem) -> T) -> T {
     assert!(!PROCESS.busy.swap(true, Ordering::Acquire));
-    let result = f(unsafe { &mut *PROCESS.process.get() });
+    let result = f(unsafe { &mut *PROCESS.state.get() });
     PROCESS.busy.store(false, Ordering::Release);
     result
 }
 
 pub(crate) fn reset_process() {
-    with_process(|process| {
-        process.cwd = Location::Boot(0);
-        for handle in &mut process.handles {
-            *handle = None;
+    with_fs(|fs| {
+        reset(&mut fs.processes[fs.active]);
+        fs.active = 0;
+    });
+}
+
+fn reset(process: &mut Process) {
+    process.cwd = Location::Boot(0);
+    for handle in &mut process.handles {
+        *handle = None;
+    }
+}
+
+pub(crate) fn prepare_task(slot: usize) {
+    with_fs(|fs| {
+        fs.processes[FIRST_TASK_SLOT + slot].cwd = fs.processes[fs.active].cwd.clone();
+    });
+}
+
+pub(crate) fn select_task(slot: usize) {
+    with_fs(|fs| fs.active = FIRST_TASK_SLOT + slot);
+}
+
+pub(crate) fn reset_task(slot: usize) {
+    with_fs(|fs| {
+        let index = FIRST_TASK_SLOT + slot;
+        reset(&mut fs.processes[index]);
+        if fs.active == index {
+            fs.active = 0;
         }
     });
 }
 
-fn with_input<T>(
+pub(crate) fn child_active() -> bool {
+    with_fs(|fs| fs.active == 1)
+}
+
+pub(crate) fn is_terminal(fd: u64) -> i64 {
+    if fd < FIRST_FD {
+        return 1;
+    }
+    with_fs(|fs| {
+        let process = &fs.processes[fs.active];
+        match Process::index(fd) {
+            Ok(index) if process.handles[index].is_some() => 0,
+            _ => BAD_FD,
+        }
+    })
+}
+
+pub(crate) fn begin_child() {
+    with_fs(|fs| {
+        assert_eq!(fs.active, 0);
+        fs.processes[1].cwd = fs.processes[0].cwd.clone();
+        fs.active = 1;
+    });
+}
+
+pub(crate) fn executable(path: &[u8]) -> Result<&'static [u8], i64> {
+    with_fs(|fs| {
+        with_volume(fs.disk.as_mut(), |volume| {
+            let (location, _) = resolve(volume, &fs.processes[fs.active].cwd, path, false)?;
+            match location {
+                Location::Boot(offset) => entry(offset).unwrap().data.ok_or(IS_DIR),
+                Location::Fat(_) => Err(-13),
+            }
+        })
+    })
+}
+
+pub(crate) fn with_input<T>(
     address: u64,
     length: u64,
     f: impl FnOnce(&[u8]) -> Result<T, i64>,
@@ -338,7 +410,7 @@ fn with_input<T>(
     f(unsafe { slice::from_raw_parts(address as *const u8, length as usize) })
 }
 
-fn with_output<T>(
+pub(crate) fn with_output<T>(
     address: u64,
     length: u64,
     f: impl FnOnce(&mut [u8]) -> Result<T, i64>,
@@ -353,13 +425,17 @@ fn with_output<T>(
 }
 
 pub(crate) fn syscall(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
-    with_process(|process| dispatch(process, number, a, b, c, d))
-        .map_or_else(|error| error, |value| value as i64)
+    with_fs(|fs| {
+        let (before, remainder) = fs.processes.split_at_mut(fs.active);
+        let (process, after) = remainder.split_first_mut().unwrap();
+        dispatch(process, (before, after), &mut fs.disk, number, a, b, c, d)
+    })
+    .map_or_else(|error| error, |value| value as i64)
 }
 
 pub(crate) fn mount_data(from_usb: bool) -> Result<(), i64> {
-    with_process(|process| {
-        process.disk = Some(if from_usb {
+    with_fs(|fs| {
+        fs.disk = Some(if from_usb {
             diskfs::probe_usb()?
         } else {
             diskfs::probe_ide()?
@@ -380,13 +456,15 @@ fn with_volume<T>(
 
 fn dispatch(
     process: &mut Process,
+    other_processes: (&[Process], &[Process]),
+    disk: &mut Option<diskfs::MountedDisk>,
     number: u64,
     a: u64,
     b: u64,
     c: u64,
     d: u64,
 ) -> Result<u64, i64> {
-    let Process { cwd, disk, handles } = process;
+    let Process { cwd, handles } = process;
     match number {
         abi::GETCWD => with_output(a, b.min(abi::MAX_PATH as u64), |output| {
             cwd.absolute(output).map(|length| length as u64)
@@ -444,7 +522,7 @@ fn dispatch(
                         if number == abi::UNLINK && is_dir(attr) {
                             return Err(IS_DIR);
                         }
-                        can_mutate(cwd, handles, path, attr)?;
+                        can_mutate(cwd, handles, other_processes, path, attr)?;
                         diskfs::remove(volume, path.as_str()).map(|()| 0)
                     }
                     _ => {
@@ -464,7 +542,7 @@ fn dispatch(
                         if is_dir(attr) && inside(to, from) {
                             return Err(INVALID);
                         }
-                        can_mutate(cwd, handles, from, attr)?;
+                        can_mutate(cwd, handles, other_processes, from, attr)?;
                         diskfs::rename(disk_volume, from.as_str(), to.as_str()).map(|()| 0)
                     }
                 }
@@ -530,17 +608,26 @@ fn inside(candidate: &FatPath, path: &FatPath) -> bool {
 fn can_mutate(
     cwd: &Location,
     handles: &[Option<Handle>],
+    other_processes: (&[Process], &[Process]),
     path: &FatPath,
     attr: u64,
 ) -> Result<(), i64> {
     if attr & abi::READ_ONLY != 0 {
         return Err(-13);
     }
-    if matches!(cwd, Location::Fat(current) if inside(current, path))
-        || handles
+    let in_use = |cwd: &Location, handles: &[Option<Handle>]| {
+        matches!(cwd, Location::Fat(current) if inside(current, path))
+            || handles
+                .iter()
+                .flatten()
+                .any(|handle| matches!(&handle.location, Location::Fat(open) if inside(open, path)))
+    };
+    if in_use(cwd, handles)
+        || other_processes
+            .0
             .iter()
-            .flatten()
-            .any(|handle| matches!(&handle.location, Location::Fat(open) if inside(open, path)))
+            .chain(other_processes.1)
+            .any(|process| in_use(&process.cwd, &process.handles))
     {
         return Err(-16);
     }

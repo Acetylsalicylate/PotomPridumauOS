@@ -1,5 +1,6 @@
 use std::arch::asm;
 use std::io::{self, Read, Write};
+use std::os::potompridumau;
 use std::path::Path;
 use std::{env, fs};
 
@@ -10,6 +11,10 @@ mod abi;
 pub(crate) fn run() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut line = Vec::new();
+    let mut player = Player {
+        managed: potompridumau::pid().is_ok(),
+        child: None,
+    };
     println!("Filesystem shell. Type help for commands.");
     loop {
         print!("{}> ", env::current_dir()?.display());
@@ -27,7 +32,7 @@ pub(crate) fn run() -> io::Result<()> {
             eprintln!("shell: invalid UTF-8, unfinished quote, or unfinished escape");
             continue;
         };
-        match command(&words) {
+        match command(&words, &mut player) {
             Ok(true) => return Ok(()),
             Ok(false) => {}
             Err(error) => eprintln!("{}: {error}", words[0]),
@@ -107,7 +112,7 @@ fn words(line: &str) -> Option<Vec<String>> {
     Some(result)
 }
 
-fn command(words: &[String]) -> io::Result<bool> {
+fn command(words: &[String], player: &mut Player) -> io::Result<bool> {
     let args: Vec<_> = words.iter().map(String::as_str).collect();
     match args.as_slice() {
         [] => {}
@@ -117,8 +122,12 @@ fn command(words: &[String]) -> io::Result<bool> {
             println!("mkdir DIR     rmdir DIR       rm FILE");
             println!("touch FILE    write FILE TEXT append FILE TEXT");
             println!("truncate FILE LENGTH          sync       exit");
+            println!("echo [-n] [TEXT ...]   wc [-lwc] FILE ...");
+            println!("play [MP3/WAV]    stop");
         }
-        ["pwd"] => println!("{}", env::current_dir()?.display()),
+        ["play"] => player.play("/music/snp1.mp3")?,
+        ["play", path] => player.play(path)?,
+        ["stop"] => player.stop()?,
         ["cd", path] => env::set_current_dir(path)?,
         ["ls"] => ls(".")?,
         ["ls", path] => ls(path)?,
@@ -161,14 +170,67 @@ fn command(words: &[String]) -> io::Result<bool> {
             sync_if_mounted()?;
             return Ok(true);
         }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unknown command or wrong arguments; type help",
-            ));
+        [name, arguments @ ..] => {
+            let path = if name.contains('/') {
+                Path::new(name).to_path_buf()
+            } else {
+                Path::new("/bin").join(name)
+            };
+            // Flush the prompt and any previous output before entering the child.
+            io::stdout().flush()?;
+            match potompridumau::run(&path, arguments)? {
+                Some(0) => {}
+                Some(status) => eprintln!("{name}: exited with status {status}"),
+                None => eprintln!("{name}: terminated by a fault"),
+            }
         }
     }
     Ok(false)
+}
+
+struct Player {
+    managed: bool,
+    child: Option<u32>,
+}
+
+impl Player {
+    fn running(&mut self) -> io::Result<Option<u32>> {
+        if let Some(pid) = self.child
+            && potompridumau::try_wait(pid)?.is_some()
+        {
+            self.child = None;
+        }
+        Ok(self.child)
+    }
+
+    fn play(&mut self, path: &str) -> io::Result<()> {
+        if !self.managed {
+            return crate::audio::play(path);
+        }
+        if self.running()?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "use stop before starting another track",
+            ));
+        }
+        self.child = Some(potompridumau::spawn(
+            Path::new("/bin/std-demo"),
+            &["--play", path],
+        )?);
+        Ok(())
+    }
+
+    fn stop(&mut self) -> io::Result<()> {
+        if let Some(pid) = self.running()? {
+            potompridumau::terminate(pid)?;
+            potompridumau::wait(pid)?;
+            self.child = None;
+            println!("Playback stopped");
+        } else {
+            println!("No track playing");
+        }
+        Ok(())
+    }
 }
 
 fn cat(path: &str) -> io::Result<()> {

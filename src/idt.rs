@@ -66,6 +66,7 @@ unsafe fn idt_load() {
 unsafe extern "C" {
     static exception_stub_table: [usize; 32];
     fn keyboard_isr_stub();
+    fn mouse_isr_stub();
     fn timer_isr_stub();
     fn schedule_isr_stub();
     fn xhci_isr_stub();
@@ -87,6 +88,7 @@ pub unsafe fn init() {
             IDT.0[vector].set_handler(exception_stub_table[vector]);
         }
         IDT.0[33].set_handler(keyboard_isr_stub as *const () as usize);
+        IDT.0[44].set_handler(mouse_isr_stub as *const () as usize);
         IDT.0[32].set_handler(timer_isr_stub as *const () as usize);
         IDT.0[64].set_handler(schedule_isr_stub as *const () as usize);
         IDT.0[usize::from(crate::usb::IRQ_VECTOR)].set_handler(xhci_isr_stub as *const () as usize);

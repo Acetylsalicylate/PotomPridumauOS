@@ -1,106 +1,8 @@
-use std::arch::asm;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::thread;
-use std::time::{Duration, Instant};
 
 use nanomp3::{Channels, Options, Reader};
-
-#[path = "../../src/audio_abi.rs"]
-mod abi;
-
-fn call(number: u64, a: u64, b: u64) -> io::Result<usize> {
-    let result: u64;
-    unsafe {
-        asm!("int 0x80", inlateout("rax") number => result, in("rdi") a, in("rsi") b);
-    }
-    let result = result as i64;
-    if result < 0 {
-        Err(io::Error::from_raw_os_error(-result as i32))
-    } else {
-        Ok(result as usize)
-    }
-}
-
-struct Output {
-    mono: bool,
-    buffer: [u8; abi::BLOCK_BYTES],
-    buffered: usize,
-}
-
-impl Output {
-    fn open(rate: u32, channels: Channels) -> io::Result<Self> {
-        call(abi::START, u64::from(rate), 0)?;
-        Ok(Self {
-            mono: channels == Channels::Mono,
-            buffer: [0; abi::BLOCK_BYTES],
-            buffered: 0,
-        })
-    }
-
-    fn write(&mut self, samples: impl IntoIterator<Item = [u8; 2]>) -> io::Result<()> {
-        for sample in samples {
-            self.buffer[self.buffered..self.buffered + 2].copy_from_slice(&sample);
-            self.buffered += 2;
-            if self.mono {
-                self.buffer[self.buffered..self.buffered + 2].copy_from_slice(&sample);
-                self.buffered += 2;
-            }
-            if self.buffered == self.buffer.len() {
-                self.flush()?;
-            }
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if self.buffered != 0 {
-            wait_for_dma(|| {
-                call(
-                    abi::QUEUE,
-                    self.buffer.as_ptr().addr() as u64,
-                    self.buffered as u64,
-                )
-            })?;
-            self.buffered = 0;
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> io::Result<()> {
-        self.flush()?;
-        wait_for_dma(|| call(abi::DRAIN, 0, 0))?;
-        // DMA can finish before QEMU's audio backend has played the last period.
-        thread::sleep(Duration::from_millis(20));
-        Ok(())
-    }
-}
-
-impl Drop for Output {
-    fn drop(&mut self) {
-        let _ = call(abi::STOP, 0, 0);
-    }
-}
-
-fn wait_for_dma(mut step: impl FnMut() -> io::Result<usize>) -> io::Result<()> {
-    // At 8 kHz the full DMA ring holds about four seconds of stereo PCM.
-    let deadline = Instant::now() + Duration::from_secs(6);
-    loop {
-        match step() {
-            Ok(_) => return Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "AC'97 DMA stopped progressing",
-                    ));
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
+use std_demo::pcm::{self as abi, Output};
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
@@ -194,7 +96,7 @@ fn play_wave(path: &str, mut file: File) -> io::Result<u64> {
         channels,
         length,
     } = wave_format(&mut file)?;
-    let mut output = Output::open(rate, channels)?;
+    let mut output = Output::open(rate, channels == Channels::Mono)?;
     println!("audio: playing {path} (WAV, {rate} Hz, {channels:?})");
     let mut buffer = [0; abi::BLOCK_BYTES];
     let mut remaining = length;
@@ -227,7 +129,7 @@ fn play_mp3(path: &str, file: File) -> io::Result<u64> {
     if frame.is_none() {
         return Err(invalid("no decodable MP3 samples"));
     }
-    let mut output = Output::open(rate, channels)?;
+    let mut output = Output::open(rate, channels == Channels::Mono)?;
     println!("audio: playing {path} (MP3, {rate} Hz, {channels:?})");
     let mut samples = 0;
     while let Some(decoded) = frame {

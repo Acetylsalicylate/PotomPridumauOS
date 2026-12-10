@@ -1,11 +1,13 @@
-use crate::io::inb;
-use crate::pic;
 use crate::vga::{VGA_HEIGHT, VgaWriter};
 
 static mut LEFT_SHIFT: bool = false;
 static mut RIGHT_SHIFT: bool = false;
+static mut LEFT_CTRL: bool = false;
+static mut RIGHT_CTRL: bool = false;
 static mut CAPS_LOCK: bool = false;
+static mut CAPS_HELD: bool = false;
 static mut EXTENDED_SCANCODE: bool = false;
+static mut PAUSE_BYTES: u8 = 0;
 
 const SCANCODE_TO_ASCII: [u8; 128] = {
     let mut table = [0u8; 128];
@@ -105,12 +107,20 @@ pub unsafe fn set_vga(vga: VgaWriter) {
     unsafe { GLOBAL_VGA.set(vga) }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn keyboard_handler_inner() {
-    let scancode = unsafe { inb(0x60) };
+pub(crate) fn scancode(scancode: u8) {
+    unsafe {
+        if PAUSE_BYTES != 0 {
+            PAUSE_BYTES -= 1;
+            return;
+        }
+        if scancode == 0xe1 {
+            // The Pause sequence has no separate break code.
+            PAUSE_BYTES = 5;
+            return;
+        }
+    }
     if scancode == 0xE0 {
         unsafe { EXTENDED_SCANCODE = true };
-        unsafe { pic::eoi(1) }
         return;
     }
 
@@ -119,6 +129,42 @@ pub extern "C" fn keyboard_handler_inner() {
         EXTENDED_SCANCODE = false;
         extended
     };
+    let pressed = scancode & 0x80 == 0;
+    let key = scancode & 0x7f;
+    unsafe {
+        match (extended, key) {
+            (false, 0x2a) => LEFT_SHIFT = pressed,
+            (false, 0x36) => RIGHT_SHIFT = pressed,
+            (false, 0x1d) => LEFT_CTRL = pressed,
+            (true, 0x1d) => RIGHT_CTRL = pressed,
+            (false, 0x3a) => {
+                if pressed && !CAPS_HELD {
+                    CAPS_LOCK = !CAPS_LOCK;
+                }
+                CAPS_HELD = pressed;
+            }
+            _ => {}
+        }
+    }
+    let ascii = if !pressed {
+        None
+    } else if !extended {
+        scancode_to_char(key)
+    } else {
+        match key {
+            0x1c => Some(b'\n'),
+            0x35 => Some(b'/'),
+            _ => None,
+        }
+    };
+    let text = if unsafe { LEFT_CTRL || RIGHT_CTRL } {
+        ascii.filter(u8::is_ascii_alphabetic).map(|byte| byte & 0x1f)
+    } else {
+        ascii
+    };
+    if crate::input::key(scancode, extended, text) {
+        return;
+    }
     if extended {
         if scancode & 0x80 == 0 {
             let vga = unsafe { GLOBAL_VGA.get() };
@@ -128,29 +174,12 @@ pub extern "C" fn keyboard_handler_inner() {
                 _ => {}
             }
         }
-        unsafe { pic::eoi(1) }
         return;
     }
 
-    if scancode & 0x80 != 0 {
-        match scancode & 0x7F {
-            0x2A => unsafe { LEFT_SHIFT = false },
-            0x36 => unsafe { RIGHT_SHIFT = false },
-            _ => {}
-        }
-    } else {
-        match scancode {
-            0x2A => unsafe { LEFT_SHIFT = true },
-            0x36 => unsafe { RIGHT_SHIFT = true },
-            0x3A => unsafe { CAPS_LOCK = !CAPS_LOCK },
-            _ => {
-                if let Some(ch) = scancode_to_char(scancode) {
-                    let vga = unsafe { GLOBAL_VGA.get() };
-                    vga.write_byte(ch);
-                    vga.update_cursor();
-                }
-            }
-        }
+    if let Some(ch) = ascii {
+        let vga = unsafe { GLOBAL_VGA.get() };
+        vga.write_byte(ch);
+        vga.update_cursor();
     }
-    unsafe { pic::eoi(1) }
 }

@@ -2,7 +2,9 @@
 
 pub(crate) mod abi;
 pub(crate) mod fs_abi;
+pub(crate) mod gui_abi;
 pub(crate) mod heap;
+pub(crate) mod process_abi;
 
 pub use super::unsupported::{cleanup, unsupported, unsupported_err};
 

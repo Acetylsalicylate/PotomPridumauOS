@@ -63,8 +63,14 @@ impl Stdout {
 
 impl Write for Stdout {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        crate::sys::pal::abi::write(&bytes[..bytes.len().min(4096)])
-            .map_err(|error| io::Error::from_raw_os_error(-error as i32))
+        loop {
+            match crate::sys::pal::abi::write(&bytes[..bytes.len().min(4096)]) {
+                Err(-11) => crate::thread::sleep(core::time::Duration::from_millis(1)),
+                result => {
+                    return result.map_err(|error| io::Error::from_raw_os_error(-error as i32));
+                }
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {

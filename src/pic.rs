@@ -1,4 +1,4 @@
-use crate::io::{io_wait, outb};
+use crate::io::{inb, io_wait, outb};
 
 const PIC1_CMD: u16 = 0x20;
 const PIC1_DATA: u16 = 0x21;
@@ -35,5 +35,13 @@ pub unsafe fn eoi(irq: u8) {
             outb(PIC2_CMD, 0x20);
         }
         outb(PIC1_CMD, 0x20);
+    }
+}
+
+/// Enable IRQ12 on the slave PIC and the master's IRQ2 cascade.
+pub unsafe fn unmask_mouse() {
+    unsafe {
+        outb(PIC2_DATA, inb(PIC2_DATA) & !(1 << 4));
+        outb(PIC1_DATA, inb(PIC1_DATA) & !(1 << 2));
     }
 }

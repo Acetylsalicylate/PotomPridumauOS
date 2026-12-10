@@ -12,7 +12,22 @@ BUILD_DIR := build
 ISO_DIR   := $(BUILD_DIR)/isodir
 USER_ELF  := $(BUILD_DIR)/hello.elf
 STD_ELF   := $(BUILD_DIR)/std-demo.elf
+UTILITY_ELFS := $(addprefix $(BUILD_DIR)/bin/,echo pwd wc gui-demo desktop desktop-counter desktop-clock std-demo bad-apple)
 ROOTFS_DIR ?= rootfs
+DOOM_SRC ?= $(BUILD_DIR)/id-doom
+DOOM_REV := a77dfb96cb91780ca334d0d4cfd86957558007e0
+FREEDOOM_ZIP := $(BUILD_DIR)/freedoom-0.13.0.zip
+FREEDOOM_WAD := $(BUILD_DIR)/doom-data/doom2.wad
+ifneq ($(wildcard $(DOOM_SRC)/linuxdoom-1.10/doomdef.h),)
+DOOM_ELF := $(BUILD_DIR)/bin/doom
+endif
+ifneq ($(wildcard $(FREEDOOM_WAD)),)
+DOOM_ASSETS := $(FREEDOOM_WAD)
+endif
+BAD_APPLE := $(ROOTFS_DIR)/video/bad\ apple.mp4
+ifneq ($(wildcard $(BAD_APPLE)),)
+VIDEO := $(BUILD_DIR)/bad-apple.pav
+endif
 AUDIO_BACKEND ?= pa
 DATA_IMG  ?= potom-data.img
 USB_DISK  ?=
@@ -21,8 +36,10 @@ KERNEL    := $(BUILD_DIR)/kernel.elf
 ISO       := $(BUILD_DIR)/PotomPridumauOS.iso
 FS_ISO    := $(BUILD_DIR)/PotomPridumauOS-fs.iso
 USB_ISO   := $(BUILD_DIR)/PotomPridumauOS-usb.iso
+GUI_ISO   := $(BUILD_DIR)/PotomPridumauOS-gui.iso
+DESKTOP_ISO := $(BUILD_DIR)/PotomPridumauOS-desktop.iso
 
-.PHONY: all rust run run-audio run-fs run-usb run-usb-host disk clean force-rootfs
+.PHONY: all rust run run-audio run-fs run-usb run-usb-host run-gui run-desktop doom-source doom-data run-doom disk clean force-rootfs
 
 all: $(ISO)
 
@@ -34,20 +51,45 @@ $(USER_ELF): userspace/Cargo.toml userspace/Cargo.lock userspace/build.rs usersp
 		$(CARGO) build --release --locked --manifest-path userspace/Cargo.toml --target-dir $(BUILD_DIR)/userspace
 	cp $(BUILD_DIR)/userspace/$(TARGET)/release/hello $@
 
-$(STD_ELF): userspace/linker.ld userspace/src/abi.rs userspace/src/audio_abi.rs userspace/src/fs_abi.rs userspace/src/heap.rs \
+$(STD_ELF) $(UTILITY_ELFS) &: Makefile userspace/linker.ld $(wildcard userspace/src/*_abi.rs) userspace/src/abi.rs userspace/src/heap.rs \
            $(wildcard userspace/vendor/*/Cargo.toml userspace/vendor/*/src/*.rs userspace/vendor/*/src/*/*.rs) \
-           $(wildcard userspace/std-port/* userspace/std-demo/Cargo.* userspace/std-demo/src/*.rs) | $(BUILD_DIR)
-	python3 userspace/std-port/build.py $@
+           $(wildcard userspace/std-port/* userspace/std-demo/Cargo.* userspace/std-demo/src/*.rs userspace/std-demo/src/bin/*.rs) | $(BUILD_DIR)
+	python3 userspace/std-port/build.py $(STD_ELF) $(UTILITY_ELFS)
 
-$(ROOTFS_IMG): tools/pack-rootfs.py force-rootfs | $(BUILD_DIR)
-	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@
+ifneq ($(VIDEO),)
+$(VIDEO): $(BAD_APPLE) tools/encode-video.py | $(BUILD_DIR)
+	python3 tools/encode-video.py "$<" $@
+endif
+
+$(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(DOOM_ELF) $(DOOM_ASSETS) $(VIDEO) force-rootfs | $(BUILD_DIR)
+	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(DOOM_ELF) \
+		$(if $(VIDEO),--video $(VIDEO)) $(if $(DOOM_ASSETS),--doom-data $(dir $(DOOM_ASSETS)))
+
+$(BUILD_DIR)/bin/doom: tools/build-doom.py userspace/linker.ld userspace/src/abi.rs \
+                      $(wildcard userspace/src/*_abi.rs userspace/doom/* $(DOOM_SRC)/linuxdoom-1.10/*.[ch]) | $(BUILD_DIR)
+	CC="$(CC)" python3 tools/build-doom.py "$(DOOM_SRC)" $@
+
+doom-source: $(DOOM_SRC)/linuxdoom-1.10/doomdef.h
+
+$(DOOM_SRC)/linuxdoom-1.10/doomdef.h: | $(BUILD_DIR)
+	git clone --no-checkout https://github.com/id-Software/DOOM.git "$(DOOM_SRC)"
+	git -C "$(DOOM_SRC)" checkout --detach $(DOOM_REV)
+
+doom-data: $(FREEDOOM_WAD)
+
+$(FREEDOOM_ZIP): | $(BUILD_DIR)
+	curl --fail --location --output "$@.tmp" https://github.com/freedoom/freedoom/releases/download/v0.13.0/freedoom-0.13.0.zip
+	mv "$@.tmp" "$@"
+
+$(FREEDOOM_WAD): $(FREEDOOM_ZIP) tools/extract-doom-data.py
+	python3 tools/extract-doom-data.py "$<" "$(dir $@)"
 
 $(BUILD_DIR)/boot.o: boot.asm $(USER_ELF) $(STD_ELF) $(ROOTFS_IMG) | $(BUILD_DIR)
 	$(AS) $(ASFLAGS) $< -o $@
 
 rust: $(RUST_LIB)
 
-$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml userspace/src/audio_abi.rs userspace/src/fs_abi.rs $(wildcard src/*.rs src/usb/*.rs) \
+$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml $(wildcard userspace/src/*_abi.rs src/*.rs src/usb/*.rs) \
              $(wildcard userspace/vendor/*/Cargo.toml userspace/vendor/*/src/*.rs userspace/vendor/*/src/*/*.rs)
 	$(CARGO) build --release --locked --offline
 
@@ -61,18 +103,23 @@ $(ISO): $(KERNEL) grub.cfg
 	cp grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
 	grub-mkrescue -o $@ $(ISO_DIR)
 
-$(FS_ISO) $(USB_ISO): $(BUILD_DIR)/PotomPridumauOS-%.iso: $(KERNEL) grub.cfg Makefile
+$(FS_ISO): GRUB_ENTRY = fs-shell
+$(USB_ISO): GRUB_ENTRY = usb-shell
+$(GUI_ISO): GRUB_ENTRY = diagnostics>gui
+$(DESKTOP_ISO): GRUB_ENTRY = desktop
+
+$(FS_ISO) $(USB_ISO) $(GUI_ISO) $(DESKTOP_ISO): $(BUILD_DIR)/PotomPridumauOS-%.iso: $(KERNEL) grub.cfg Makefile
 	mkdir -p $(BUILD_DIR)/isodir-$*/boot/grub
 	cp $(KERNEL) $(BUILD_DIR)/isodir-$*/boot/kernel.elf
-	sed 's/^set default=0$$/set default=$*-shell/' grub.cfg > $(BUILD_DIR)/isodir-$*/boot/grub/grub.cfg
+	sed 's/^set default=desktop$$/set default="$(GRUB_ENTRY)"/' grub.cfg > $(BUILD_DIR)/isodir-$*/boot/grub/grub.cfg
 	grub-mkrescue -o $@ $(BUILD_DIR)/isodir-$*
 
-run: $(ISO)
-	qemu-system-x86_64 -smp 4 -cdrom $(ISO) -serial stdio -monitor none
-
-run-audio: $(ISO)
-	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(ISO) -serial stdio -monitor none \
+run: $(ISO) $(DATA_IMG)
+	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(ISO) -boot order=d -serial stdio -monitor none \
+		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" \
 		-audiodev $(AUDIO_BACKEND),id=audio,out.frequency=48000 -device AC97,audiodev=audio
+
+run-audio: run
 
 disk: $(DATA_IMG)
 
@@ -91,6 +138,14 @@ run-usb: $(USB_ISO) $(DATA_IMG)
 
 run-usb-host: $(USB_ISO)
 	python3 tools/run-usb-host.py "$(USB_DISK)" "$(USB_ISO)"
+
+run-gui: $(GUI_ISO)
+	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(GUI_ISO) -serial stdio -monitor none
+
+run-desktop: run
+
+run-doom: doom-source doom-data
+	$(MAKE) run
 
 clean:
 	$(CARGO) clean
