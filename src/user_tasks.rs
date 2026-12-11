@@ -8,7 +8,7 @@ use core::mem::MaybeUninit;
 use crate::debug::{self, Level};
 use crate::process_abi::{MAX_MESSAGE_BYTES, RUN_FAULT, WAIT_PENDING};
 use crate::vm::{self, UserSpace};
-use crate::{ac97, fs, timer, tty};
+use crate::{audio, fs, timer, tty};
 
 pub(crate) const MAX_TASKS: usize = 8;
 const MAILBOX_CAPACITY: usize = 32;
@@ -179,7 +179,7 @@ impl Session {
         task.state = State::Exited(status);
         task.space = None;
         fs::reset_task(slot);
-        ac97::reset_process(pid);
+        audio::reset_process(pid);
         if self.foreground == Some(pid) {
             self.foreground = None;
         }
@@ -289,7 +289,7 @@ pub(crate) fn run(image: Image) -> i64 {
     with_session(|session| {
         for (slot, task) in session.tasks.iter_mut().enumerate() {
             if let Some(task) = task.as_ref() {
-                ac97::reset_process(task.pid);
+                audio::reset_process(task.pid);
             }
             *task = None;
             fs::reset_task(slot);

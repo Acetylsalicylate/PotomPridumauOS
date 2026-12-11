@@ -100,7 +100,7 @@ fn wait_for_dma(mut step: impl FnMut() -> io::Result<usize>) -> io::Result<()> {
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "AC'97 DMA stopped progressing",
+                        "audio device stopped progressing",
                     ));
                 }
                 thread::sleep(Duration::from_millis(5));

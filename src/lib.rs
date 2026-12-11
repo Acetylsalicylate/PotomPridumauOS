@@ -4,6 +4,7 @@
 extern crate alloc;
 
 mod ac97;
+mod audio;
 mod ata;
 #[path = "../userspace/src/audio_abi.rs"]
 mod audio_abi;

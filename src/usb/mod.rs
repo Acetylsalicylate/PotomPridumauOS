@@ -137,11 +137,14 @@ pub(crate) fn poll_input() {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct DriveId {
+struct DeviceId {
     pci: (u8, u8, u8),
     port: usize,
     generation: u64,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct DriveId(DeviceId);
 
 pub(crate) fn storage_devices() -> Result<Vec<DriveId>, block::Error> {
     with_usb(|state| {
@@ -150,11 +153,11 @@ pub(crate) fn storage_devices() -> Result<Vec<DriveId>, block::Error> {
         for controller in &usb.controllers {
             for (port, generation) in controller.storage_ports() {
                 disks.try_reserve(1).map_err(|_| block::Error::Io)?;
-                disks.push(DriveId {
+                disks.push(DriveId(DeviceId {
                     pci: controller.identity(),
                     port,
                     generation,
-                });
+                }));
             }
         }
         Ok(disks)
@@ -166,32 +169,31 @@ impl DriveId {
         self,
         operation: impl FnOnce(&mut xhci::Controller, usize) -> Result<T, xhci::Error>,
     ) -> Result<T, block::Error> {
+        let Self(id) = self;
         with_usb(|state| {
             let usb = state.as_mut().ok_or(block::Error::NoDevice)?;
             let index = usb
                 .controllers
                 .iter()
                 .position(|controller| {
-                    controller.identity() == self.pci
-                        && controller.owns_storage(self.port, self.generation)
+                    controller.identity() == id.pci
+                        && controller.owns_storage(id.port, id.generation)
                 })
                 .ok_or(block::Error::NoDevice)?;
 
             let controller = &mut usb.controllers[index];
-            match operation(controller, self.port) {
+            match operation(controller, id.port) {
                 Ok(result) => Ok(result),
                 Err(xhci::Error::Disconnected) => Err(block::Error::NoDevice),
                 Err(error) => {
                     let stop = match error {
                         xhci::Error::Host | xhci::Error::Timeout("command") => true,
-                        xhci::Error::StorageRecovery => {
-                            controller.retire_storage(self.port).is_err()
-                        }
+                        xhci::Error::StorageRecovery => controller.retire_storage(id.port).is_err(),
                         _ => false,
                     };
                     controller.log(
                         Level::Warn,
-                        format_args!("USB disk port {}: {}", self.port + 1, error),
+                        format_args!("USB disk port {}: {}", id.port + 1, error),
                     );
                     if stop {
                         controller.quarantine();
@@ -200,6 +202,51 @@ impl DriveId {
                 }
             }
         })
+    }
+}
+
+pub(crate) struct AudioOutput(DeviceId);
+
+impl AudioOutput {
+    pub(crate) fn find() -> Option<Self> {
+        with_usb(|state| {
+            let mut first = None;
+            for controller in &state.as_ref()?.controllers {
+                for (port, generation, preferred) in controller.audio_ports() {
+                    let output = Self(DeviceId {
+                        pci: controller.identity(),
+                        port,
+                        generation,
+                    });
+                    if preferred {
+                        return Some(output);
+                    }
+                    if first.is_none() {
+                        first = Some(output);
+                    }
+                }
+            }
+            first
+        })
+    }
+
+    fn access<T>(&self, operation: impl FnOnce(&mut xhci::Controller, usize) -> T) -> Option<T> {
+        let Self(id) = self;
+        with_usb(|state| {
+            let controller = state.as_mut()?.controllers.iter_mut().find(|controller| {
+                controller.identity() == id.pci && controller.owns_audio(id.port, id.generation)
+            })?;
+            Some(operation(controller, id.port))
+        })
+    }
+
+    pub(crate) fn write(&self, rate: u16, bytes: Option<&[u8]>) -> Result<i64, i64> {
+        self.access(|controller, index| controller.audio_write(index, rate, bytes))
+            .unwrap_or(Err(-19))
+    }
+
+    pub(crate) fn stop(&self) {
+        self.access(xhci::Controller::audio_stop);
     }
 }
 

@@ -12,6 +12,8 @@ use crate::vm::{self, PageFlags};
 
 use super::hid;
 
+mod audio;
+
 const PAGE: usize = mem::FRAME_SIZE;
 const MMIO_BASE: u64 = 0xffff_a000_0000_0000;
 const MSIX_BASE: u64 = 0xffff_a100_0000_0000;
@@ -79,7 +81,6 @@ pub(super) enum Error {
     StorageRecovery,
     Speed,
     Descriptor,
-    LegacyDevice,
 }
 
 impl fmt::Display for Error {
@@ -403,6 +404,7 @@ struct Device {
     ep0: Producer,
     storage: Option<StoragePipes>,
     hid: Vec<HidPipe>,
+    audio: Option<audio::Output>,
     retired: bool,
     generation: u64,
 }
@@ -1006,6 +1008,7 @@ impl Controller {
             ep0: Producer::new(),
             storage: None,
             hid: Vec::new(),
+            audio: None,
             retired: false,
             generation: self.next_generation,
         });
@@ -1067,8 +1070,8 @@ impl Controller {
             return Err(Error::Descriptor);
         }
         let version = u16::from_le_bytes([descriptor[2], descriptor[3]]);
-        if version < 0x0200 {
-            return Err(Error::LegacyDevice);
+        if version < 0x0100 {
+            return Err(Error::Descriptor);
         }
         let packet_field = if protocol.major == 3 { 9 } else { packet as u8 };
         if usize::from(descriptor[0]) != DEVICE_DESCRIPTOR_SIZE
@@ -1106,9 +1109,14 @@ impl Controller {
             protocol.major == 2 && protocol.packet_sizes[speed_id as usize] == 8,
             protocol.major == 3,
         )?;
-        self.configure_interfaces(index, configuration[5], storage, hid)?;
         let vendor = u16::from_le_bytes([descriptor[8], descriptor[9]]);
         let product = u16::from_le_bytes([descriptor[10], descriptor[11]]);
+        let audio = if protocol.major == 2 && protocol.packet_sizes[speed_id as usize] == 8 {
+            audio::interface(&descriptors, (vendor, product) == (0x17ef, 0x610c))?
+        } else {
+            None
+        };
+        self.configure_interfaces(index, configuration[5], storage, hid, audio)?;
         self.log(
             Level::Info,
             format_args!(
@@ -1140,11 +1148,37 @@ impl Controller {
     }
 
     fn control(&mut self, index: usize, setup: [u8; 8], output: &mut [u8]) -> Result<usize, Error> {
-        if output.len() > PAGE {
+        self.control_data(index, setup, ControlData::In(output))
+    }
+
+    fn control_data(
+        &mut self,
+        index: usize,
+        setup: [u8; 8],
+        data: ControlData<'_>,
+    ) -> Result<usize, Error> {
+        let size = match &data {
+            ControlData::In(bytes) => bytes.len(),
+            ControlData::Out(bytes) => bytes.len(),
+        };
+        let input = setup[0] & 0x80 != 0;
+        if size > PAGE
+            || size != usize::from(u16::from_le_bytes([setup[6], setup[7]]))
+            || size != 0 && input != matches!(data, ControlData::In(_))
+        {
             return Err(Error::Descriptor);
         }
-        let size = output.len() as u32;
+        let size = size as u32;
         let setup = u64::from_le_bytes(setup);
+        if let ControlData::Out(bytes) = &data {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.buffer.address as *mut u8,
+                    bytes.len(),
+                );
+            }
+        }
         let device = self.caps.ports[index]
             .device
             .as_mut()
@@ -1167,9 +1201,14 @@ impl Controller {
                 EP0_OFFSET,
                 EP0_TRBS,
                 [
-                    Trb::new(2, setup, 8, (3 << 16) | (1 << 6)),
-                    Trb::new(3, self.buffer.physical(), size, (1 << 16) | (1 << 2)),
-                    Trb::new(4, 0, 0, 1 << 5),
+                    Trb::new(2, setup, 8, ((2 + u32::from(input)) << 16) | (1 << 6)),
+                    Trb::new(
+                        3,
+                        self.buffer.physical(),
+                        size,
+                        (u32::from(input) << 16) | (1 << 2),
+                    ),
+                    Trb::new(4, 0, 0, (u32::from(!input) << 16) | (1 << 5)),
                 ],
             );
             (setup_trb, Some(data_trb), status_trb)
@@ -1206,7 +1245,9 @@ impl Controller {
                 (code, _) => return Err(Error::Transfer(code)),
             }
         }
-        if received != 0 {
+        if received != 0
+            && let ControlData::In(output) = data
+        {
             unsafe {
                 ptr::copy_nonoverlapping(
                     self.buffer.address as *const u8,
@@ -1217,6 +1258,11 @@ impl Controller {
         }
         Ok(received as usize)
     }
+}
+
+enum ControlData<'a> {
+    In(&'a mut [u8]),
+    Out(&'a [u8]),
 }
 
 #[derive(Clone, Copy)]
@@ -1323,8 +1369,9 @@ impl Controller {
         configuration: u8,
         storage: Option<super::msc::Layout>,
         hid: Vec<hid::Layout>,
+        audio: Option<audio::Layout>,
     ) -> Result<(), Error> {
-        if storage.is_none() && hid.is_empty() {
+        if storage.is_none() && hid.is_empty() && audio.is_none() {
             return Ok(());
         }
         let device = self.caps.ports[index]
@@ -1347,6 +1394,7 @@ impl Controller {
             device.hid.push(HidPipe::new(layout)?);
         }
 
+        device.audio = audio.map(audio::Output::new).transpose()?;
         let context = self.caps.context_size;
         self.input.clear();
         let mut add = 1u32;
@@ -1363,7 +1411,7 @@ impl Controller {
                 (u32::from(pipe.endpoint.packet) << 16)
                     | (u32::from(pipe.endpoint.burst) << 8)
                     | (ep_type << 3)
-                    | (3 << 1),
+                    | if ep_type == 1 { 0 } else { 3 << 1 },
             );
             self.input.write64(offset + 8, pipe.ring.physical() | 1);
             self.input.write32(
@@ -1378,6 +1426,9 @@ impl Controller {
         }
         for hid in &device.hid {
             configure(&hid.pipe, 7, hid.layout.interval, hid.pipe.endpoint.packet)?;
+        }
+        if let Some(output) = &device.audio {
+            configure(&output.pipe, 1, 3, output.pipe.endpoint.packet)?;
         }
         self.input.write32(4, add);
         for offset in [4, 8] {
@@ -1396,13 +1447,53 @@ impl Controller {
             u32::from(slot) << 24,
         )?;
         self.control(index, [0, 9, configuration, 0, 0, 0, 0, 0], &mut [])?;
+        if let Some(audio) = audio {
+            self.control(
+                index,
+                [1, 11, audio.alternate, 0, audio.interface, 0, 0, 0],
+                &mut [],
+            )?;
+            if audio.set_rate {
+                self.control_data(
+                    index,
+                    [0x22, 1, 0, 1, audio.endpoint.address, 0, 3, 0],
+                    ControlData::Out(&audio::RATE_BYTES),
+                )?;
+            }
+            self.log(
+                Level::Info,
+                format_args!("port {}: USB Audio 48 kHz stereo", index + 1),
+            );
+        }
         let count = self.caps.ports[index].device.as_ref().unwrap().hid.len();
         for hid_index in 0..count {
             let interface = self.caps.ports[index].device.as_ref().unwrap().hid[hid_index]
                 .layout
                 .interface;
             // SET_PROTOCOL(BOOT) gives keyboards and mice fixed report layouts.
-            self.control(index, [0x21, 0x0b, 0, 0, interface, 0, 0, 0], &mut [])?;
+            match self.control(index, [0x21, 0x0b, 0, 0, interface, 0, 0, 0], &mut []) {
+                Ok(_) => {}
+                Err(Error::Transfer(6)) => {
+                    let flags = (u32::from(slot) << 24) | (1 << 16);
+                    self.command(RESET_ENDPOINT, 0, flags)?;
+                    let device = self.caps.ports[index].device.as_ref().unwrap();
+                    let dequeue = (device.memory.physical()
+                        + EP0_OFFSET as u64
+                        + device.ep0.index as u64 * 16)
+                        | u64::from(device.ep0.cycle);
+                    self.command(SET_TR_DEQUEUE, dequeue, flags)?;
+                    self.log(
+                        Level::Warn,
+                        format_args!(
+                            "port {}: HID interface {} rejected boot protocol",
+                            index + 1,
+                            interface
+                        ),
+                    );
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
             let pipe = &mut self.caps.ports[index].device.as_mut().unwrap().hid[hid_index];
             pipe.submit(&self.regs, self.caps.doorbells, slot);
             self.log(
@@ -1425,6 +1516,13 @@ impl Controller {
                 .find(|device| device.slot == event.slot());
             if let Some(device) = device {
                 let dci = (event.control >> 16) & 0x1f;
+                if let Some(audio) = device
+                    .audio
+                    .as_mut()
+                    .filter(|audio| audio.pipe.endpoint.dci() == dci)
+                {
+                    audio.complete(event);
+                }
                 if let Some(hid) = device.hid.iter_mut().find(|hid| {
                     hid.pipe.endpoint.dci() == dci && hid.pending == Some(event.parameter)
                 }) {

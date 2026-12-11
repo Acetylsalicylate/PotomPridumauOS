@@ -7,7 +7,7 @@ use crate::multiboot2::{MultibootInfo, tag_as_str};
 use crate::serial::{self, SerialWriter};
 use crate::user_tasks::{self, FxState, Image, UserFrame};
 use crate::vm::{self, PAGE_SIZE, USER_BASE, USER_END, UserSpace, VirtualMemoryError};
-use crate::{ac97, audio_abi, framebuffer, fs, fs_abi, gui_abi, input, process_abi, tty};
+use crate::{audio, audio_abi, framebuffer, fs, fs_abi, gui_abi, input, process_abi, tty};
 
 const PAGE: u64 = PAGE_SIZE as u64;
 // Userspace decoders keep per-frame scratch space on the stack.
@@ -146,7 +146,7 @@ fn run(space: &UserSpace, entry: u64, argc: usize, argv: u64) -> Result<i64, Vir
     map_stack(space)?;
     // Match SysV function-entry alignment, with a zero return address.
     let status = unsafe { user_enter(entry, USER_END - 8, space.root(), argc, argv) };
-    ac97::reset_process(0);
+    audio::reset_process(0);
     fs::reset_process();
     Ok(status)
 }
@@ -245,7 +245,7 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
             } else {
                 0
             };
-            ac97::syscall(owner, frame.rax, frame.rdi, frame.rsi) as u64
+            audio::syscall(owner, frame.rax, frame.rdi, frame.rsi) as u64
         }
         audio_abi::START..=audio_abi::STOP => (-95i64) as u64,
         process_abi::RUN if !managed => {
