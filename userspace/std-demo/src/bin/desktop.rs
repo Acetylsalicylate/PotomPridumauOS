@@ -19,10 +19,83 @@ const WINDOW_HEIGHT: u16 = HEIGHT * SCALE + TITLE + 2;
 const TERMINAL_WIDTH: u16 = terminal_window::WIDTH + 4;
 const TERMINAL_HEIGHT: u16 = terminal_window::HEIGHT + TITLE + 2;
 
-const SHORTCUTS: [&str; 5] = ["TERMINAL", "COUNTER", "CLOCK", "VIDEO", "DOOM"];
+struct Shortcut {
+    label: &'static str,
+    color: u32,
+    glyph: [u16; 12],
+}
 
-fn shortcut(screen: Rect, index: usize) -> Rect {
-    Rect::new(screen.width - 460 + index as u16 * 90, 5, 86, 32)
+const SHORTCUTS: [Shortcut; 5] = [
+    Shortcut {
+        label: "TERMINAL",
+        color: 0x3c7974,
+        glyph: [
+            0, 0xffe, 0x802, 0xa02, 0x902, 0x882, 0x90e, 0xa02, 0x802, 0xffe, 0, 0,
+        ],
+    },
+    Shortcut {
+        label: "COUNTER",
+        color: 0x496fb4,
+        glyph: [
+            0, 0x420, 0x420, 0x420, 0xffe, 0x420, 0x420, 0xffe, 0x420, 0x420, 0x420, 0,
+        ],
+    },
+    Shortcut {
+        label: "CLOCK",
+        color: 0xa36b36,
+        glyph: [
+            0, 0x1f0, 0x208, 0x444, 0x442, 0x442, 0x47a, 0x402, 0x204, 0x108, 0x0f0, 0,
+        ],
+    },
+    Shortcut {
+        label: "VIDEO",
+        color: 0x8b5e9b,
+        glyph: [
+            0, 0, 0x200, 0x300, 0x380, 0x3c0, 0x3e0, 0x3c0, 0x380, 0x300, 0x200, 0,
+        ],
+    },
+    Shortcut {
+        label: "DOOM",
+        color: 0x9d4947,
+        glyph: [
+            0, 0x1f8, 0x3fc, 0x7fe, 0x672, 0x672, 0x7fe, 0x3fc, 0x1f8, 0x158, 0, 0,
+        ],
+    },
+];
+
+fn shortcut(index: usize) -> Rect {
+    Rect::new(4, BAR + 16 + index as u16 * 92, 96, 82)
+}
+
+fn paint_shortcuts(canvas: &mut Canvas<'_>, hover: Option<usize>) {
+    for (index, item) in SHORTCUTS.iter().enumerate() {
+        let tile = shortcut(index);
+        if hover == Some(index) {
+            canvas.fill(tile, 0x25415b);
+        }
+        let x = tile.x + 24;
+        let y = tile.y + 5;
+        canvas.fill(Rect::new(x + 2, y + 3, 48, 48), 0x101c2b);
+        canvas.fill(Rect::new(x, y, 48, 48), item.color);
+        for (row, bits) in item.glyph.iter().copied().enumerate() {
+            for column in 0..12 {
+                if bits & (0x800 >> column) != 0 {
+                    canvas.fill(
+                        Rect::new(x + 6 + column * 3, y + 6 + row as u16 * 3, 3, 3),
+                        0xf3f8fd,
+                    );
+                }
+            }
+        }
+        let text_width = item.label.len() as u16 * 12;
+        canvas.text(
+            tile.x + (tile.width - text_width) / 2,
+            tile.y + 62,
+            item.label,
+            2,
+            0xe5f3fa,
+        );
+    }
 }
 
 enum Content {
@@ -162,7 +235,7 @@ impl Desktop {
         match index {
             0 => self.open_terminal()?,
             1 | 2 => {
-                let title = SHORTCUTS[index];
+                let title = SHORTCUTS[index].label;
                 if let Some(window) = self.windows.iter().position(|window| window.title == title) {
                     self.focus(window);
                 } else {
@@ -305,8 +378,20 @@ impl Desktop {
         }
     }
 
+    fn shortcut_at(&self, x: u16, y: u16) -> Option<usize> {
+        if self
+            .windows
+            .iter()
+            .any(|window| window.bounds.contains(x, y))
+        {
+            return None;
+        }
+        (0..SHORTCUTS.len()).find(|&index| shortcut(index).contains(x, y))
+    }
+
     fn mouse(&mut self, dx: i32, dy: i32, buttons: u8, wheel: i32) -> io::Result<()> {
         let old_cursor = self.cursor;
+        let old_shortcut = self.shortcut_at(old_cursor.x, old_cursor.y);
         self.cursor.x = shift(old_cursor.x, dx, self.screen.width - 1);
         self.cursor.y = shift(old_cursor.y, dy, self.screen.height - 1);
         if old_cursor != self.cursor {
@@ -316,6 +401,12 @@ impl Desktop {
         let press = left && !self.left;
         self.left = left;
         let (x, y) = (self.cursor.x, self.cursor.y);
+        let hovered = self.shortcut_at(x, y);
+        if old_shortcut != hovered {
+            for index in [old_shortcut, hovered].into_iter().flatten() {
+                self.invalidate(shortcut(index));
+            }
+        }
 
         if let Some(pid) = self.dragging {
             if !left {
@@ -338,10 +429,7 @@ impl Desktop {
             }
             return Ok(());
         }
-        if press
-            && let Some(index) =
-                (0..SHORTCUTS.len()).find(|&index| shortcut(self.screen, index).contains(x, y))
-        {
+        if press && let Some(index) = hovered {
             return self.launch(index);
         }
         if press
@@ -440,11 +528,7 @@ impl Desktop {
         canvas.fill(Rect::new(0, 0, self.screen.width, BAR), 0x1f3348);
         canvas.fill(Rect::new(0, BAR - 2, self.screen.width, 2), 0x438d99);
         canvas.text(20, 14, "POTOMPRIDUMAUOS", 2, 0xffffff);
-        for (index, label) in SHORTCUTS.iter().enumerate() {
-            let button = shortcut(self.screen, index);
-            canvas.fill(button, 0x315672);
-            canvas.text(button.x + 8, button.y + 11, label, 1, 0xe5f3fa);
-        }
+        paint_shortcuts(canvas, self.shortcut_at(self.cursor.x, self.cursor.y));
         canvas.text(
             20,
             self.screen.height - 32,
@@ -480,16 +564,9 @@ fn run() -> io::Result<()> {
             "display too small for the desktop",
         ));
     }
-    let x = (screen.width - layout_width) / 2;
-    let y = BAR + 12;
-    let counter = os::spawn(Path::new("/bin/desktop-counter"), &[] as &[&str])?;
-    let clock = os::spawn(Path::new("/bin/desktop-clock"), &[] as &[&str])?;
     let mut desktop = Desktop {
         screen,
-        windows: vec![
-            Window::new(counter, "COUNTER", x, y),
-            Window::new(clock, "CLOCK", x + WINDOW_WIDTH + 32, y),
-        ],
+        windows: Vec::new(),
         cursor: Rect::new(screen.width / 2, screen.height / 2, 11, 16),
         damage: Some(screen),
         left: false,
@@ -498,10 +575,9 @@ fn run() -> io::Result<()> {
         key_owner: [None; 512],
         status: "",
     };
-    desktop.open_terminal()?;
     let mut packet = [0; ipc::MAX_MESSAGE_BYTES];
     let mut pixels = Vec::with_capacity(gui::MAX_BLIT_PIXELS);
-    println!("desktop: ready, counter PID {counter}, clock PID {clock}");
+    println!("desktop: ready");
     loop {
         for _ in 0..32 {
             let Some((sender, length)) = ipc::try_receive(&mut packet)? else {

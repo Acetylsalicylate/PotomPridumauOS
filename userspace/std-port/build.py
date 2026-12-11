@@ -198,7 +198,8 @@ def main():
     shutil.copyfile(binaries / "std-demo", output)
     for path in map(Path, sys.argv[2:]):
         path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(binaries / path.name, path)
+        name = "file-tools" if path.name in {"tail", "grep", "sort", "uniq", "stat"} else path.name
+        shutil.copyfile(binaries / name, path)
 
 
 if __name__ == "__main__":

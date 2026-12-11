@@ -128,6 +128,9 @@ fn command(words: &[String], player: &mut Player) -> io::Result<bool> {
             println!("touch FILE    write FILE TEXT append FILE TEXT");
             println!("truncate FILE LENGTH          sync       exit");
             println!("echo [-n] [TEXT ...]   wc [-lwc] FILE ...");
+            println!("head [-n COUNT] FILE ...   tail [-n COUNT] FILE");
+            println!("grep [-n] PATTERN FILE     stat PATH ...");
+            println!("sort FILE     uniq FILE     kilo FILE");
             println!("play [MP3/WAV]    stop");
         }
         ["play"] => player.play("/music/snp1.mp3")?,
