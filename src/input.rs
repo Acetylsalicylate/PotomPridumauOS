@@ -73,8 +73,8 @@ impl Input {
 
 struct InputCell(UnsafeCell<Input>);
 
-// The BSP owns the legacy PIC. Calls occur before STI or in interrupt gates,
-// and no call holds the reference across a call into the keyboard handler.
+// The BSP owns input. Callers run before STI, in interrupt gates, or with
+// local IRQs masked while delivering USB reports.
 unsafe impl Sync for InputCell {}
 
 static INPUT: InputCell = InputCell(UnsafeCell::new(Input {
@@ -209,6 +209,20 @@ pub(crate) fn key(scancode: u8, extended: bool, text: Option<u8>) -> bool {
         }
         input.enabled
     })
+}
+
+pub(crate) fn usb_pointer(buttons: u8, x: i32, y: i32) {
+    with_input(|input| {
+        if input.enabled {
+            input.push(Event {
+                kind: POINTER,
+                code: u32::from(buttons),
+                value: 0,
+                x,
+                y,
+            });
+        }
+    });
 }
 
 fn controller_irq(irq: u8) {

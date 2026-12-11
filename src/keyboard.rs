@@ -129,6 +129,10 @@ pub(crate) fn scancode(scancode: u8) {
         EXTENDED_SCANCODE = false;
         extended
     };
+    self::key(scancode, extended);
+}
+
+pub(crate) fn key(scancode: u8, extended: bool) {
     let pressed = scancode & 0x80 == 0;
     let key = scancode & 0x7f;
     unsafe {

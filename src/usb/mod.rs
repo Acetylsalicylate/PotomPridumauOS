@@ -7,6 +7,7 @@ use crate::debug::{self, Level};
 use crate::pci;
 use crate::timer;
 
+mod hid;
 mod msc;
 mod xhci;
 
@@ -117,6 +118,20 @@ pub(crate) fn poll() {
     with_usb(|state| {
         if let Some(usb) = state {
             usb.poll();
+        }
+    });
+}
+
+// A directly launched GUI can poll reports from its syscall. Enumeration and
+// DMA allocation remain in the kernel address space.
+pub(crate) fn poll_input() {
+    with_usb(|state| {
+        if let Some(usb) = state {
+            for controller in &mut usb.controllers {
+                if controller.poll_reports().is_err() {
+                    controller.quarantine();
+                }
+            }
         }
     });
 }

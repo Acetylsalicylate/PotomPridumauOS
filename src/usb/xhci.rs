@@ -10,6 +10,8 @@ use crate::smp;
 use crate::timer;
 use crate::vm::{self, PageFlags};
 
+use super::hid;
+
 const PAGE: usize = mem::FRAME_SIZE;
 const MMIO_BASE: u64 = 0xffff_a000_0000_0000;
 const MSIX_BASE: u64 = 0xffff_a100_0000_0000;
@@ -94,6 +96,13 @@ impl fmt::Display for Error {
 
 fn deadline(milliseconds: u64) -> u64 {
     timer::ticks() + (milliseconds * u64::from(timer::DEFAULT_FREQUENCY_HZ)).div_ceil(1000) + 1
+}
+
+fn delay(milliseconds: u64) {
+    let end = deadline(milliseconds);
+    while timer::ticks() < end {
+        timer::wait_for_io_interrupt();
+    }
 }
 
 fn wait(
@@ -393,6 +402,7 @@ struct Device {
     memory: Dma,
     ep0: Producer,
     storage: Option<StoragePipes>,
+    hid: Vec<HidPipe>,
     retired: bool,
     generation: u64,
 }
@@ -708,7 +718,7 @@ impl Controller {
 
     pub(super) fn needs_service(&self, signaled: bool, polling: bool) -> bool {
         if self.has_msix() {
-            signaled || self.ports_changed || self.failed
+            signaled || polling || self.ports_changed || self.failed
         } else {
             polling
         }
@@ -728,6 +738,14 @@ impl Controller {
     }
 
     pub(super) fn shutdown(mut self) {
+        for device in self
+            .caps
+            .ports
+            .iter_mut()
+            .filter_map(|port| port.device.as_mut())
+        {
+            device.release_input();
+        }
         let op = self.caps.operational;
         self.regs.write(op, 0);
         drop(self.msix.take());
@@ -808,7 +826,7 @@ impl Controller {
             if let Some(event) = self.event()? {
                 // A port event consumed while waiting for a completion may
                 // need another scan even if no further MSI-X message arrives.
-                self.ports_changed |= event.kind() == PORT_EVENT;
+                self.route_event(event);
                 if matches(event) {
                     self.finish_events();
                     return Ok(event);
@@ -862,13 +880,13 @@ impl Controller {
 
     fn reset_port(&self, index: usize, protocol: Protocol) -> Result<u16, Error> {
         if protocol.major == 2 {
-            timer::wait_until_ticks(deadline(100));
+            delay(100);
             let status = self.port_status(index);
             if status & CONNECTED == 0 || status & CONNECT_CHANGE != 0 {
                 return Err(Error::Disconnected);
             }
             self.reset_and_wait(index, PORT_RESET, RESET_CHANGE)?;
-            timer::wait_until_ticks(deadline(10));
+            delay(10);
         } else if self.port_status(index) & PORT_ENABLED == 0 {
             self.reset_and_wait(index, WARM_RESET, WARM_RESET_CHANGE)?;
         }
@@ -899,13 +917,7 @@ impl Controller {
         if self.failed {
             return Err(Error::Host);
         }
-        // Drain root-port events. PORTSC is authoritative, including on boot.
-        for _ in 0..EVENT_TRBS {
-            if self.event()?.is_none() {
-                break;
-            }
-        }
-        self.finish_events();
+        self.drain_events()?;
         self.ports_changed = false;
         for index in 0..self.caps.ports.len() {
             let Some(protocol) = self.caps.ports[index].protocol else {
@@ -916,7 +928,11 @@ impl Controller {
                 .as_ref()
                 .is_some_and(|device| device.retired)
             {
-                self.caps.ports[index].device = None;
+                self.caps.ports[index]
+                    .device
+                    .take()
+                    .unwrap()
+                    .release_input();
             }
             let status = self.port_status(index);
             let changes = status & PORT_CHANGE_BITS;
@@ -947,6 +963,7 @@ impl Controller {
                 }
             }
         }
+        self.service_hid();
         Ok(())
     }
 
@@ -964,7 +981,11 @@ impl Controller {
     fn remove_device(&mut self, index: usize) -> Result<(), Error> {
         if let Some(device) = &self.caps.ports[index].device {
             self.release_slot(device.slot)?;
-            self.caps.ports[index].device = None;
+            self.caps.ports[index]
+                .device
+                .take()
+                .unwrap()
+                .release_input();
         }
         Ok(())
     }
@@ -984,6 +1005,7 @@ impl Controller {
             memory,
             ep0: Producer::new(),
             storage: None,
+            hid: Vec::new(),
             retired: false,
             generation: self.next_generation,
         });
@@ -1018,7 +1040,7 @@ impl Controller {
             // Keep the DMA context until shutdown if command execution is unknown.
             Err(error) => return Err(error),
         }
-        timer::wait_until_ticks(deadline(2));
+        delay(2);
 
         if protocol.major == 2 && packet == 8 {
             let mut initial = [0; 8];
@@ -1078,9 +1100,13 @@ impl Controller {
         {
             return Err(Error::Descriptor);
         }
-        if let Some(layout) = super::msc::find_interface(&descriptors, protocol.major)? {
-            self.configure_storage(index, configuration[5], layout)?;
-        }
+        let storage = super::msc::find_interface(&descriptors, protocol.major)?;
+        let hid = hid::interfaces(
+            &descriptors,
+            protocol.major == 2 && protocol.packet_sizes[speed_id as usize] == 8,
+            protocol.major == 3,
+        )?;
+        self.configure_interfaces(index, configuration[5], storage, hid)?;
         let vendor = u16::from_le_bytes([descriptor[8], descriptor[9]]);
         let product = u16::from_le_bytes([descriptor[10], descriptor[11]]);
         self.log(
@@ -1222,6 +1248,53 @@ impl Pipe {
     }
 }
 
+struct HidPipe {
+    layout: hid::Layout,
+    pipe: Pipe,
+    buffer: Dma,
+    pending: Option<u64>,
+    completed: Option<Trb>,
+    report: hid::Report,
+}
+
+impl HidPipe {
+    fn new(layout: hid::Layout) -> Result<Self, Error> {
+        Ok(Self {
+            pipe: Pipe::new(layout.endpoint)?,
+            buffer: Dma::new(0)?,
+            pending: None,
+            completed: None,
+            report: hid::Report::new(layout.kind),
+            layout,
+        })
+    }
+
+    fn submit(&mut self, regs: &Registers, doorbells: usize, slot: u8) {
+        let [address] = self.pipe.producer.submit(
+            &self.pipe.ring,
+            0,
+            PAGE / 16,
+            [Trb::new(
+                1,
+                self.buffer.physical(),
+                u32::from(self.pipe.endpoint.packet),
+                (1 << 5) | (1 << 2),
+            )],
+        );
+        self.pending = Some(address);
+        fence(Ordering::Release);
+        regs.write(doorbells + 4 * usize::from(slot), self.pipe.endpoint.dci());
+    }
+}
+
+impl Device {
+    fn release_input(&mut self) {
+        for hid in &mut self.hid {
+            hid.report.release();
+        }
+    }
+}
+
 struct StoragePipes {
     interface: u8,
     input: Pipe,
@@ -1244,38 +1317,47 @@ pub(super) enum BulkData<'a> {
 }
 
 impl Controller {
-    fn configure_storage(
+    fn configure_interfaces(
         &mut self,
         index: usize,
         configuration: u8,
-        layout: super::msc::Layout,
+        storage: Option<super::msc::Layout>,
+        hid: Vec<hid::Layout>,
     ) -> Result<(), Error> {
-        let pipes = StoragePipes {
-            interface: layout.interface,
-            input: Pipe::new(layout.input)?,
-            output: Pipe::new(layout.output)?,
-        };
+        if storage.is_none() && hid.is_empty() {
+            return Ok(());
+        }
         let device = self.caps.ports[index]
             .device
             .as_mut()
             .ok_or(Error::Disconnected)?;
         let slot = device.slot;
-        let context = self.caps.context_size;
-        let input_dci = layout.input.dci();
-        let output_dci = layout.output.dci();
-        self.input.clear();
-        self.input
-            .write32(4, 1 | (1 << input_dci) | (1 << output_dci));
-        for offset in [0, 4, 8] {
-            self.input
-                .write32(context + offset, device.memory.read32(offset));
+        if let Some(layout) = storage {
+            device.storage = Some(StoragePipes {
+                interface: layout.interface,
+                input: Pipe::new(layout.input)?,
+                output: Pipe::new(layout.output)?,
+            });
         }
-        self.input.write32(
-            context,
-            (device.memory.read32(0) & 0x07ff_ffff) | (input_dci.max(output_dci) << 27),
-        );
-        for (pipe, ep_type) in [(&pipes.input, 6), (&pipes.output, 2)] {
-            let offset = (pipe.endpoint.dci() as usize + 1) * context;
+        device
+            .hid
+            .try_reserve_exact(hid.len())
+            .map_err(|_| Error::Allocation)?;
+        for layout in hid {
+            device.hid.push(HidPipe::new(layout)?);
+        }
+
+        let context = self.caps.context_size;
+        self.input.clear();
+        let mut add = 1u32;
+        let mut configure = |pipe: &Pipe, ep_type: u32, interval: u8, payload: u16| {
+            let dci = pipe.endpoint.dci();
+            if add & (1 << dci) != 0 {
+                return Err(Error::Descriptor);
+            }
+            add |= 1 << dci;
+            let offset = (dci as usize + 1) * context;
+            self.input.write32(offset, u32::from(interval) << 16);
             self.input.write32(
                 offset + 4,
                 (u32::from(pipe.endpoint.packet) << 16)
@@ -1284,18 +1366,135 @@ impl Controller {
                     | (3 << 1),
             );
             self.input.write64(offset + 8, pipe.ring.physical() | 1);
-            self.input
-                .write32(offset + 16, u32::from(pipe.endpoint.packet));
+            self.input.write32(
+                offset + 16,
+                (u32::from(payload) << 16) | u32::from(pipe.endpoint.packet),
+            );
+            Ok(())
+        };
+        if let Some(pipes) = &device.storage {
+            configure(&pipes.input, 6, 0, 0)?;
+            configure(&pipes.output, 2, 0, 0)?;
         }
-        // Keep the rings alive if the command times out before reporting a result.
-        device.storage = Some(pipes);
+        for hid in &device.hid {
+            configure(&hid.pipe, 7, hid.layout.interval, hid.pipe.endpoint.packet)?;
+        }
+        self.input.write32(4, add);
+        for offset in [4, 8] {
+            self.input
+                .write32(context + offset, device.memory.read32(offset));
+        }
+        let last_dci = 31 - add.leading_zeros();
+        self.input.write32(
+            context,
+            (device.memory.read32(0) & 0x07ff_ffff) | (last_dci << 27),
+        );
+        // The device owns all rings before DMA can begin, including on timeout.
         self.command(
             CONFIGURE_ENDPOINT,
             self.input.physical(),
             u32::from(slot) << 24,
         )?;
         self.control(index, [0, 9, configuration, 0, 0, 0, 0, 0], &mut [])?;
+        let count = self.caps.ports[index].device.as_ref().unwrap().hid.len();
+        for hid_index in 0..count {
+            let interface = self.caps.ports[index].device.as_ref().unwrap().hid[hid_index]
+                .layout
+                .interface;
+            // SET_PROTOCOL(BOOT) gives keyboards and mice fixed report layouts.
+            self.control(index, [0x21, 0x0b, 0, 0, interface, 0, 0, 0], &mut [])?;
+            let pipe = &mut self.caps.ports[index].device.as_mut().unwrap().hid[hid_index];
+            pipe.submit(&self.regs, self.caps.doorbells, slot);
+            self.log(
+                Level::Info,
+                format_args!("port {}: HID boot interface {}", index + 1, interface),
+            );
+        }
         Ok(())
+    }
+
+    fn route_event(&mut self, event: Trb) {
+        if event.kind() == PORT_EVENT {
+            self.ports_changed = true;
+        } else if event.kind() == TRANSFER_EVENT {
+            let device = self
+                .caps
+                .ports
+                .iter_mut()
+                .filter_map(|port| port.device.as_mut())
+                .find(|device| device.slot == event.slot());
+            if let Some(device) = device {
+                let dci = (event.control >> 16) & 0x1f;
+                if let Some(hid) = device.hid.iter_mut().find(|hid| {
+                    hid.pipe.endpoint.dci() == dci && hid.pending == Some(event.parameter)
+                }) {
+                    hid.pending = None;
+                    hid.completed = Some(event);
+                }
+            }
+        }
+    }
+
+    fn drain_events(&mut self) -> Result<(), Error> {
+        for _ in 0..EVENT_TRBS {
+            let Some(event) = self.event()? else { break };
+            self.route_event(event);
+        }
+        self.finish_events();
+        Ok(())
+    }
+
+    pub(super) fn poll_reports(&mut self) -> Result<(), Error> {
+        if self.failed
+            || !self.caps.ports.iter().any(|port| {
+                port.device
+                    .as_ref()
+                    .is_some_and(|device| !device.hid.is_empty())
+            })
+        {
+            return Ok(());
+        }
+        self.drain_events()?;
+        self.service_hid();
+        Ok(())
+    }
+
+    fn service_hid(&mut self) {
+        for port in &mut self.caps.ports {
+            let Some(device) = port.device.as_mut().filter(|device| !device.retired) else {
+                continue;
+            };
+            for hid in &mut device.hid {
+                let Some(event) = hid.completed.take() else {
+                    continue;
+                };
+                let requested = usize::from(hid.pipe.endpoint.packet);
+                let residual = (event.status & 0x00ff_ffff) as usize;
+                if matches!(event.completion(), SUCCESS | SHORT_PACKET) && residual <= requested {
+                    let length = (requested - residual).min(8);
+                    let mut bytes = [0; 8];
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            hid.buffer.address as *const u8,
+                            bytes.as_mut_ptr(),
+                            length,
+                        );
+                    }
+                    hid.report.update(&bytes[..length]);
+                    hid.submit(&self.regs, self.caps.doorbells, device.slot);
+                } else {
+                    hid.report.release();
+                    debug::log(
+                        Level::Warn,
+                        format_args!(
+                            "USB HID interface {}: transfer completion {}",
+                            hid.layout.interface,
+                            event.completion()
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     pub(super) fn storage_ports(&self) -> impl Iterator<Item = (usize, u64)> + '_ {

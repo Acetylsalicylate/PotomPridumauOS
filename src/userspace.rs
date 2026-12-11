@@ -73,6 +73,13 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
         }
     }
     let free_frames = crate::mem::free_frame_count().expect("count free frames");
+    let check_example_frames = || {
+        assert_eq!(
+            crate::mem::free_frame_count(),
+            Ok(free_frames),
+            "userspace frame cleanup"
+        );
+    };
     let builtin =
         unsafe { linked_bytes(&raw const builtin_user_start, &raw const builtin_user_end) };
     let builtin_status = (|| {
@@ -91,6 +98,9 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
         .skip(1);
     let desktop = arguments.clone().any(|word| word == "--desktop");
     if desktop && framebuffer::available() {
+        // The desktop services hotplug, so kernel DMA allocations can change
+        // during the session independently of userspace frame ownership.
+        check_example_frames();
         const PATH: &str = "/bin/desktop";
         match fs::executable(PATH.as_bytes()) {
             Ok(elf) => {
@@ -102,7 +112,9 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
                 format_args!("{PATH} could not be opened ({error})"),
             ),
         }
-    } else if arguments.clone().any(|word| word == "--gui") {
+        return;
+    }
+    if arguments.clone().any(|word| word == "--gui") {
         const PATH: &str = "/bin/gui-demo";
         match fs::executable(PATH.as_bytes()) {
             Ok(elf) => run_elf("GUI", elf, PATH, core::iter::empty()),
@@ -123,11 +135,7 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
             run_elf("std ELF", std_elf, "std-demo", arguments);
         }
     }
-    assert_eq!(
-        crate::mem::free_frame_count(),
-        Ok(free_frames),
-        "userspace frame cleanup"
-    );
+    check_example_frames();
 }
 
 unsafe fn linked_bytes(start: *const u8, end: *const u8) -> &'static [u8] {
@@ -250,6 +258,9 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
             framebuffer::blit(frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64
         }
         gui_abi::INPUT_POLL if user_tasks::display_owner() => {
+            if !managed {
+                crate::usb::poll_input();
+            }
             input::poll(frame.rdi, frame.rsi) as u64
         }
         gui_abi::DISPLAY_BLIT | gui_abi::INPUT_POLL => (-13i64) as u64,

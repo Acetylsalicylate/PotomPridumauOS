@@ -248,6 +248,7 @@ pub(crate) fn run(image: Image) -> i64 {
     });
     let mut next = 0;
     let status = loop {
+        crate::usb::poll();
         let step = with_session(|session| {
             if let State::Exited(status) = session.tasks[0].as_ref().unwrap().state {
                 return Err(status);
