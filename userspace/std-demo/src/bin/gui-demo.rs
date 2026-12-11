@@ -1,10 +1,13 @@
 #![feature(potompridumau_gui, potompridumau_process)]
 
+use potom_gui_toolkit::widgets::{
+    Button, Checkbox, Column, Event as WidgetEvent, ProgressBar, TextField, Widget,
+};
 use std::io;
 use std::os::potompridumau::gui::{self, Event};
 use std::process::ExitCode;
 use std::time::Duration;
-use std_demo::graphics::{Canvas, Rect, pointer, present};
+use std_demo::graphics::{Canvas, Rect, pointer, present, shift};
 
 const BACKGROUND: u32 = 0x121c29;
 const PANEL: u32 = 0xeff3f1;
@@ -23,7 +26,12 @@ fn main() -> ExitCode {
 
 fn run() -> io::Result<()> {
     let display = gui::display()?;
-    let screen = Rect::new(0, 0, display.width as i32, display.height as i32);
+    let screen = Rect::new(
+        0,
+        0,
+        u16::try_from(display.width).map_err(|_| io::Error::from_raw_os_error(22))?,
+        u16::try_from(display.height).map_err(|_| io::Error::from_raw_os_error(22))?,
+    );
     if screen.width < 440 || screen.height < 300 {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -36,11 +44,27 @@ fn run() -> io::Result<()> {
         432,
         256,
     );
+    let mut column = Column::new(Rect::new(panel.x + 220, panel.y + 90, 184, 114), 8);
+    let editor = TextField::new(column.row(22).unwrap(), 64);
+    let accents = Checkbox {
+        button: Button {
+            bounds: column.row(22).unwrap(),
+            label: "ЦВЕТНАЯ ШКАЛА",
+            focused: false,
+            color: 0x315672,
+            activation: Default::default(),
+        },
+        checked: true,
+    };
+    let meter = column.row(8).unwrap();
     let mut scene = Scene {
         panel,
         cursor: Rect::new(screen.width / 2, screen.height / 2, 11, 16),
         count: 0,
         source: "",
+        editor,
+        accents,
+        meter,
     };
     let mut pixels = Vec::new();
     present(&mut pixels, screen, screen, BACKGROUND, |canvas| {
@@ -65,6 +89,17 @@ fn run() -> io::Result<()> {
                 ..
             } => return present(&mut pixels, screen, screen, BACKGROUND, |_| {}),
             Event::Key {
+                scan_code,
+                pressed,
+                text,
+            } if scene.editor.focused => {
+                changed = scene.editor.event(WidgetEvent::Key {
+                    code: scan_code,
+                    pressed,
+                    text,
+                });
+            }
+            Event::Key {
                 scan_code: code @ (0x1c | 0x39),
                 pressed,
                 ..
@@ -82,8 +117,16 @@ fn run() -> io::Result<()> {
                 buttons,
                 wheel,
             } => {
-                scene.cursor.x = (scene.cursor.x + dx).clamp(0, screen.width - 1);
-                scene.cursor.y = (scene.cursor.y + dy).clamp(0, screen.height - 1);
+                scene.cursor.x = shift(scene.cursor.x, dx, screen.width - 1);
+                scene.cursor.y = shift(scene.cursor.y, dy, screen.height - 1);
+                let event = WidgetEvent::Pointer {
+                    x: scene.cursor.x,
+                    y: scene.cursor.y,
+                    buttons,
+                    wheel: wheel.clamp(-128, 127) as i8,
+                };
+                changed |= scene.editor.event(event);
+                changed |= scene.accents.event(event);
                 if buttons & 1 != 0 && !left_button && scene.hovering() {
                     scene.add("MOUSE");
                     changed = true;
@@ -116,6 +159,9 @@ struct Scene {
     cursor: Rect,
     count: u64,
     source: &'static str,
+    editor: TextField,
+    accents: Checkbox<'static>,
+    meter: Rect,
 }
 
 impl Scene {
@@ -152,7 +198,21 @@ impl Scene {
                 if self.hovering() { 0x11654d } else { 0x174838 },
             );
             canvas.text(x + 52, y + 167, "ADD ONE", 2, 0xffffff);
-            canvas.text(x + 190, y + 167, self.source, 2, MUTED);
+            canvas.text(x + 220, y + 76, "ТЕКСТ UTF-8", 1, MUTED);
+            self.editor.paint(canvas);
+            self.accents.paint(canvas);
+            ProgressBar {
+                bounds: self.meter,
+                value: self.count.min(10) as u16,
+                maximum: 10,
+                accent: if self.accents.checked {
+                    0x37b88e
+                } else {
+                    0xc0d0ca
+                },
+            }
+            .paint(canvas);
+            canvas.text(x + 220, y + 185, self.source, 1, MUTED);
             canvas.fill(Rect::new(x + 24, y + 212, width - 48, 1), 0xc0d0ca);
             canvas.text(x + 24, y + 226, "SPACE TO ADD    ESC TO CLOSE", 2, MUTED);
         }

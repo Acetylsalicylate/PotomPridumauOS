@@ -54,7 +54,12 @@ fn read_line(input: &mut impl Read, line: &mut Vec<u8>) -> io::Result<Option<boo
             0x08 | 0x7f => {
                 if let Some(last) = line.pop() {
                     if last & 0xc0 == 0x80 {
-                        while line.pop().is_some_and(|part| part & 0xc0 == 0x80) {}
+                        while line.last().is_some_and(|part| part & 0xc0 == 0x80) {
+                            line.pop();
+                        }
+                        if line.last().is_some_and(|part| part & 0xc0 == 0xc0) {
+                            line.pop();
+                        }
                     }
                     output.write_all(b"\x08 \x08")?;
                     output.flush()?;

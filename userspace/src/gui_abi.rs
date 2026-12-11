@@ -4,6 +4,9 @@ pub const DISPLAY_INFO: u64 = 31;
 pub const DISPLAY_BLIT: u64 = 32;
 // INPUT_POLL takes an Event pointer and size, returning 0 if the queue is empty.
 pub const INPUT_POLL: u64 = 33;
+// A client allocates shared pages; its compositor looks up the read-only alias.
+pub const SHARED_CREATE: u64 = 45;
+pub const SHARED_LOOKUP: u64 = 46;
 pub const MAX_BLIT_PIXELS: usize = 32 * 1024;
 
 pub const KEY: u32 = 1;
@@ -18,7 +21,7 @@ pub struct Event {
     pub code: u32,
     // Pressed state for KEY, wheel steps for POINTER.
     pub value: i32,
-    // Translated ASCII or 0 for KEY, X delta for POINTER.
+    // Unicode scalar value or 0 for KEY, X delta for POINTER.
     pub x: i32,
     pub y: i32,
 }

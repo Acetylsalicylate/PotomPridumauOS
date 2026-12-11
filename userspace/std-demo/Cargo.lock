@@ -14,8 +14,13 @@ name = "nanomp3-core"
 version = "0.2.0"
 
 [[package]]
+name = "potom-gui-toolkit"
+version = "0.1.0"
+
+[[package]]
 name = "std-demo"
 version = "0.1.0"
 dependencies = [
  "nanomp3",
+ "potom-gui-toolkit",
 ]

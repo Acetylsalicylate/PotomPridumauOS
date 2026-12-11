@@ -137,7 +137,17 @@ pub(crate) struct Image {
     pub argv: u64,
 }
 
+struct SharedRegion {
+    bytes: usize,
+    _pages: vm::SharedPages,
+}
+
+fn shared_address(slot: usize) -> u64 {
+    vm::SHARED_BASE + slot as u64 * vm::SHARED_STRIDE as u64
+}
+
 struct Session {
+    shared: [Option<SharedRegion>; MAX_TASKS],
     tasks: [Option<Task>; MAX_TASKS],
     current: Option<usize>,
     next_pid: u32,
@@ -230,6 +240,7 @@ struct SessionCell(UnsafeCell<Session>);
 unsafe impl Sync for SessionCell {}
 
 static SESSION: SessionCell = SessionCell(UnsafeCell::new(Session {
+    shared: [const { None }; MAX_TASKS],
     tasks: [const { None }; MAX_TASKS],
     current: None,
     next_pid: 1,
@@ -294,6 +305,7 @@ pub(crate) fn run(image: Image) -> i64 {
             *task = None;
             fs::reset_task(slot);
         }
+        session.shared = [const { None }; MAX_TASKS];
         session.foreground = None;
     });
     tty::close();
@@ -433,6 +445,15 @@ pub(crate) fn wait(frame: &mut UserFrame, fpu: &FxState) -> i64 {
             return -10;
         }
         if let State::Exited(status) = task.state {
+            if let Some(region) = session.shared[slot].take() {
+                session.tasks[0]
+                    .as_ref()
+                    .unwrap()
+                    .space
+                    .as_ref()
+                    .unwrap()
+                    .unmap_shared(shared_address(slot), region.bytes.div_ceil(vm::PAGE_SIZE));
+            }
             session.tasks[slot] = None;
             return if status == i64::MIN {
                 RUN_FAULT as i64
@@ -515,4 +536,66 @@ pub(crate) fn receive(frame: &mut UserFrame, fpu: &FxState) -> i64 {
         suspend(frame, fpu, State::Receive);
     }
     result
+}
+
+// The client owns writes. Its compositor gets a read-only alias that remains
+// mapped until the compositor reaps the client, even if the client exits.
+pub(crate) fn shared_create(bytes: u64) -> i64 {
+    if bytes == 0 || bytes > vm::SHARED_STRIDE as u64 {
+        return -22;
+    }
+    let bytes = bytes as usize;
+    with_session(|session| {
+        let slot = session.current.unwrap();
+        let compositor = session.tasks[0].as_ref().unwrap();
+        let task = session.tasks[slot].as_ref().unwrap();
+        if task.parent != Some(compositor.pid) || session.foreground == Some(task.pid) {
+            return -13;
+        }
+        if let Some(region) = &session.shared[slot] {
+            return if region.bytes == bytes {
+                shared_address(slot) as i64
+            } else {
+                -16
+            };
+        }
+        let Some(reader) = &compositor.space else {
+            return -3;
+        };
+        let writer = task.space.as_ref().unwrap();
+        let address = shared_address(slot);
+        let Ok(pages) = vm::SharedPages::new(bytes) else {
+            return -12;
+        };
+        if writer.map_shared(address, &pages, true).is_err() {
+            return -12;
+        }
+        if reader.map_shared(address, &pages, false).is_err() {
+            writer.unmap_shared(address, bytes.div_ceil(vm::PAGE_SIZE));
+            return -12;
+        }
+        session.shared[slot] = Some(SharedRegion {
+            bytes,
+            _pages: pages,
+        });
+        address as i64
+    })
+}
+
+pub(crate) fn shared_lookup(pid: u64, bytes: u64) -> i64 {
+    let Ok(pid) = u32::try_from(pid) else {
+        return -3;
+    };
+    with_session(|session| {
+        if session.current != Some(0) {
+            return -13;
+        }
+        let Some(slot) = session.index(pid) else {
+            return -3;
+        };
+        match &session.shared[slot] {
+            Some(region) if region.bytes as u64 == bytes => shared_address(slot) as i64,
+            _ => -22,
+        }
+    })
 }

@@ -13,6 +13,7 @@ ISO_DIR   := $(BUILD_DIR)/isodir
 USER_ELF  := $(BUILD_DIR)/hello.elf
 STD_ELF   := $(BUILD_DIR)/std-demo.elf
 UTILITY_ELFS := $(addprefix $(BUILD_DIR)/bin/,echo pwd wc gui-demo desktop desktop-counter desktop-clock std-demo bad-apple)
+C_APP_ELFS := $(addprefix $(BUILD_DIR)/bin/,head kilo)
 ROOTFS_DIR ?= rootfs
 DOOM_SRC ?= $(BUILD_DIR)/id-doom
 DOOM_REV := a77dfb96cb91780ca334d0d4cfd86957558007e0
@@ -53,7 +54,7 @@ $(USER_ELF): userspace/Cargo.toml userspace/Cargo.lock userspace/build.rs usersp
 
 $(STD_ELF) $(UTILITY_ELFS) &: Makefile userspace/linker.ld $(wildcard userspace/src/*_abi.rs) userspace/src/abi.rs userspace/src/heap.rs \
            $(wildcard userspace/vendor/*/Cargo.toml userspace/vendor/*/src/*.rs userspace/vendor/*/src/*/*.rs) \
-           $(wildcard userspace/std-port/* userspace/std-demo/Cargo.* userspace/std-demo/src/*.rs userspace/std-demo/src/bin/*.rs) | $(BUILD_DIR)
+           $(wildcard userspace/std-port/* userspace/gui-toolkit/Cargo.toml userspace/gui-toolkit/src/*.rs userspace/std-demo/Cargo.* userspace/std-demo/src/*.rs userspace/std-demo/src/bin/*.rs) | $(BUILD_DIR)
 	python3 userspace/std-port/build.py $(STD_ELF) $(UTILITY_ELFS)
 
 ifneq ($(VIDEO),)
@@ -61,11 +62,16 @@ $(VIDEO): $(BAD_APPLE) tools/encode-video.py | $(BUILD_DIR)
 	python3 tools/encode-video.py "$<" $@
 endif
 
-$(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(DOOM_ELF) $(DOOM_ASSETS) $(VIDEO) force-rootfs | $(BUILD_DIR)
-	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(DOOM_ELF) \
+$(C_APP_ELFS) &: tools/build-c-apps.py userspace/linker.ld userspace/doom/bridge.rs userspace/doom/platform.h \
+                 $(wildcard userspace/src/*_abi.rs userspace/libc/* userspace/vendor/kilo/* userspace/vendor/sbase/* userspace/vendor/sbase/libutil/*) | $(BUILD_DIR)
+	CC="$(CC)" python3 tools/build-c-apps.py $(BUILD_DIR)/bin
+
+$(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(C_APP_ELFS) $(DOOM_ELF) $(DOOM_ASSETS) $(VIDEO) force-rootfs | $(BUILD_DIR)
+	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(C_APP_ELFS) $(DOOM_ELF) \
 		$(if $(VIDEO),--video $(VIDEO)) $(if $(DOOM_ASSETS),--doom-data $(dir $(DOOM_ASSETS)))
 
-$(BUILD_DIR)/bin/doom: tools/build-doom.py userspace/linker.ld $(wildcard userspace/doom/* $(DOOM_SRC)/linuxdoom-1.10/*.[ch]) | $(BUILD_DIR)
+$(BUILD_DIR)/bin/doom: tools/build-doom.py userspace/linker.ld userspace/src/abi.rs \
+                      $(wildcard userspace/src/*_abi.rs userspace/doom/* userspace/libc/libc.c $(DOOM_SRC)/linuxdoom-1.10/*.[ch]) | $(BUILD_DIR)
 	CC="$(CC)" python3 tools/build-doom.py "$(DOOM_SRC)" $@
 
 doom-source: $(DOOM_SRC)/linuxdoom-1.10/doomdef.h

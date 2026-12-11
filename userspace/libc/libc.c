@@ -2,6 +2,8 @@
 #include "platform.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <time.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
@@ -13,7 +15,7 @@
 #include <unistd.h>
 
 extern unsigned char __heap_start[];
-extern const char *doom_wad_dir;
+extern unsigned char __heap_size[];
 
 typedef struct Block {
     size_t size;
@@ -26,11 +28,11 @@ static Block *heap;
 void *malloc(size_t size)
 {
     Block *block;
-    if (size > DOOM_HEAP_BYTES - sizeof(Block)) return NULL;
+    if (size > ((size_t)__heap_size) - sizeof(Block)) return NULL;
     size = ((size ? size : 1) + 15) & ~(size_t)15;
     if (!heap) {
         heap = (Block *)__heap_start;
-        *heap = (Block){DOOM_HEAP_BYTES - sizeof(Block), NULL, 1};
+        *heap = (Block){((size_t)__heap_size) - sizeof(Block), NULL, 1};
     }
     for (block = heap; block; block = block->next) {
         if (!block->free || block->size < size) continue;
@@ -141,13 +143,6 @@ const int32_t **__ctype_toupper_loc(void)
     return &base;
 }
 
-char *getenv(const char *name)
-{
-    if (!strcmp(name, "HOME")) return "/data";
-    if (!strcmp(name, "DOOMWADDIR")) return (char *)doom_wad_dir;
-    return NULL;
-}
-
 int abs(int n) { return n < 0 ? (int)(0u - (unsigned)n) : n; }
 
 static int whitespace(unsigned char c)
@@ -173,7 +168,13 @@ long strtol(const char *str, char **end, int radix)
         digit = digit >= '0' && digit <= '9' ? digit - '0' : lower_ascii(digit) - 'a' + 10;
         if (digit < 0 || digit >= radix || (!(*str >= '0' && *str <= '9') &&
             (lower_ascii(*str) < 'a' || lower_ascii(*str) > 'z'))) break;
-        value = value * (unsigned)radix + (unsigned)digit;
+        unsigned long limit = (unsigned long)LONG_MAX + negative;
+        if (value > (limit - (unsigned)digit) / (unsigned)radix) {
+            value = limit;
+            errno = ERANGE;
+        } else {
+            value = value * (unsigned)radix + (unsigned)digit;
+        }
         ++str;
         any = 1;
     }
@@ -183,8 +184,7 @@ long strtol(const char *str, char **end, int radix)
 
 void exit(int status)
 {
-    kernel_call(1, (unsigned)status, 0, 0, 0);
-    __builtin_trap();
+    potom_exit(status);
 }
 
 /* Path and I/O calls use the host C headers for their public types. */
@@ -197,27 +197,29 @@ int open(const char *path, int flags, ...)
     if (flags & O_CREAT) bits |= 16;
     if (flags & O_TRUNC) bits |= 32;
     if (flags & O_EXCL) bits |= 64;
-    long result = kernel_call(6, (uintptr_t)path, strlen(path), bits, 0);
-    return result < 0 ? -1 : (int)result;
+    int64_t result = potom_open(path, strlen(path), bits);
+    if (result < 0) { errno = -result; return -1; }
+    return (int)result;
 }
 
-int close(int fd) { return kernel_call(7, fd, 0, 0, 0) < 0 ? -1 : 0; }
+int close(int fd) { return potom_close(fd) < 0 ? -1 : 0; }
 
 static ssize_t transfer(int fd, uintptr_t bytes, size_t length, int writing)
 {
     size_t done = 0;
     while (done < length) {
         size_t count = length - done;
-        long result;
+        int64_t result;
         if (count > 4096) count = 4096;
-        if (writing && (fd == 1 || fd == 2))
-            result = kernel_call(0, bytes + done, count, 0, 0);
+        if (writing)
+            result = potom_write(fd, (const void *)(bytes + done), count);
         else
-            result = kernel_call(writing ? 21 : 8, fd, bytes + done, count, 0);
-        if (result == -11 && writing && (fd == 1 || fd == 2)) { pause_ms(1); continue; }
-        if (result < 0) return done ? (ssize_t)done : -1;
+            result = potom_read(fd, (void *)(bytes + done), count);
+        if (result == -11 && writing && (fd == 1 || fd == 2)) { potom_pause_ms(1); continue; }
+        if (result < 0) { errno = -result; return done ? (ssize_t)done : -1; }
         if (!result) break;
         done += result;
+        if (!writing && fd == STDIN_FILENO) break;
     }
     return done;
 }
@@ -227,13 +229,13 @@ ssize_t write(int fd, const void *buffer, size_t count) { return transfer(fd, (u
 
 off_t lseek(int fd, off_t offset, int origin)
 {
-    long result = kernel_call(9, fd, offset, origin, 0);
+    int64_t result = potom_seek(fd, offset, origin);
     return result < 0 ? (off_t)-1 : (off_t)result;
 }
 
 int fstat(int fd, struct stat *info)
 {
-    long result = kernel_call(11, fd, 0, 0, 0);
+    int64_t result = potom_fstat(fd);
     if (result < 0) return -1;
     memset(info, 0, sizeof *info);
     info->st_size = (uint32_t)result;
@@ -243,16 +245,16 @@ int fstat(int fd, struct stat *info)
 int access(const char *path, int mode)
 {
     (void)mode;
-    return kernel_call(10, (uintptr_t)path, strlen(path), 0, 0) < 0 ? -1 : 0;
+    return potom_stat(path, strlen(path)) < 0 ? -1 : 0;
 }
 
 int mkdir(const char *path, mode_t mode)
 {
     (void)mode;
-    return kernel_call(24, (uintptr_t)path, strlen(path), 0, 0) < 0 ? -1 : 0;
+    return potom_mkdir(path, strlen(path)) < 0 ? -1 : 0;
 }
 
-typedef struct { int fd, eof; } Stream;
+typedef struct { int fd, eof, error; } Stream;
 static Stream console_in = {0, 0}, console_out = {1, 0}, console_error = {2, 0};
 FILE *stdin = (FILE *)&console_in, *stdout = (FILE *)&console_out, *stderr = (FILE *)&console_error;
 
@@ -263,7 +265,7 @@ FILE *fopen(const char *path, const char *mode)
     if (fd < 0) return NULL;
     stream = malloc(sizeof *stream);
     if (!stream) { close(fd); return NULL; }
-    *stream = (Stream){fd, 0};
+    *stream = (Stream){.fd = fd};
     return (FILE *)stream;
 }
 
@@ -281,7 +283,8 @@ size_t fread(void *buffer, size_t size, size_t count, FILE *file)
     Stream *stream = (Stream *)file;
     if (!size || count > SIZE_MAX / size) return 0;
     ssize_t result = read(stream->fd, buffer, count * size);
-    if (result >= 0 && (size_t)result < count * size) stream->eof = 1;
+    if (result < 0) stream->error = 1;
+    if (result == 0 && count) stream->eof = 1;
     return result < 0 ? 0 : (size_t)result / size;
 }
 
@@ -361,8 +364,10 @@ static int build_print(char *buffer, size_t capacity, const char *format, va_lis
         ++format;
         char padding = *format == '0' ? '0' : ' ';
         unsigned width = 0, precision = 0;
+        int has_precision;
         while (*format >= '0' && *format <= '9') width = width * 10 + *format++ - '0';
-        if (*format == '.') {
+        has_precision = *format == '.';
+        if (has_precision) {
             ++format;
             while (*format >= '0' && *format <= '9') precision = precision * 10 + *format++ - '0';
         }
@@ -375,7 +380,7 @@ static int build_print(char *buffer, size_t capacity, const char *format, va_lis
         if (kind == 's') {
             const char *text = va_arg(args, const char *);
             if (!text) text = "(null)";
-            while (*text) emit(&out, *text++);
+            while (*text && (!has_precision || precision--)) emit(&out, *text++);
             continue;
         }
         if (kind == 'c') { emit(&out, va_arg(args, int)); continue; }
@@ -445,4 +450,148 @@ int sprintf(char *out, const char *format, ...)
     int result = build_print(out, SIZE_MAX, format, args);
     va_end(args);
     return result;
+}
+
+static int process_errno;
+int *__errno_location(void) { return &process_errno; }
+long long strtoll(const char *s, char **end, int base) { return strtol(s, end, base); }
+int atoi(const char *s) { return (int)strtol(s, NULL, 10); }
+
+#undef isspace
+#undef isprint
+#undef isdigit
+#undef isalpha
+#undef isalnum
+int isspace(int c) { return whitespace(c); }
+int isprint(int c) { return c >= 32 && c < 127; }
+int isdigit(int c) { return c >= '0' && c <= '9'; }
+int isalpha(int c) { c = lower_ascii(c); return c >= 'a' && c <= 'z'; }
+int isalnum(int c) { return isalpha(c) || isdigit(c); }
+
+void *memmove(void *dest, const void *src, size_t n)
+{
+    unsigned char *out = dest;
+    const unsigned char *in = src;
+    if ((uintptr_t)out <= (uintptr_t)in) return memcpy(dest, src, n);
+    while (n) { --n; out[n] = in[n]; }
+    return dest;
+}
+char *strchr(const char *s, int c)
+{
+    while (*s && *s != (char)c) ++s;
+    return *s == (char)c ? (char *)s : NULL;
+}
+char *strrchr(const char *s, int c)
+{
+    const char *last = NULL;
+    do { if (*s == (char)c) last = s; } while (*s++);
+    return (char *)last;
+}
+char *strstr(const char *s, const char *needle)
+{
+    size_t length = strlen(needle);
+    if (!length) return (char *)s;
+    for (; *s; ++s) if (strncmp(s, needle, length) == 0) return (char *)s;
+    return NULL;
+}
+#undef putc
+int fputc(int c, FILE *file)
+{
+    unsigned char byte = c;
+    return fwrite(&byte, 1, 1, file) == 1 ? byte : EOF;
+}
+int putchar(int c) { return fputc(c, stdout); }
+int ferror(FILE *file) { return ((Stream *)file)->error; }
+
+size_t fwrite(const void *buffer, size_t size, size_t count, FILE *file)
+{
+    Stream *stream = (Stream *)file;
+    if (!size || count > SIZE_MAX / size) return 0;
+    ssize_t result = write(stream->fd, buffer, size * count);
+    if (result < 0 || (size_t)result < size * count) stream->error = 1;
+    return result < 0 ? 0 : (size_t)result / size;
+}
+
+ssize_t getline(char **line, size_t *capacity, FILE *file)
+{
+    size_t used = 0;
+    for (;;) {
+        if (!*line || used + 1 >= *capacity) {
+            size_t size = *line ? *capacity * 2 : 128;
+            char *buffer = size > used + 1 ? realloc(*line, size) : NULL;
+            if (!buffer) {
+                errno = ENOMEM;
+                ((Stream *)file)->error = 1;
+                return -1;
+            }
+            *line = buffer;
+            *capacity = size;
+        }
+        int byte = getc(file);
+        while (file == stdin && byte == EOF && ferror(file) && errno == EAGAIN) {
+            ((Stream *)file)->error = 0;
+            potom_pause_ms(5);
+            byte = getc(file);
+        }
+        if (byte == EOF) {
+            if (ferror(file) || !used) return -1;
+            break;
+        }
+        (*line)[used++] = byte;
+        if (byte == '\n') break;
+    }
+    (*line)[used] = 0;
+    return used;
+}
+
+int vsnprintf(char *out, size_t size, const char *format, va_list args)
+{
+    return build_print(out, size, format, args);
+}
+int snprintf(char *out, size_t size, const char *format, ...)
+{
+    va_list args;
+    va_start(args, format);
+    int result = vsnprintf(out, size, format, args);
+    va_end(args);
+    return result;
+}
+
+int ftruncate(int fd, off_t length)
+{
+    int64_t result = potom_resize(fd, length);
+    if (result < 0) { errno = -result; return -1; }
+    return 0;
+}
+
+time_t time(time_t *out)
+{
+    time_t seconds = potom_seconds();
+    if (out) *out = seconds;
+    return seconds;
+}
+char *strerror(int error)
+{
+    switch (error) {
+    case ENOENT: return "No such file";
+    case EROFS: return "Read-only file system";
+    case ENOMEM: return "Out of memory";
+    case EINVAL: return "Invalid argument";
+    case ENOSPC: return "No space left";
+    default: return "I/O error";
+    }
+}
+void perror(const char *prefix)
+{
+    fprintf(stderr, "%s%s%s\n", prefix ? prefix : "", prefix ? ": " : "", strerror(errno));
+}
+
+int putc(int c, FILE *file) { return fputc(c, file); }
+void abort(void) { exit(134); }
+
+int memcmp(const void *left, const void *right, size_t n)
+{
+    const unsigned char *a = left, *b = right;
+    for (size_t i = 0; i < n; ++i) if (a[i] != b[i]) return a[i] - b[i];
+    return 0;
 }

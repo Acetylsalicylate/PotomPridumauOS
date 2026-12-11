@@ -1,3 +1,4 @@
+use potom_gui_toolkit::widgets::{Button, Label, Widget};
 use std::io;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -22,26 +23,19 @@ fn run() -> io::Result<()> {
     let start = Instant::now();
     let mut paused = None;
     let mut previous = None;
-    let mut space = false;
-    let mut left = false;
+    let mut button = Button {
+        bounds: BUTTON,
+        label: "ПАУЗА",
+        color: 0x284a82,
+        focused: true,
+        activation: Default::default(),
+    };
     loop {
         while let Some(input) = client.input(false)? {
-            let toggle = match input {
-                Input::Key {
-                    code: 0x39,
-                    pressed,
-                } => {
-                    let was_down = std::mem::replace(&mut space, pressed);
-                    pressed && !was_down
-                }
-                Input::Pointer { x, y, buttons, .. } => {
-                    let was_down = std::mem::replace(&mut left, buttons & 1 != 0);
-                    left && !was_down && BUTTON.contains(i32::from(x), i32::from(y))
-                }
-                Input::Close => return Ok(()),
-                _ => false,
-            };
-            if toggle {
+            if matches!(input, Input::Close) {
+                return Ok(());
+            }
+            if button.event(input) {
                 paused = if paused.is_some() {
                     None
                 } else {
@@ -58,7 +52,13 @@ fn run() -> io::Result<()> {
                 pixels: &mut pixels,
             };
             canvas.fill(canvas.area, 0xe8effc);
-            canvas.text(12, 10, "SESSION TIME", 1, 0x294677);
+            Label {
+                bounds: Rect::new(12, 10, 100, 8),
+                text: "ВРЕМЯ СЕАНСА",
+                color: 0x294677,
+                scale: 1,
+            }
+            .paint(&mut canvas);
             let time = format!(
                 "{:02}:{:02}:{:02}",
                 seconds / 3600,
@@ -66,9 +66,12 @@ fn run() -> io::Result<()> {
                 seconds % 60
             );
             canvas.text(12, 23, &time, 2, 0x182e59);
-            canvas.fill(BUTTON, 0x284a82);
-            let label = if paused.is_some() { "RESUME" } else { "PAUSE" };
-            canvas.text(23, 56, label, 1, 0xffffff);
+            button.label = if paused.is_some() {
+                "ПРОДОЛЖИТЬ"
+            } else {
+                "ПАУЗА"
+            };
+            button.paint(&mut canvas);
             client.draw(&pixels)?;
         }
         std::thread::sleep(Duration::from_millis(40));

@@ -196,14 +196,14 @@ fn initialize_mouse() -> Option<usize> {
     Some(packet_size)
 }
 
-pub(crate) fn key(scancode: u8, extended: bool, text: Option<u8>) -> bool {
+pub(crate) fn key(scancode: u8, extended: bool, text: Option<char>) -> bool {
     with_input(|input| {
         if input.enabled {
             input.push(Event {
                 kind: KEY,
                 code: u32::from(scancode & 0x7f) | if extended { KEY_EXTENDED } else { 0 },
                 value: i32::from(scancode & 0x80 == 0),
-                x: i32::from(text.unwrap_or(0)),
+                x: text.map_or(0, |ch| ch as i32),
                 y: 0,
             });
         }

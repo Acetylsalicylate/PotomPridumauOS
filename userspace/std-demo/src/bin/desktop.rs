@@ -6,18 +6,24 @@ use std::os::potompridumau::{self as os, gui, ipc, terminal};
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
-use std_demo::desktop::{HEIGHT, Input, Surface, WIDTH};
-use std_demo::graphics::{Canvas, Rect, pointer, present};
+use std_demo::desktop::{HEIGHT, Input, Surface, WIDTH, send_input};
+use std_demo::graphics::{Canvas, Rect, pointer, present, shift};
 use std_demo::terminal_window::{self, Terminal};
 
 const BACKGROUND: u32 = 0x142333;
-const BAR: i32 = 44;
-const TITLE: i32 = 32;
-const SCALE: i32 = 2;
-const WINDOW_WIDTH: i32 = WIDTH * SCALE + 4;
-const WINDOW_HEIGHT: i32 = HEIGHT * SCALE + TITLE + 2;
-const TERMINAL_WIDTH: i32 = terminal_window::WIDTH + 4;
-const TERMINAL_HEIGHT: i32 = terminal_window::HEIGHT + TITLE + 2;
+const BAR: u16 = 44;
+const TITLE: u16 = 32;
+const SCALE: u16 = 2;
+const WINDOW_WIDTH: u16 = WIDTH * SCALE + 4;
+const WINDOW_HEIGHT: u16 = HEIGHT * SCALE + TITLE + 2;
+const TERMINAL_WIDTH: u16 = terminal_window::WIDTH + 4;
+const TERMINAL_HEIGHT: u16 = terminal_window::HEIGHT + TITLE + 2;
+
+const SHORTCUTS: [&str; 5] = ["TERMINAL", "COUNTER", "CLOCK", "VIDEO", "DOOM"];
+
+fn shortcut(screen: Rect, index: usize) -> Rect {
+    Rect::new(screen.width - 460 + index as u16 * 90, 5, 86, 32)
+}
 
 enum Content {
     App(Surface),
@@ -33,7 +39,7 @@ struct Window {
 }
 
 impl Window {
-    fn new(pid: u32, title: &'static str, x: i32, y: i32) -> Self {
+    fn new(pid: u32, title: &'static str, x: u16, y: u16) -> Self {
         Self {
             pid,
             title,
@@ -100,7 +106,7 @@ impl Window {
             return terminal.flush();
         }
         while let Some(&input) = self.outgoing.front() {
-            match input.send(self.pid) {
+            match send_input(input, self.pid) {
                 Ok(()) => {
                     self.outgoing.pop_front();
                 }
@@ -152,6 +158,42 @@ struct Desktop {
 }
 
 impl Desktop {
+    fn launch(&mut self, index: usize) -> io::Result<()> {
+        match index {
+            0 => self.open_terminal()?,
+            1 | 2 => {
+                let title = SHORTCUTS[index];
+                if let Some(window) = self.windows.iter().position(|window| window.title == title) {
+                    self.focus(window);
+                } else {
+                    let path = if index == 1 {
+                        "/bin/desktop-counter"
+                    } else {
+                        "/bin/desktop-clock"
+                    };
+                    let pid = os::spawn(Path::new(path), &[] as &[&str])?;
+                    let x = (self.screen.width - WINDOW_WIDTH * 2 - 32) / 2
+                        + (index as u16 - 1) * (WINDOW_WIDTH + 32);
+                    let window = Window::new(pid, title, x, BAR + 12);
+                    self.invalidate(window.damage());
+                    if let Some(old) = self.windows.last() {
+                        self.invalidate(old.damage());
+                    }
+                    self.windows.push(window);
+                }
+            }
+            3 => self.foreground("/bin/bad-apple", &[]),
+            4 => self.foreground("/bin/doom", &[]),
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn terminal_fullscreen(&self) -> bool {
+        matches!(self.windows.last().map(|window| &window.content),
+            Some(Content::Console(terminal)) if terminal.fullscreen())
+    }
+
     fn foreground(&mut self, program: &str, arguments: &[&str]) {
         let result = os::spawn_foreground(Path::new(program), arguments).and_then(os::wait);
         self.status = match result {
@@ -213,8 +255,8 @@ impl Desktop {
         Ok(())
     }
 
-    fn key(&mut self, code: u16, pressed: bool, text: Option<u8>) {
-        if code == 0x0f {
+    fn key(&mut self, code: u16, pressed: bool, text: Option<char>) {
+        if code == 0x0f && !self.terminal_fullscreen() {
             if pressed && self.windows.len() > 1 {
                 self.focus(0);
             }
@@ -227,7 +269,9 @@ impl Desktop {
             && let Some(window) = self.windows.last_mut()
             && let Content::Console(terminal) = &mut window.content
         {
-            if pressed {
+            if pressed && terminal.fullscreen() {
+                terminal.application_key(code, text);
+            } else if pressed {
                 match code {
                     0x149 => terminal.scroll(12),
                     0x151 => terminal.scroll(-12),
@@ -253,14 +297,18 @@ impl Desktop {
             .iter_mut()
             .find(|window| Some(window.pid) == target)
         {
-            window.enqueue(Input::Key { code, pressed });
+            window.enqueue(Input::Key {
+                code,
+                pressed,
+                text,
+            });
         }
     }
 
     fn mouse(&mut self, dx: i32, dy: i32, buttons: u8, wheel: i32) -> io::Result<()> {
         let old_cursor = self.cursor;
-        self.cursor.x = (old_cursor.x + dx).clamp(0, self.screen.width - 1);
-        self.cursor.y = (old_cursor.y + dy).clamp(0, self.screen.height - 1);
+        self.cursor.x = shift(old_cursor.x, dx, self.screen.width - 1);
+        self.cursor.y = shift(old_cursor.y, dy, self.screen.height - 1);
         if old_cursor != self.cursor {
             self.invalidate(old_cursor.union(self.cursor));
         }
@@ -274,14 +322,27 @@ impl Desktop {
                 self.dragging = None;
             } else if let Some(window) = self.windows.iter_mut().find(|window| window.pid == pid) {
                 let old = window.damage();
-                window.bounds.x = (window.bounds.x + self.cursor.x - old_cursor.x)
-                    .clamp(0, self.screen.width - window.bounds.width);
-                window.bounds.y = (window.bounds.y + self.cursor.y - old_cursor.y)
-                    .clamp(BAR, self.screen.height - window.bounds.height);
+                window.bounds.x = shift(
+                    window.bounds.x,
+                    i32::from(self.cursor.x) - i32::from(old_cursor.x),
+                    self.screen.width - window.bounds.width,
+                );
+                window.bounds.y = shift(
+                    window.bounds.y,
+                    i32::from(self.cursor.y) - i32::from(old_cursor.y),
+                    self.screen.height - window.bounds.height,
+                )
+                .max(BAR);
                 let damage = old.union(window.damage());
                 self.invalidate(damage);
             }
             return Ok(());
+        }
+        if press
+            && let Some(index) =
+                (0..SHORTCUTS.len()).find(|&index| shortcut(self.screen, index).contains(x, y))
+        {
+            return self.launch(index);
         }
         if press
             && let Some(index) = self
@@ -324,12 +385,9 @@ impl Desktop {
         {
             let content = window.content();
             let (local_x, local_y) = if content.contains(x, y) {
-                (
-                    ((x - content.x) / SCALE) as u8,
-                    ((y - content.y) / SCALE) as u8,
-                )
+                ((x - content.x) / SCALE, (y - content.y) / SCALE)
             } else {
-                (u8::MAX, u8::MAX)
+                (u16::MAX, u16::MAX)
             };
             match &mut window.content {
                 Content::Console(terminal) => {
@@ -382,13 +440,11 @@ impl Desktop {
         canvas.fill(Rect::new(0, 0, self.screen.width, BAR), 0x1f3348);
         canvas.fill(Rect::new(0, BAR - 2, self.screen.width, 2), 0x438d99);
         canvas.text(20, 14, "POTOMPRIDUMAUOS", 2, 0xffffff);
-        canvas.text(
-            self.screen.width - 435,
-            14,
-            "F1 TERMINAL   F2 VIDEO   F3 DOOM",
-            2,
-            0xb9d8eb,
-        );
+        for (index, label) in SHORTCUTS.iter().enumerate() {
+            let button = shortcut(self.screen, index);
+            canvas.fill(button, 0x315672);
+            canvas.text(button.x + 8, button.y + 11, label, 1, 0xe5f3fa);
+        }
         canvas.text(
             20,
             self.screen.height - 32,
@@ -409,7 +465,12 @@ impl Desktop {
 
 fn run() -> io::Result<()> {
     let display = gui::display()?;
-    let screen = Rect::new(0, 0, display.width as i32, display.height as i32);
+    let screen = Rect::new(
+        0,
+        0,
+        u16::try_from(display.width).map_err(|_| io::Error::from_raw_os_error(22))?,
+        u16::try_from(display.height).map_err(|_| io::Error::from_raw_os_error(22))?,
+    );
     let layout_width = WINDOW_WIDTH * 2 + 32;
     if screen.width < layout_width.max(TERMINAL_WIDTH)
         || screen.height < WINDOW_HEIGHT + BAR + TERMINAL_HEIGHT + 66
@@ -451,7 +512,7 @@ fn run() -> io::Result<()> {
                 .iter_mut()
                 .find(|window| window.pid == sender)
                 && let Content::App(surface) = &mut window.content
-                && surface.receive(&packet[..length])
+                && surface.receive(sender, &packet[..length])
             {
                 let content = window.content();
                 desktop.invalidate(content);
@@ -475,7 +536,7 @@ fn run() -> io::Result<()> {
                     scan_code: 1,
                     pressed: true,
                     ..
-                }) => {
+                }) if !desktop.terminal_fullscreen() => {
                     return present(&mut pixels, screen, screen, BACKGROUND, |_| {});
                 }
                 Some(gui::Event::Key {
@@ -483,21 +544,21 @@ fn run() -> io::Result<()> {
                     pressed: true,
                     ..
                 }) => {
-                    desktop.open_terminal()?;
+                    desktop.launch(0)?;
                 }
                 Some(gui::Event::Key {
                     scan_code: 0x3c,
                     pressed: true,
                     ..
                 }) => {
-                    desktop.foreground("/bin/bad-apple", &[]);
+                    desktop.launch(3)?;
                 }
                 Some(gui::Event::Key {
                     scan_code: 0x3d,
                     pressed: true,
                     ..
                 }) => {
-                    desktop.foreground("/bin/doom", &[]);
+                    desktop.launch(4)?;
                 }
                 Some(gui::Event::Key {
                     scan_code,

@@ -24,7 +24,7 @@ pub enum Event {
     Key {
         scan_code: u16,
         pressed: bool,
-        text: Option<u8>,
+        text: Option<char>,
     },
     /// Coordinates are relative to the previous mouse packet, with positive Y down.
     /// Button bits 0, 1 and 2 represent left, right and middle. Positive wheel
@@ -82,7 +82,7 @@ pub fn poll_event() -> io::Result<Option<Event>> {
         abi::KEY => Event::Key {
             scan_code: raw.code as u16,
             pressed: raw.value != 0,
-            text: (raw.x != 0).then_some(raw.x as u8),
+            text: (raw.x != 0).then(|| char::from_u32(raw.x as u32)).flatten(),
         },
         abi::POINTER => Event::Pointer {
             dx: raw.x,
@@ -93,4 +93,14 @@ pub fn poll_event() -> io::Result<Option<Event>> {
         _ => return Err(io::Error::from_raw_os_error(5)),
     };
     Ok(Some(event))
+}
+
+/// Allocate the client's shared surface, writable only by this process.
+pub fn shared_create(bytes: usize) -> io::Result<usize> {
+    call(abi::SHARED_CREATE, bytes as u64, 0, 0, 0).map(|address| address as usize)
+}
+
+/// Look up the read-only surface of a child managed by the compositor.
+pub fn shared_lookup(pid: u32, bytes: usize) -> io::Result<usize> {
+    call(abi::SHARED_LOOKUP, u64::from(pid), bytes as u64, 0, 0).map(|address| address as usize)
 }

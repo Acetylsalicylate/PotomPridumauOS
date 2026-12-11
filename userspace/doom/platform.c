@@ -26,15 +26,16 @@ static int audio_open;
 static unsigned sound_buffers;
 const char *doom_wad_dir;
 
-static uint64_t pair(unsigned low, unsigned high)
+char *getenv(const char *name)
 {
-    return (uint64_t)high << 32 | low;
+    if (!strcmp(name, "HOME")) return "/data";
+    if (!strcmp(name, "DOOMWADDIR")) return (char *)doom_wad_dir;
+    return NULL;
 }
 
 static void blit(unsigned x, unsigned y, unsigned width, unsigned height)
 {
-    if (kernel_call(32, pair(x, y), pair(width, height), (uintptr_t)stripe,
-                    (size_t)width * height) < 0)
+    if (potom_blit(x, y, width, height, stripe) < 0)
         I_Error("Cannot draw to the display");
 }
 
@@ -58,15 +59,15 @@ void _start(int argc, char **argv)
     }
     myargc = argc;
     myargv = argv;
-    kernel_call(16, (uintptr_t)"/data", 5, 0, 0);
-    clock_start = kernel_call(2, 0, 0, 0, 0);
+    potom_chdir("/data", 5);
+    clock_start = potom_nanos();
     D_DoomMain();
     exit(0);
 }
 
 void I_InitGraphics(void)
 {
-    long mode = kernel_call(31, 0, 0, 0, 0);
+    int64_t mode = potom_display();
     unsigned rows, row;
     if (mode < 0)
         I_Error("Display unavailable");
@@ -151,9 +152,9 @@ static int key_for(unsigned code)
 
 void I_StartTic(void)
 {
-    struct { uint32_t kind, code; int32_t value, x, y; } input;
-    long result;
-    while ((result = kernel_call(33, (uintptr_t)&input, sizeof input, 0, 0)) > 0) {
+    PotomInputEvent input;
+    int64_t result;
+    while ((result = potom_poll(&input)) > 0) {
         event_t event = {0};
         if (input.kind == 1) {
             if (input.code == 0x58 && input.value)
@@ -178,7 +179,7 @@ void I_StartTic(void)
 
 int I_GetTime(void)
 {
-    return (kernel_call(2, 0, 0, 0, 0) - clock_start) * TICRATE / 1000000000;
+    return (potom_nanos() - clock_start) * TICRATE / 1000000000;
 }
 
 byte *I_ZoneBase(int *size)
@@ -220,7 +221,7 @@ void I_EndRead(void) {}
 void I_StartFrame(void) {}
 void I_UpdateNoBlit(void) {}
 void I_ShutdownGraphics(void) {}
-void I_WaitVBL(int count) { if (count > 0) pause_ms(count * 1000 / 70); }
+void I_WaitVBL(int count) { if (count > 0) potom_pause_ms(count * 1000 / 70); }
 void I_Tactile(int on, int off, int total) { (void)on; (void)off; (void)total; }
 
 void I_Quit(void)
@@ -246,22 +247,22 @@ void I_Error(char *format, ...)
 int doom_audio_open(unsigned rate)
 {
     sound_buffers = 0;
-    audio_open = kernel_call(17, rate, 0, 0, 0) == 0;
+    audio_open = potom_audio_start(rate) == 0;
     return audio_open;
 }
 
 void doom_audio_queue(const void *pcm, size_t bytes)
 {
-    long result;
+    int64_t result;
     if (!audio_open) return;
-    result = kernel_call(18, (uintptr_t)pcm, bytes, 0, 0);
+    result = potom_audio_queue(pcm, bytes);
     if (result >= 0 && ++sound_buffers == 3)
-        kernel_call(19, 0, 0, 0, 0);
+        potom_audio_drain();
 }
 
 void doom_audio_close(void)
 {
-    if (audio_open) kernel_call(20, 0, 0, 0, 0);
+    if (audio_open) potom_audio_stop();
     audio_open = 0;
 }
 

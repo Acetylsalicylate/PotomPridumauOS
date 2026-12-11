@@ -2,6 +2,10 @@ use crate::vga::{VGA_HEIGHT, VgaWriter};
 
 static mut LEFT_SHIFT: bool = false;
 static mut RIGHT_SHIFT: bool = false;
+static mut LEFT_ALT: bool = false;
+static mut RIGHT_ALT: bool = false;
+static mut RUSSIAN: bool = false;
+static mut LAYOUT_CHORD: bool = false;
 static mut LEFT_CTRL: bool = false;
 static mut RIGHT_CTRL: bool = false;
 static mut CAPS_LOCK: bool = false;
@@ -81,6 +85,26 @@ fn scancode_to_char(scancode: u8) -> Option<u8> {
     if ch == 0 { None } else { Some(ch) }
 }
 
+fn russian(key: u8) -> Option<char> {
+    const TOP: [char; 12] = ['й','ц','у','к','е','н','г','ш','щ','з','х','ъ'];
+    const MIDDLE: [char; 11] = ['ф','ы','в','а','п','р','о','л','д','ж','э'];
+    const BOTTOM: [char; 9] = ['я','ч','с','м','и','т','ь','б','ю'];
+    let shifted = unsafe { LEFT_SHIFT || RIGHT_SHIFT };
+    let letter = match key {
+        0x10..=0x1b => TOP[(key - 0x10) as usize],
+        0x1e..=0x28 => MIDDLE[(key - 0x1e) as usize],
+        0x2c..=0x34 => BOTTOM[(key - 0x2c) as usize],
+        0x29 => 'ё',
+        0x35 => return Some(if shifted { ',' } else { '.' }),
+        _ => return None,
+    };
+    if shifted ^ unsafe { CAPS_LOCK } {
+        letter.to_uppercase().next()
+    } else {
+        Some(letter)
+    }
+}
+
 struct UnsafeVga {
     inner: core::cell::UnsafeCell<Option<VgaWriter>>,
 }
@@ -139,6 +163,8 @@ pub(crate) fn key(scancode: u8, extended: bool) {
         match (extended, key) {
             (false, 0x2a) => LEFT_SHIFT = pressed,
             (false, 0x36) => RIGHT_SHIFT = pressed,
+            (false, 0x38) => LEFT_ALT = pressed,
+            (true, 0x38) => RIGHT_ALT = pressed,
             (false, 0x1d) => LEFT_CTRL = pressed,
             (true, 0x1d) => RIGHT_CTRL = pressed,
             (false, 0x3a) => {
@@ -149,6 +175,13 @@ pub(crate) fn key(scancode: u8, extended: bool) {
             }
             _ => {}
         }
+    }
+    unsafe {
+        let chord = (LEFT_ALT || RIGHT_ALT) && (LEFT_SHIFT || RIGHT_SHIFT);
+        if chord && !LAYOUT_CHORD {
+            RUSSIAN = !RUSSIAN;
+        }
+        LAYOUT_CHORD = chord;
     }
     let ascii = if !pressed {
         None
@@ -162,9 +195,11 @@ pub(crate) fn key(scancode: u8, extended: bool) {
         }
     };
     let text = if unsafe { LEFT_CTRL || RIGHT_CTRL } {
-        ascii.filter(u8::is_ascii_alphabetic).map(|byte| byte & 0x1f)
+        ascii.filter(u8::is_ascii_alphabetic).map(|byte| char::from(byte & 0x1f))
+    } else if pressed && !extended && unsafe { RUSSIAN } {
+        russian(key).or_else(|| ascii.map(char::from))
     } else {
-        ascii
+        ascii.map(char::from)
     };
     if crate::input::key(scancode, extended, text) {
         return;

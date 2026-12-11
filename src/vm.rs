@@ -1,3 +1,4 @@
+use alloc::vec::Vec;
 use core::arch::asm;
 use core::hint::spin_loop;
 use core::ops::BitOr;
@@ -21,6 +22,7 @@ const CACHE_DISABLE: u64 = 1 << 4;
 const ACCESSED: u64 = 1 << 5;
 const HUGE_PAGE: u64 = 1 << 7;
 const GLOBAL: u64 = 1 << 8;
+const SHARED_USER_FRAME: u64 = 1 << 9;
 const LARGE_PAGE_PAT: u64 = 1 << 12;
 const NO_EXECUTE: u64 = 1 << 63;
 const PROTECTION_KEY_MASK: u64 = 0xF << 59;
@@ -498,6 +500,36 @@ impl Drop for VmLock {
 pub(crate) const USER_BASE: u64 = 1 << 39;
 pub(crate) const USER_END: u64 = USER_BASE + 32 * 1024 * 1024;
 
+pub(crate) const SHARED_BASE: u64 = USER_END - 4 * 1024 * 1024;
+pub(crate) const SHARED_STRIDE: usize = 256 * 1024;
+
+pub(crate) struct SharedPages {
+    frames: Vec<u64>,
+}
+
+impl SharedPages {
+    pub(crate) fn new(bytes: usize) -> Result<Self, VirtualMemoryError> {
+        let count = bytes.div_ceil(PAGE_SIZE);
+        let mut pages = Self { frames: Vec::new() };
+        pages
+            .frames
+            .try_reserve_exact(count)
+            .map_err(|_| VirtualMemoryError::InvalidPageTable)?;
+        for _ in 0..count {
+            pages.frames.push(allocate_table_frame()?);
+        }
+        Ok(pages)
+    }
+}
+
+impl Drop for SharedPages {
+    fn drop(&mut self) {
+        for &frame in &self.frames {
+            mem::free_frame(frame).expect("shared user frame");
+        }
+    }
+}
+
 pub(crate) struct UserSpace {
     tables: [u64; 3],
 }
@@ -552,6 +584,19 @@ impl UserSpace {
         if contents.len() > PAGE_SIZE || writable && executable {
             return Err(VirtualMemoryError::InvalidFlags);
         }
+        let (table, index) = self.empty_leaf(address)?;
+        let frame = allocate_table_frame()?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(contents.as_ptr(), frame as *mut u8, contents.len())
+        };
+        let flags = PRESENT
+            | USER
+            | if writable { WRITABLE } else { 0 }
+            | if executable { 0 } else { NO_EXECUTE };
+        write_entry(table, index, frame | flags)
+    }
+
+    fn empty_leaf(&self, address: u64) -> Result<(u64, usize), VirtualMemoryError> {
         let indexes = page_table_indexes(address);
         let directory = self.tables[2];
         let entry = read_entry(directory, indexes[2])?;
@@ -566,15 +611,45 @@ impl UserSpace {
         if read_entry(table, index)? & PRESENT != 0 {
             return Err(VirtualMemoryError::AlreadyMapped);
         }
-        let frame = allocate_table_frame()?;
-        unsafe {
-            core::ptr::copy_nonoverlapping(contents.as_ptr(), frame as *mut u8, contents.len())
-        };
-        let flags = PRESENT
-            | USER
-            | if writable { WRITABLE } else { 0 }
-            | if executable { 0 } else { NO_EXECUTE };
-        write_entry(table, index, frame | flags)
+        Ok((table, index))
+    }
+
+    pub(crate) fn map_shared(
+        &self,
+        address: u64,
+        pages: &SharedPages,
+        writable: bool,
+    ) -> Result<(), VirtualMemoryError> {
+        let flags =
+            PRESENT | USER | NO_EXECUTE | SHARED_USER_FRAME | if writable { WRITABLE } else { 0 };
+        for (index, frame) in pages.frames.iter().enumerate() {
+            let page = address + (index * PAGE_SIZE) as u64;
+            let result = self
+                .empty_leaf(page)
+                .and_then(|(table, entry)| write_entry(table, entry, frame | flags));
+            if let Err(error) = result {
+                self.unmap_shared(address, index);
+                return Err(error);
+            }
+            if read_cr3() & PAGE_TABLE_ADDRESS_MASK == self.root() {
+                invalidate_page(page);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unmap_shared(&self, address: u64, count: usize) {
+        let active = read_cr3() & PAGE_TABLE_ADDRESS_MASK == self.root();
+        for index in 0..count {
+            let page = address + (index * PAGE_SIZE) as u64;
+            let indexes = page_table_indexes(page);
+            let leaf = read_entry(self.tables[2], indexes[2]).unwrap() & PAGE_TABLE_ADDRESS_MASK;
+            debug_assert!(read_entry(leaf, indexes[3]).unwrap() & SHARED_USER_FRAME != 0);
+            write_entry(leaf, indexes[3], 0).unwrap();
+            if active {
+                invalidate_page(page);
+            }
+        }
     }
 }
 
@@ -592,7 +667,7 @@ impl Drop for UserSpace {
                 let leaf = entry & PAGE_TABLE_ADDRESS_MASK;
                 for index in 0..ENTRY_COUNT {
                     let entry = read_entry(leaf, index).expect("private leaf table");
-                    if entry & PRESENT != 0 {
+                    if entry & (PRESENT | SHARED_USER_FRAME) == PRESENT {
                         mem::free_frame(entry & PAGE_TABLE_ADDRESS_MASK)
                             .expect("private user frame");
                     }

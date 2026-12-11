@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+potom-gui-toolkit = { path = "../gui-toolkit" }
 nanomp3 = { path = "../vendor/nanomp3-0.2.0", default-features = false, features = ["std"] }
 
 [patch.crates-io]

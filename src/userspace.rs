@@ -253,6 +253,9 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
         }
         process_abi::RUN => (-95i64) as u64,
         process_abi::IS_TERMINAL => fs::is_terminal(frame.rdi) as u64,
+        gui_abi::SHARED_CREATE if managed => user_tasks::shared_create(frame.rdi) as u64,
+        gui_abi::SHARED_LOOKUP if managed => user_tasks::shared_lookup(frame.rdi, frame.rsi) as u64,
+        gui_abi::SHARED_CREATE | gui_abi::SHARED_LOOKUP => (-13i64) as u64,
         gui_abi::DISPLAY_INFO => framebuffer::info() as u64,
         gui_abi::DISPLAY_BLIT if user_tasks::display_owner() => {
             framebuffer::blit(frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64
@@ -493,7 +496,7 @@ fn load_elf(bytes: &[u8]) -> Result<(UserSpace, u64), ElfError> {
             || start % PAGE != 0
             || offset % PAGE_SIZE != 0
             || start < USER_BASE
-            || end > ARGV_PAGE
+            || end > vm::SHARED_BASE
             || file_size as u64 > memory_size
         {
             return Err(ElfError::UnsupportedImage);
