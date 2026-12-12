@@ -26,7 +26,7 @@ def expect(vm, marker):
     return bytes(data)
 
 
-def test(vm):
+def test(vm, suite):
     expect(vm, b"/> ")
 
     def command(line, expected=b""):
@@ -38,6 +38,13 @@ def test(vm):
         return result
 
     command("cd /data")
+    suite(command)
+    vm.stdin.write(b"exit\n")
+    vm.stdin.flush()
+    expect(vm, b"kernel resumed after userspace examples")
+
+
+def toolchain(command):
     command("as --version", b"GNU Binutils")
     command("write hello.c '#include <stdio.h>'")
     command(r'''append hello.c 'int main(void) { printf("Hello %d!\n", 6*7); return 0; }' ''')
@@ -61,27 +68,61 @@ def test(vm):
     command("slimcc bad.c -o fail", b"exited with status 1")
     if b".tmp" in command("ls").lower():
         raise RuntimeError("temporary file leaked")
-    vm.stdin.write(b"exit\n")
-    vm.stdin.flush()
-    expect(vm, b"kernel resumed after userspace examples")
 
 
-def main(iso):
+def install(command):
+    command("postman list", b"calc")
+    command("postman info kilo", b"Source: no")
+    command("postman -i kilo", b"Installed kilo")
+    command("postman -i -c kilo", b"binary-only")
+    command("postman -i calc", b"Installed calc")
+    command("calc 6 * 7", b"42")
+    command("postman -i calc", b"already exists")
+    command("postman -r calc", b"Removed calc")
+    command("postman -i -c calc", b"Installed calc")
+    command("postman -i -c hexdump", b"Installed hexdump")
+    command("write sample abc")
+    command("hexdump sample", b"61 62 63")
+    command("write /packages/calc/info test", b"os error 30")
+    command("postman -i ../sample", b"exited with status 1")
+
+
+def offline(command):
+    command("postman installed", b"calc")
+    command("calc 12 + 5", b"17")
+    command("write share/kilo/custom keep")
+    for name in ["calc", "hexdump", "kilo"]:
+        command(f"postman -r {name}", f"Removed {name}".encode())
+    command("cat share/kilo/custom", b"keep")
+    if b"calc" in command("ls bin"):
+        raise RuntimeError("executable left after removal")
+
+
+def boot(iso, disk, suite, packages=None):
+    extra = ["-drive", f"file={packages},format=raw,if=ide,index=1"] if packages else []
+    with subprocess.Popen([
+        "qemu-system-x86_64", "-m", "256M", "-smp", "4", "-cdrom", iso,
+        "-boot", "order=d", "-drive", f"file={disk},format=raw,if=ide,index=0",
+        *extra, "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot",
+    ], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as vm:
+        try:
+            test(vm, suite)
+        finally:
+            vm.terminate()
+
+
+def main(iso, packages=None):
     with tempfile.TemporaryDirectory() as tmp:
         disk = Path(tmp) / "test.img"
         with disk.open("wb") as f:
             f.truncate(64 << 20)
         subprocess.run(["mkfs.fat", "-F", "32", "-n", "POTOMDATA", disk], check=True)
-        with subprocess.Popen([
-            "qemu-system-x86_64", "-m", "256M", "-smp", "4", "-cdrom", iso,
-            "-boot", "order=d", "-drive", f"file={disk},format=raw,if=ide,index=0",
-            "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot",
-        ], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as vm:
-            try:
-                test(vm)
-            finally:
-                vm.terminate()
+        if packages:
+            boot(iso, disk, install, packages)
+            boot(iso, disk, offline)
+        else:
+            boot(iso, disk, toolchain)
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:])

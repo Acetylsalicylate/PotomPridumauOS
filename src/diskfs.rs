@@ -65,6 +65,7 @@ fn errno(error: FatError) -> i64 {
 }
 
 pub(crate) struct MountedDisk {
+    generation: u64,
     disk: block::Disk,
     start: u64,
     length: u64,
@@ -93,6 +94,7 @@ impl Read for Cursor<'_> {
 
 impl Write for Cursor<'_> {
     fn write(&mut self, bytes: &[u8]) -> Result<usize, Self::Error> {
+        self.disk.generation = self.disk.generation.wrapping_add(1);
         let available = (self.disk.length - self.position).min(bytes.len() as u64) as usize;
         let count = self
             .disk
@@ -121,20 +123,21 @@ impl Seek for Cursor<'_> {
     }
 }
 
-pub(crate) fn probe_ide() -> Result<MountedDisk, i64> {
+pub(crate) fn probe_ide(packages: bool) -> Result<MountedDisk, i64> {
     let disk = block::Disk::Ide(
-        ata::Disk::probe()
+        ata::Disk::probe(packages)
             .map_err(block::Error::from)
             .map_err(device_error)?,
     );
     let mut mounted = MountedDisk {
+        generation: 0,
         length: disk.length(),
         disk,
         start: 0,
     };
     access(&mut mounted, |volume| {
         if volume.fat_type() != lamfat::FatType::Fat32
-            || volume.volume_label_as_bytes() != b"POTOMDATA"
+            || volume.volume_label_as_bytes() != if packages { b"POTOMPKGS" } else { b"POTOMDATA" }
         {
             return Err(-22);
         }
@@ -161,6 +164,7 @@ fn find_fat32(disk: block::Disk) -> Result<MountedDisk, block::Error> {
     let sector_size = disk.sector_size() as u64;
     let disk_length = disk.length();
     let mut mounted = MountedDisk {
+        generation: 0,
         disk,
         start: 0,
         length: disk_length,
@@ -501,4 +505,94 @@ pub(crate) fn rename(volume: &Volume<'_>, from: &str, to: &str) -> Result<(), i6
     let (source, old) = parent(volume, from)?;
     let (destination, new) = parent(volume, to)?;
     source.rename(old, &destination, new).map_err(errno)
+}
+
+// Keep both FAT cursors open for the whole transfer, including large WADs.
+pub(crate) fn copy_to_data(
+    repo: &Volume<'_>,
+    source: &str,
+    data: &Volume<'_>,
+    target: &str,
+) -> Result<u64, i64> {
+    let mut input = file(repo, source)?;
+    let mut output = file(data, target)?;
+    if output.seek(SeekFrom::End(0)).map_err(errno)? != 0 {
+        return Err(-17);
+    }
+    let mut bytes = [0; 4096];
+    let mut copied = 0;
+    loop {
+        let n = input.read(&mut bytes).map_err(errno)?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&bytes[..n]).map_err(errno)?;
+        copied += n as u64;
+    }
+    output.flush().map_err(errno)?;
+    Ok(copied)
+}
+
+// A WAD may serve thousands of small reads near the end of a long FAT chain.
+// Remember a verified contiguous mapping only until the next volume write.
+pub(crate) struct ReadMap {
+    generation: u64,
+    range: Option<(u64, u64)>,
+}
+
+pub(crate) fn read_large(
+    disk: &mut MountedDisk,
+    path: &str,
+    position: u64,
+    out: &mut [u8],
+    cache: &mut Option<ReadMap>,
+) -> Result<u64, i64> {
+    if cache
+        .as_ref()
+        .is_none_or(|map| map.generation != disk.generation)
+    {
+        let range = access(disk, |volume| {
+            let length = size(volume, path)?;
+            let mut file = file(volume, path)?;
+            let mut start = None;
+            let mut total = 0;
+            for part in file.extents() {
+                let part = part.map_err(errno)?;
+                if part.size == 0 || *start.get_or_insert(part.offset) + total != part.offset {
+                    return Ok(None);
+                }
+                total += u64::from(part.size);
+                if total >= length {
+                    break;
+                }
+            }
+            Ok(start.filter(|_| total == length).map(|at| (at, length)))
+        })?;
+        *cache = Some(ReadMap {
+            generation: disk.generation,
+            range,
+        });
+    }
+    let Some((base, length)) = cache.as_ref().and_then(|m| m.range) else {
+        return access(disk, |volume| read(volume, path, position, out));
+    };
+    if base > disk.length || length > disk.length - base {
+        return Err(-5);
+    }
+    let n = length.saturating_sub(position).min(out.len() as u64) as usize;
+    let mut copied = 0;
+    while copied < n {
+        let count = disk
+            .disk
+            .read(
+                disk.start + base + position + copied as u64,
+                &mut out[copied..n],
+            )
+            .map_err(device_error)?;
+        if count == 0 {
+            return Err(-5);
+        }
+        copied += count;
+    }
+    Ok(copied as u64)
 }

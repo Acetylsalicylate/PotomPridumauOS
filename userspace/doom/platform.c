@@ -49,7 +49,7 @@ void _start(int argc, char **argv)
         access("/data/doom.wad", R_OK) && access("/data/doomu.wad", R_OK) &&
         access("/data/doom1.wad", R_OK) && access("/data/tnt.wad", R_OK) &&
         access("/data/plutonia.wad", R_OK))
-        doom_wad_dir = "/doom";
+        doom_wad_dir = "/data/share/doom";
     if (custom_dir) {
         arguments[0] = argv[0];
         for (index = 2; index < argc; ++index)

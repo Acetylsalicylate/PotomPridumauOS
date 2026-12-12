@@ -41,7 +41,7 @@ pdpt_table:
 pd_table:
     resb 4096
 stack_bottom:
-    resb 16384                      ; 16 Kb for stack
+    resb 131072                     ; BSP also loads desktop ELF through the VFS
 stack_top:
 
 section .data
@@ -453,12 +453,13 @@ section .bss
 alignb 16
 user_tss: resb 104
 alignb 16
-user_interrupt_stack: resb 65536
+user_interrupt_stack: resb 131072
 user_interrupt_stack_top:
-child_interrupt_stack: resb 65536
+child_interrupt_stack: resb 131072
 child_interrupt_stack_top:
-grandchild_interrupt_stack: resb 65536
+grandchild_interrupt_stack: resb 131072
 grandchild_interrupt_stack_top:
+great_grandchild_interrupt_stack: resb 131072
 saved_kernel_rsp: resq 1
 
 section .rodata
@@ -544,7 +545,7 @@ user_tss_init:
     mov [rsp + 528], r9
     test rax, rax
     jz %%enter
-    ; RUN permits two nested children, each with its own 64 KiB stack.
+    ; RUN permits three nested children, each with its own 128 KiB stack.
     add r9, child_interrupt_stack_top - user_interrupt_stack_top
     mov [rel user_tss + 4], r9
 %%enter:

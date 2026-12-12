@@ -256,7 +256,8 @@ impl Desktop {
                 }
             }
             3 => self.foreground("/bin/bad-apple", &[]),
-            4 => self.foreground("/bin/doom", &[]),
+            4 if Path::new("/data/bin/doom").exists() => self.foreground("/data/bin/doom", &[]),
+            4 => self.status = "INSTALL DOOM WITH postman -i doom",
             _ => unreachable!(),
         }
         Ok(())

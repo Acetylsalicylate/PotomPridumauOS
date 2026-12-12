@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the vendored C programs against the PotomPridumauOS libc port."""
+"""Build a C utility or package executable against the guest libc."""
 import os
 from pathlib import Path
 import subprocess
@@ -18,8 +18,9 @@ def replace(source, first, last, replacement):
     return source[:start] + replacement + source[end:]
 
 
-def build(directory):
-    work = directory.parent / "c-apps"
+def build(output, source=None):
+    directory = output.parent
+    work = directory.parent / "c-apps" / (output.name if source is None else directory.name)
     work.mkdir(parents=True, exist_ok=True)
     directory.mkdir(parents=True, exist_ok=True)
     cc = os.environ.get("CC", "cc")
@@ -43,19 +44,26 @@ def build(directory):
     ], check=True)
     common = [compile_c(LIBC / "libc.c"), compile_c(LIBC / "start.c"), bridge]
 
-    def link(name, objects):
-        pending = work / (name + ".new")
+    def link(objects):
+        pending = work / "program.new"
         subprocess.run([
             "ld", "-T", USER / "linker.ld", "--defsym=__heap_size=4194304", "--build-id=none",
             "-z", "max-page-size=4096", "-z", "noexecstack", "--gc-sections",
             "-o", pending, *objects, *common,
         ], check=True)
-        pending.replace(directory / name)
+        pending.replace(output)
 
-    sbase = VENDOR / "sbase"
-    link("head", [compile_c(sbase / name) for name in (
-        "head.c", "libutil/eprintf.c", "libutil/fshut.c", "libutil/strtonum.c",
-    )])
+    if source is not None:
+        link([compile_c(source)])
+        return
+    if output.name == "head":
+        sbase = VENDOR / "sbase"
+        link([compile_c(sbase / name) for name in (
+            "head.c", "libutil/eprintf.c", "libutil/fshut.c", "libutil/strtonum.c",
+        )])
+        return
+    if output.name != "kilo":
+        raise ValueError(f"unknown utility {output.name}")
 
     kilo = (VENDOR / "kilo/kilo.c").read_text()
     kilo = replace(kilo, "static struct termios orig_termios", "/* Read a key", r'''
@@ -88,9 +96,9 @@ static int getWindowSize(int ifd, int ofd, int *rows, int *cols) {
 """)
     source = work / "kilo.c"
     source.write_text(kilo.replace("#define _POSIX_C_SOURCE 200809L", ""))
-    link("kilo", [compile_c(source, "-Dmain=kilo_main", "-Dexit=kilo_exit", "-include", LIBC / "ascii.h"),
+    link([compile_c(source, "-Dmain=kilo_main", "-Dexit=kilo_exit", "-include", LIBC / "ascii.h"),
                   compile_c(LIBC / "kilo-terminal.c")])
 
 
 if __name__ == "__main__":
-    build(Path(sys.argv[1]).resolve())
+    build(Path(sys.argv[1]).resolve(), Path(sys.argv[2]) if len(sys.argv) == 3 else None)

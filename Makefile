@@ -12,7 +12,7 @@ BUILD_DIR := build
 ISO_DIR   := $(BUILD_DIR)/isodir
 USER_ELF  := $(BUILD_DIR)/hello.elf
 STD_ELF   := $(BUILD_DIR)/std-demo.elf
-UTILITY_ELFS := $(addprefix $(BUILD_DIR)/bin/,ld echo pwd wc tail grep sort uniq stat gui-demo desktop desktop-counter desktop-clock std-demo bad-apple)
+UTILITY_ELFS := $(addprefix $(BUILD_DIR)/bin/,postman ld echo pwd wc tail grep sort uniq stat gui-demo desktop desktop-counter desktop-clock std-demo bad-apple)
 C_APP_ELFS := $(addprefix $(BUILD_DIR)/bin/,head kilo)
 DEVTOOLS_SRC ?= $(BUILD_DIR)/devtools-src
 SLIMCC_SDK := $(addprefix $(BUILD_DIR)/sdk/,lib/start.o lib/libc.o lib/slimcc.LICENSE) \
@@ -25,7 +25,7 @@ ifneq ($(wildcard $(DEVTOOLS_SRC)/micropython/py/py.mk),)
 DEVTOOLS_ELFS += $(BUILD_DIR)/bin/micropython
 endif
 TOOLCHAIN_SOURCES := $(wildcard $(DEVTOOLS_SRC)/slimcc/slimcc.h $(DEVTOOLS_SRC)/binutils-2.44/configure)
-ifneq ($(strip $(filter test-toolchain devtools,$(MAKECMDGOALS)) $(TOOLCHAIN_SOURCES)),)
+ifneq ($(strip $(filter test-postman test-toolchain devtools,$(MAKECMDGOALS)) $(TOOLCHAIN_SOURCES)),)
 DEVTOOLS_ELFS += $(BUILD_DIR)/bin/slimcc $(BUILD_DIR)/bin/as
 SDK_ARGS := --sdk $(BUILD_DIR)/sdk
 SDK_FILES := $(SLIMCC_SDK) $(BUILD_DIR)/sdk/lib/as.COPYING
@@ -35,10 +35,8 @@ DOOM_SRC ?= $(BUILD_DIR)/id-doom
 DOOM_REV := a77dfb96cb91780ca334d0d4cfd86957558007e0
 FREEDOOM_ZIP := $(BUILD_DIR)/freedoom-0.13.0.zip
 FREEDOOM_WAD := $(BUILD_DIR)/doom-data/doom2.wad
-ifneq ($(wildcard $(DOOM_SRC)/linuxdoom-1.10/doomdef.h),)
+ifneq ($(and $(wildcard $(DOOM_SRC)/linuxdoom-1.10/doomdef.h),$(wildcard $(FREEDOOM_WAD))),)
 DOOM_ELF := $(BUILD_DIR)/bin/doom
-endif
-ifneq ($(wildcard $(FREEDOOM_WAD)),)
 DOOM_ASSETS := $(FREEDOOM_WAD)
 endif
 BAD_APPLE := $(ROOTFS_DIR)/video/bad\ apple.mp4
@@ -46,6 +44,8 @@ ifneq ($(wildcard $(BAD_APPLE)),)
 VIDEO := $(BUILD_DIR)/bad-apple.pav
 endif
 AUDIO_BACKEND ?= pa
+PACKAGES_IMG := $(BUILD_DIR)/packages.img
+PACKAGES_DRIVE := -drive "file=$(PACKAGES_IMG),format=raw,if=ide,index=1"
 DATA_IMG  ?= potom-data.img
 USB_DISK  ?=
 ROOTFS_IMG := $(BUILD_DIR)/rootfs.img
@@ -56,7 +56,7 @@ USB_ISO   := $(BUILD_DIR)/PotomPridumauOS-usb.iso
 GUI_ISO   := $(BUILD_DIR)/PotomPridumauOS-gui.iso
 DESKTOP_ISO := $(BUILD_DIR)/PotomPridumauOS-desktop.iso
 
-.PHONY: all test-toolchain devtools devtools-source rust run run-audio run-fs run-usb run-usb-host run-gui run-desktop doom-source doom-data run-doom disk clean force-rootfs
+.PHONY: all packages test-postman test-toolchain devtools devtools-source rust run run-audio run-fs run-usb run-usb-host run-gui run-desktop doom-source doom-data run-doom disk clean force-rootfs
 
 all: $(ISO)
 
@@ -78,14 +78,17 @@ $(VIDEO): $(BAD_APPLE) tools/encode-video.py | $(BUILD_DIR)
 	python3 tools/encode-video.py "$<" $@
 endif
 
-$(C_APP_ELFS) &: tools/build-c-apps.py userspace/linker.ld userspace/doom/bridge.rs userspace/doom/platform.h \
+$(C_APP_ELFS): tools/build-c-apps.py userspace/linker.ld userspace/doom/bridge.rs userspace/doom/platform.h \
                  $(wildcard userspace/src/*_abi.rs userspace/libc/* userspace/vendor/kilo/* userspace/vendor/sbase/* userspace/vendor/sbase/libutil/*) | $(BUILD_DIR)
-	CC="$(CC)" python3 tools/build-c-apps.py $(BUILD_DIR)/bin
+	CC="$(CC)" python3 tools/build-c-apps.py $@
 
 DEVTOOLS_DEPS := tools/build-devtools.py userspace/linker.ld userspace/doom/bridge.rs userspace/doom/platform.h \
                  $(wildcard userspace/src/*_abi.rs userspace/libc/* userspace/devtools/* userspace/devtools/include/* userspace/devtools/micropython/*)
 
 devtools: $(addprefix $(BUILD_DIR)/bin/,lua micropython slimcc as ld) $(SDK_FILES)
+
+test-postman: $(FS_ISO) $(PACKAGES_IMG)
+	python3 tools/test-toolchain.py $^
 
 test-toolchain: $(FS_ISO)
 	python3 tools/test-toolchain.py $<
@@ -111,9 +114,9 @@ $(BUILD_DIR)/bin/as $(BUILD_DIR)/sdk/lib/as.COPYING &: $(DEVTOOLS_SRC)/binutils-
 $(BUILD_DIR)/bin/slimcc $(SLIMCC_SDK) &: $(DEVTOOLS_SRC)/slimcc/.git/HEAD $(DEVTOOLS_DEPS) $(wildcard $(DEVTOOLS_SRC)/slimcc/*.[ch])
 	CC="$(CC)" python3 tools/build-devtools.py slimcc "$(DEVTOOLS_SRC)/slimcc" "$(BUILD_DIR)/bin/slimcc"
 
-$(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(C_APP_ELFS) $(DEVTOOLS_ELFS) $(SDK_FILES) $(DOOM_ELF) $(DOOM_ASSETS) $(VIDEO) force-rootfs | $(BUILD_DIR)
-	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(C_APP_ELFS) $(DEVTOOLS_ELFS) $(DOOM_ELF) $(SDK_ARGS) \
-		$(if $(VIDEO),--video $(VIDEO)) $(if $(DOOM_ASSETS),--doom-data $(dir $(DOOM_ASSETS)))
+$(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(BUILD_DIR)/bin/head $(DEVTOOLS_ELFS) $(SDK_FILES) $(VIDEO) force-rootfs | $(BUILD_DIR)
+	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(BUILD_DIR)/bin/head $(DEVTOOLS_ELFS) $(SDK_ARGS) \
+		$(if $(VIDEO),--video $(VIDEO))
 
 $(BUILD_DIR)/bin/doom: tools/build-doom.py userspace/linker.ld userspace/src/abi.rs \
                       $(wildcard userspace/src/*_abi.rs userspace/doom/* userspace/libc/libc.c $(DOOM_SRC)/linuxdoom-1.10/*.[ch]) | $(BUILD_DIR)
@@ -164,9 +167,21 @@ $(FS_ISO) $(USB_ISO) $(GUI_ISO) $(DESKTOP_ISO): $(BUILD_DIR)/PotomPridumauOS-%.i
 	sed 's/^set default=desktop$$/set default="$(GRUB_ENTRY)"/' grub.cfg > $(BUILD_DIR)/isodir-$*/boot/grub/grub.cfg
 	grub-mkrescue -o $@ $(BUILD_DIR)/isodir-$*
 
-run: $(ISO) $(DATA_IMG)
+packages: $(PACKAGES_IMG)
+
+# Explicitly requesting packages also picks up removed package directories.
+ifneq ($(filter packages,$(MAKECMDGOALS)),)
+.PHONY: force-packages
+$(PACKAGES_IMG): force-packages
+endif
+
+$(PACKAGES_IMG): tools/build-packages.py $(BUILD_DIR)/bin/kilo $(DOOM_ELF) $(DOOM_ASSETS) \
+                  $(wildcard packages/* packages/*/* packages/*/share/*) | $(BUILD_DIR)
+	CC="$(CC)" python3 tools/build-packages.py packages "$@" "$(if $(DOOM_ELF),$(DOOM_SRC))"
+
+run: $(ISO) $(DATA_IMG) $(PACKAGES_IMG)
 	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(ISO) -boot order=d -serial stdio -monitor none \
-		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" \
+		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" $(PACKAGES_DRIVE) \
 		-audiodev $(AUDIO_BACKEND),id=audio,out.frequency=48000 -device AC97,audiodev=audio
 
 run-audio: run
@@ -175,16 +190,16 @@ disk: $(DATA_IMG)
 
 $(DATA_IMG):
 	@set -eu; temp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$temp"' EXIT; \
-		truncate -s 64M "$$temp"; mkfs.fat -F 32 -n POTOMDATA "$$temp"; ln "$$temp" "$@"
+		truncate -s 256M "$$temp"; mkfs.fat -F 32 -n POTOMDATA "$$temp"; ln "$$temp" "$@"
 
-run-fs: $(FS_ISO) $(DATA_IMG)
+run-fs: $(FS_ISO) $(DATA_IMG) $(PACKAGES_IMG)
 	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(FS_ISO) -boot order=d \
-		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" -display none -serial stdio -monitor none
+		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" $(PACKAGES_DRIVE) -display none -serial stdio -monitor none
 
-run-usb: $(USB_ISO) $(DATA_IMG)
+run-usb: $(USB_ISO) $(DATA_IMG) $(PACKAGES_IMG)
 	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(USB_ISO) -boot order=d \
 		-device qemu-xhci,id=xhci -drive "file=$(DATA_IMG),format=raw,if=none,id=usbdata" \
-		-device usb-storage,bus=xhci.0,drive=usbdata -display none -serial stdio -monitor none
+		-device usb-storage,bus=xhci.0,drive=usbdata $(PACKAGES_DRIVE) -display none -serial stdio -monitor none
 
 run-usb-host: $(USB_ISO)
 	python3 tools/run-usb-host.py "$(USB_DISK)" "$(USB_ISO)"

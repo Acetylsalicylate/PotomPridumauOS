@@ -46,7 +46,7 @@ def read_tree(directory):
     }
 
 
-def main(directory, image, utilities, video, doom_data, sdk):
+def main(directory, image, utilities, video, sdk):
     tree = read_tree(directory)
     if sdk:
         for name, files in read_tree(sdk).items():
@@ -67,12 +67,6 @@ def main(directory, image, utilities, video, doom_data, sdk):
         if not isinstance(videos, dict) or b"bad-apple.pav" in videos:
             raise ValueError("cannot install the generated /video/bad-apple.pav")
         videos[b"bad-apple.pav"] = video
-    if doom_data:
-        doom = tree.setdefault(b"doom", {})
-        if not isinstance(doom, dict):
-            raise ValueError("/doom must be a directory to install the Freedoom files")
-        for source in sorted(doom_data.iterdir()):
-            doom.setdefault(os.fsencode(source.name), source)
     # Publish only complete images and leave the timestamp alone on identical builds.
     with tempfile.NamedTemporaryFile(dir=image.parent, delete=False) as output:
         temporary = Path(output.name)
@@ -93,9 +87,8 @@ if __name__ == "__main__":
     parser.add_argument("utilities", type=Path, nargs="*")
     parser.add_argument("--sdk", type=Path)
     parser.add_argument("--video", type=Path)
-    parser.add_argument("--doom-data", type=Path)
     args = parser.parse_args()
     try:
-        main(args.directory, args.image, args.utilities, args.video, args.doom_data, args.sdk)
+        main(args.directory, args.image, args.utilities, args.video, args.sdk)
     except (OSError, ValueError, struct.error, RecursionError) as error:
         raise SystemExit(f"rootfs: {error}")

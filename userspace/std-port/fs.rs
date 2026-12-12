@@ -422,6 +422,25 @@ pub fn copy(from: &Path, to: &Path) -> io::Result<u64> {
     if canonicalize(to).is_ok_and(|destination| destination == source) {
         return invalid_input();
     }
+    if source.starts_with("/packages") {
+        let input = File::open(
+            &source,
+            &OpenOptions {
+                read: true,
+                ..Default::default()
+            },
+        )?;
+        let output = File::open(
+            to,
+            &OpenOptions {
+                write: true,
+                create: true,
+                truncate: true,
+                ..Default::default()
+            },
+        )?;
+        return call(abi::COPY_TO_DATA, input.0, output.0, 0, 0);
+    }
     let mut input = crate::fs::File::open(&source)?;
     let mut output = crate::fs::File::create(to)?;
     io::copy(&mut input, &mut output)

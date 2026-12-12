@@ -44,3 +44,6 @@ pub const READ_ONLY: u64 = 1 << 33;
 pub const MAX_PATH: usize = 4096;
 pub const MAX_NAME: usize = 255;
 pub const MAX_READ: usize = 4096;
+
+// COPY_TO_DATA(readable package fd, empty writable data fd), leaves positions unchanged.
+pub const COPY_TO_DATA: u64 = 47;

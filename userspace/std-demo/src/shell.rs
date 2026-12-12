@@ -132,6 +132,7 @@ fn command(words: &[String], player: &mut Player) -> io::Result<bool> {
             println!("grep [-n] PATTERN FILE     stat PATH ...");
             println!("sort FILE     uniq FILE     kilo FILE");
             println!("play [MP3/WAV]    stop");
+            println!("postman list | installed | info NAME | -i [-c] NAME | -r NAME");
             println!("ld [-e ENTRY] [-o FILE] OBJECT...");
             println!("Optional development tools: lua, micropython, slimcc, as");
         }
@@ -184,7 +185,12 @@ fn command(words: &[String], player: &mut Player) -> io::Result<bool> {
             let path = if name.contains('/') {
                 Path::new(name).to_path_buf()
             } else {
-                Path::new("/bin").join(name)
+                let builtin = Path::new("/bin").join(name);
+                if builtin.try_exists()? {
+                    builtin
+                } else {
+                    Path::new("/data/bin").join(name)
+                }
             };
             // Flush the prompt and any previous output before entering the child.
             io::stdout().flush()?;

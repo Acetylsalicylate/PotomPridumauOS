@@ -1,7 +1,7 @@
 # C applications
 
-The ISO includes Antirez's **Kilo** editor and the **head** utility from
-sbase. Open a file on the writable volume with `kilo /data/notes.txt`.
+The ISO includes **head** from sbase. Install Antirez's **Kilo** editor
+from the local package disk with `postman -i kilo`. Open a file on the writable volume with `kilo /data/notes.txt`.
 Use Ctrl+S to save, Ctrl+Q to exit, and Ctrl+F to search. The desktop terminal
 supports the editor's alternate screen, cursor movement and erase sequences.
 `head -n 3 /data/notes.txt` prints the first three lines.

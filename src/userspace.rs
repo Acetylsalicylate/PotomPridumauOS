@@ -248,7 +248,9 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
             0
         }
         5 => (-22i64) as u64,
-        fs_abi::OPEN..=fs_abi::CHDIR | fs_abi::WRITE..=fs_abi::SYNC_VOLUME => {
+        fs_abi::COPY_TO_DATA
+        | fs_abi::OPEN..=fs_abi::CHDIR
+        | fs_abi::WRITE..=fs_abi::SYNC_VOLUME => {
             fs::syscall(frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64
         }
         audio_abi::START..=audio_abi::STOP if managed || !fs::child_active() => {

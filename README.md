@@ -239,7 +239,7 @@ on the GRUB `multiboot2` line. The demo reports how many bytes it read.
 
 `make run-fs` creates `potom-data.img` on first use and attaches it as the
 primary IDE disk. Image creation uses `mkfs.fat` from `dosfstools`. The
-64 MiB FAT32 volume has the label `POTOMDATA`. This command boots a separate
+256 MiB FAT32 volume has the label `POTOMDATA`. This command boots a separate
 ISO with the filesystem shell as the default GRUB entry. The kernel mounts
 the disk at `/data`.
 
@@ -358,12 +358,21 @@ for offline builds. The demo reads and decodes the file in blocks and waits
 for free DMA slots using the PIT. An MP3 track must keep a constant sample
 rate and channel count throughout the stream.
 
+### Local packages
+
+`make run-fs` attaches a second FAT32 disk built from `packages/` with
+`mkfs.fat` and `mcopy` (mtools). Run `postman list`, `postman -i kilo`,
+`postman installed` or `postman -r kilo` in the guest. After building
+the ISO with the optional development tools, use `postman -i -c calc`
+or `postman -i -c hexdump` to compile in the guest. Run `make packages`
+on the host to refresh the repository. Existing data disks keep their size.
+
 ### Doom and Bad Apple in QEMU
 
 Run `make run-doom` to fetch the published id Software engine and the free
-Freedoom Phase 2 IWAD, build the port, and start the desktop. Press **F3** to
+Freedoom Phase 2 IWAD, build the port, and start the desktop. Run `postman -i doom` in the terminal, then press **F3** to
 launch Doom and **F12** to return to the desktop. An IWAD such as
-`/data/doom2.wad` or `/data/doom.wad` takes priority over the bundled
+`/data/doom2.wad` or `/data/doom.wad` takes priority over the installed
 Freedoom IWAD. The port builds with an x86-64 C compiler and GNU linker.
 It supports single-player gameplay and sound effects. Doom music and
 network play are currently unavailable.

@@ -1,5 +1,6 @@
 //! QEMU PC primary IDE disk. PIO transfers use 512-byte logical sectors.
 use crate::io::{inb, inw, outb, outw};
+use alloc::vec::Vec;
 
 pub(crate) const SECTOR: usize = 512;
 const BASE: u16 = 0x1f0;
@@ -18,7 +19,17 @@ pub(crate) enum Error {
     Invalid,
 }
 
+// Repeated FAT directory lookups read the same metadata sectors.
+// Keep recently visited sectors across requests on this device only.
+#[derive(Clone)]
+struct Line {
+    sector: u32,
+    data: [u8; SECTOR],
+}
+
 pub(crate) struct Disk {
+    reads: Vec<Line>,
+    drive: u8,
     sectors: u32,
     cached: Option<u32>,
     block: [u8; SECTOR],
@@ -26,10 +37,11 @@ pub(crate) struct Disk {
 }
 
 impl Disk {
-    pub(crate) fn probe() -> Result<Self, Error> {
+    pub(crate) fn probe(slave: bool) -> Result<Self, Error> {
+        let drive = if slave { 0x10 } else { 0 };
         unsafe {
             outb(CONTROL, 2); // Poll with the device IRQ disabled.
-            outb(DRIVE, 0xa0);
+            outb(DRIVE, 0xa0 | drive);
         }
         settle();
         if matches!(unsafe { inb(STATUS) }, 0 | 0xff) {
@@ -59,7 +71,19 @@ impl Disk {
         if words[49] & (1 << 9) == 0 || sectors == 0 || extended_words && logical_words != 256 {
             return Err(Error::NoDevice);
         }
+        let mut reads = Vec::new();
+        if reads.try_reserve_exact(64).is_ok() {
+            reads.resize(
+                64,
+                Line {
+                    sector: u32::MAX,
+                    data: [0; SECTOR],
+                },
+            );
+        }
         Ok(Self {
+            reads,
+            drive,
             sectors,
             cached: None,
             block: [0; SECTOR],
@@ -80,12 +104,23 @@ impl Disk {
         if self.cached != Some(sector) {
             self.commit()?;
             self.cached = None;
-            command(sector, 0x20)?;
-            for pair in self.block.chunks_exact_mut(2) {
-                pair.copy_from_slice(&unsafe { inw(BASE) }.to_le_bytes());
+            let index = sector as usize % self.reads.len().max(1);
+            if let Some(line) = self.reads.get(index).filter(|line| line.sector == sector) {
+                self.block = line.data;
+            } else {
+                command(self.drive, sector, 0x20)?;
+                for pair in self.block.chunks_exact_mut(2) {
+                    pair.copy_from_slice(&unsafe { inw(BASE) }.to_le_bytes());
+                }
+                settle();
+                wait(0)?;
+                if let Some(line) = self.reads.get_mut(index) {
+                    *line = Line {
+                        sector,
+                        data: self.block,
+                    };
+                }
             }
-            settle();
-            wait(0)?;
             self.cached = Some(sector);
         }
         Ok((offset % SECTOR as u64) as usize)
@@ -114,12 +149,24 @@ impl Disk {
 
     pub(crate) fn commit(&mut self) -> Result<(), Error> {
         if self.dirty {
-            command(self.cached.expect("dirty ATA cache owns a sector"), 0x30)?;
+            command(
+                self.drive,
+                self.cached.expect("dirty ATA cache owns a sector"),
+                0x30,
+            )?;
             for pair in self.block.as_chunks::<2>().0 {
                 unsafe { outw(BASE, u16::from_le_bytes(*pair)) };
             }
             settle();
             wait(0)?;
+            let sector = self.cached.unwrap();
+            let index = sector as usize % self.reads.len().max(1);
+            if let Some(line) = self.reads.get_mut(index) {
+                *line = Line {
+                    sector,
+                    data: self.block,
+                };
+            }
             self.dirty = false;
         }
         Ok(())
@@ -127,6 +174,8 @@ impl Disk {
 
     pub(crate) fn sync(&mut self) -> Result<(), Error> {
         self.commit()?;
+        unsafe { outb(DRIVE, 0xe0 | self.drive) };
+        settle();
         wait(0)?;
         unsafe { outb(STATUS, 0xe7) }; // FLUSH CACHE.
         settle();
@@ -134,10 +183,10 @@ impl Disk {
     }
 }
 
-fn command(lba: u32, opcode: u8) -> Result<(), Error> {
-    wait(0)?;
-    unsafe { outb(DRIVE, 0xe0 | ((lba >> 24) as u8 & 0x0f)) };
+fn command(drive: u8, lba: u32, opcode: u8) -> Result<(), Error> {
+    unsafe { outb(DRIVE, 0xe0 | drive | ((lba >> 24) as u8 & 0x0f)) };
     settle();
+    wait(0)?;
     unsafe {
         outb(BASE + 2, 1);
         outb(BASE + 3, lba as u8);
