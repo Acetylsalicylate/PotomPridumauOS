@@ -150,22 +150,27 @@ $(KERNEL): $(BUILD_DIR)/boot.o $(RUST_LIB) linker.ld
 	$(LD) $(LDFLAGS) $(BUILD_DIR)/boot.o $(RUST_LIB) -o $@
 	grub-file --is-x86-multiboot2 $@
 
-$(ISO): $(KERNEL) grub.cfg
+# GRUB detects gzip by magic, so all menu entries keep the same kernel path.
+$(KERNEL).gz: $(KERNEL) Makefile
+	gzip -n -9 -c $< > $@.tmp
+	mv $@.tmp $@
+
+$(ISO): $(KERNEL).gz grub.cfg Makefile
 	mkdir -p $(ISO_DIR)/boot/grub
-	cp $(KERNEL) $(ISO_DIR)/boot/kernel.elf
+	cp $(KERNEL).gz $(ISO_DIR)/boot/kernel.elf
 	cp grub.cfg $(ISO_DIR)/boot/grub/grub.cfg
-	grub-mkrescue -o $@ $(ISO_DIR)
+	grub-mkrescue --compress=gz --modules=gzio -o $@ $(ISO_DIR)
 
 $(FS_ISO): GRUB_ENTRY = fs-shell
 $(USB_ISO): GRUB_ENTRY = usb-shell
 $(GUI_ISO): GRUB_ENTRY = diagnostics>gui
 $(DESKTOP_ISO): GRUB_ENTRY = desktop
 
-$(FS_ISO) $(USB_ISO) $(GUI_ISO) $(DESKTOP_ISO): $(BUILD_DIR)/PotomPridumauOS-%.iso: $(KERNEL) grub.cfg Makefile
+$(FS_ISO) $(USB_ISO) $(GUI_ISO) $(DESKTOP_ISO): $(BUILD_DIR)/PotomPridumauOS-%.iso: $(KERNEL).gz grub.cfg Makefile
 	mkdir -p $(BUILD_DIR)/isodir-$*/boot/grub
-	cp $(KERNEL) $(BUILD_DIR)/isodir-$*/boot/kernel.elf
+	cp $(KERNEL).gz $(BUILD_DIR)/isodir-$*/boot/kernel.elf
 	sed 's/^set default=desktop$$/set default="$(GRUB_ENTRY)"/' grub.cfg > $(BUILD_DIR)/isodir-$*/boot/grub/grub.cfg
-	grub-mkrescue -o $@ $(BUILD_DIR)/isodir-$*
+	grub-mkrescue --compress=gz --modules=gzio -o $@ $(BUILD_DIR)/isodir-$*
 
 packages: $(PACKAGES_IMG)
 

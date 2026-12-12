@@ -93,6 +93,7 @@ The following tools are required to build the project:
 - NASM;
 - GNU `ld`;
 - `grub-mkrescue`;
+- `gzip`
 - `grub-file`;
 - x86_64 QEMU for running the kernel;
 - `make`.
@@ -117,6 +118,7 @@ make
 The build artifacts will be created in the `build/` directory:
 
 - `build/kernel.elf` — kernel ELF file;
+- `build/kernel.elf.gz` — compressed kernel and embedded filesystem, decompressed by GRUB at boot;
 - `build/PotomPridumauOS.iso` — bootable ISO image.
 
 To build only the Rust library or link the kernel, use:
