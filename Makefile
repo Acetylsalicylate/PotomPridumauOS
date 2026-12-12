@@ -14,6 +14,17 @@ USER_ELF  := $(BUILD_DIR)/hello.elf
 STD_ELF   := $(BUILD_DIR)/std-demo.elf
 UTILITY_ELFS := $(addprefix $(BUILD_DIR)/bin/,echo pwd wc tail grep sort uniq stat gui-demo desktop desktop-counter desktop-clock std-demo bad-apple)
 C_APP_ELFS := $(addprefix $(BUILD_DIR)/bin/,head kilo)
+DEVTOOLS_SRC ?= $(BUILD_DIR)/devtools-src
+DEVTOOLS_ELFS :=
+ifneq ($(wildcard $(DEVTOOLS_SRC)/lua/lua.h),)
+DEVTOOLS_ELFS += $(BUILD_DIR)/bin/lua
+endif
+ifneq ($(wildcard $(DEVTOOLS_SRC)/micropython/py/py.mk),)
+DEVTOOLS_ELFS += $(BUILD_DIR)/bin/micropython
+endif
+ifneq ($(wildcard $(DEVTOOLS_SRC)/tinycc/libtcc.h),)
+DEVTOOLS_ELFS += $(BUILD_DIR)/bin/tcc
+endif
 ROOTFS_DIR ?= rootfs
 DOOM_SRC ?= $(BUILD_DIR)/id-doom
 DOOM_REV := a77dfb96cb91780ca334d0d4cfd86957558007e0
@@ -40,7 +51,7 @@ USB_ISO   := $(BUILD_DIR)/PotomPridumauOS-usb.iso
 GUI_ISO   := $(BUILD_DIR)/PotomPridumauOS-gui.iso
 DESKTOP_ISO := $(BUILD_DIR)/PotomPridumauOS-desktop.iso
 
-.PHONY: all rust run run-audio run-fs run-usb run-usb-host run-gui run-desktop doom-source doom-data run-doom disk clean force-rootfs
+.PHONY: all devtools devtools-source rust run run-audio run-fs run-usb run-usb-host run-gui run-desktop doom-source doom-data run-doom disk clean force-rootfs
 
 all: $(ISO)
 
@@ -66,8 +77,28 @@ $(C_APP_ELFS) &: tools/build-c-apps.py userspace/linker.ld userspace/doom/bridge
                  $(wildcard userspace/src/*_abi.rs userspace/libc/* userspace/vendor/kilo/* userspace/vendor/sbase/* userspace/vendor/sbase/libutil/*) | $(BUILD_DIR)
 	CC="$(CC)" python3 tools/build-c-apps.py $(BUILD_DIR)/bin
 
-$(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(C_APP_ELFS) $(DOOM_ELF) $(DOOM_ASSETS) $(VIDEO) force-rootfs | $(BUILD_DIR)
-	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(C_APP_ELFS) $(DOOM_ELF) \
+DEVTOOLS_DEPS := tools/build-devtools.py userspace/linker.ld userspace/doom/bridge.rs userspace/doom/platform.h \
+                 $(wildcard userspace/src/*_abi.rs userspace/libc/* userspace/devtools/* userspace/devtools/micropython/*)
+
+devtools: $(addprefix $(BUILD_DIR)/bin/,lua micropython tcc)
+
+devtools-source: $(addsuffix /.git/HEAD,$(addprefix $(DEVTOOLS_SRC)/,lua micropython tinycc))
+
+$(DEVTOOLS_SRC)/%/.git/HEAD:
+	python3 tools/build-devtools.py --fetch "$*" "$(DEVTOOLS_SRC)/$*"
+
+$(BUILD_DIR)/bin/lua: $(DEVTOOLS_SRC)/lua/.git/HEAD $(DEVTOOLS_DEPS) $(wildcard $(DEVTOOLS_SRC)/lua/*.[ch])
+	CC="$(CC)" python3 tools/build-devtools.py lua "$(DEVTOOLS_SRC)/lua" "$@"
+
+$(BUILD_DIR)/bin/micropython: $(DEVTOOLS_SRC)/micropython/.git/HEAD $(DEVTOOLS_DEPS) \
+                             $(wildcard $(DEVTOOLS_SRC)/micropython/py/*.[ch])
+	CC="$(CC)" python3 tools/build-devtools.py micropython "$(DEVTOOLS_SRC)/micropython" "$@"
+
+$(BUILD_DIR)/bin/tcc: $(DEVTOOLS_SRC)/tinycc/.git/HEAD $(DEVTOOLS_DEPS) $(wildcard $(DEVTOOLS_SRC)/tinycc/*.[ch])
+	CC="$(CC)" python3 tools/build-devtools.py tcc "$(DEVTOOLS_SRC)/tinycc" "$@"
+
+$(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(C_APP_ELFS) $(DEVTOOLS_ELFS) $(DOOM_ELF) $(DOOM_ASSETS) $(VIDEO) force-rootfs | $(BUILD_DIR)
+	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(C_APP_ELFS) $(DEVTOOLS_ELFS) $(DOOM_ELF) \
 		$(if $(VIDEO),--video $(VIDEO)) $(if $(DOOM_ASSETS),--doom-data $(dir $(DOOM_ASSETS)))
 
 $(BUILD_DIR)/bin/doom: tools/build-doom.py userspace/linker.ld userspace/src/abi.rs \

@@ -261,10 +261,19 @@ FILE *stdin = (FILE *)&console_in, *stdout = (FILE *)&console_out, *stderr = (FI
 FILE *fopen(const char *path, const char *mode)
 {
     int fd = open(path, mode[0] == 'w' ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY);
+    if (fd < 0) return NULL;
+    FILE *stream = fdopen(fd, mode);
+    if (!stream) close(fd);
+    return stream;
+}
+
+FILE *fdopen(int fd, const char *mode)
+{
+    (void)mode;
     Stream *stream;
     if (fd < 0) return NULL;
     stream = malloc(sizeof *stream);
-    if (!stream) { close(fd); return NULL; }
+    if (!stream) { errno = ENOMEM; return NULL; }
     *stream = (Stream){.fd = fd};
     return (FILE *)stream;
 }
@@ -356,6 +365,9 @@ static void emit(Print *out, char ch)
     ++out->length;
 }
 
+extern int potom_format_float(char *, size_t, double, int, unsigned, int)
+    __attribute__((weak));
+
 static int build_print(char *buffer, size_t capacity, const char *format, va_list args)
 {
     Print out = {buffer, capacity ? capacity - 1 : 0, 0};
@@ -371,8 +383,14 @@ static int build_print(char *buffer, size_t capacity, const char *format, va_lis
             ++format;
             while (*format >= '0' && *format <= '9') precision = precision * 10 + *format++ - '0';
         }
-        int wide = *format == 'l';
-        if (wide) ++format;
+        int wide = 0;
+        if (*format == 'l' || *format == 'z' || *format == 't' || *format == 'j') {
+            char modifier = *format++;
+            wide = 1;
+            if (modifier == 'l' && *format == 'l') ++format;
+        } else if (*format == 'h') {
+            if (*++format == 'h') ++format;
+        }
         char kind = *format;
         if (!kind) break;
         ++format;
@@ -384,6 +402,19 @@ static int build_print(char *buffer, size_t capacity, const char *format, va_lis
             continue;
         }
         if (kind == 'c') { emit(&out, va_arg(args, int)); continue; }
+        if (kind == 'f' || kind == 'F' || kind == 'e' || kind == 'E'
+            || kind == 'g' || kind == 'G' || kind == 'a' || kind == 'A') {
+            double value = va_arg(args, double);
+            char number[384];
+            int length = potom_format_float
+                ? potom_format_float(number, sizeof(number), value, kind,
+                                     has_precision ? precision : 6, has_precision)
+                : -1;
+            if (length < 0) { emit(&out, '?'); continue; }
+            while (width > (unsigned)length) { emit(&out, padding); --width; }
+            for (int i = 0; i < length; ++i) emit(&out, number[i]);
+            continue;
+        }
         unsigned base = kind == 'x' || kind == 'X' || kind == 'p' ? 16 : 10;
         unsigned long number;
         int negative = 0;
@@ -566,7 +597,8 @@ int ftruncate(int fd, off_t length)
 
 time_t time(time_t *out)
 {
-    time_t seconds = potom_seconds();
+    time_t seconds = potom_epoch();
+    if (seconds < 0) seconds = potom_seconds();
     if (out) *out = seconds;
     return seconds;
 }
@@ -594,4 +626,29 @@ int memcmp(const void *left, const void *right, size_t n)
     const unsigned char *a = left, *b = right;
     for (size_t i = 0; i < n; ++i) if (a[i] != b[i]) return a[i] - b[i];
     return 0;
+}
+
+
+int fputs(const char *text, FILE *file)
+{
+    size_t length = strlen(text);
+    return fwrite(text, 1, length, file) == length ? 0 : EOF;
+}
+
+int puts(const char *text)
+{
+    if (fputs(text, stdout) == EOF || fputc('\n', stdout) == EOF) return EOF;
+    return 0;
+}
+
+FILE *fopen64(const char *path, const char *mode) { return fopen(path, mode); }
+
+FILE *freopen64(const char *path, const char *mode, FILE *file)
+{
+    if (file == stdin || file == stdout || file == stderr) {
+        errno = ENOSYS;
+        return NULL;
+    }
+    fclose(file);
+    return fopen(path, mode);
 }

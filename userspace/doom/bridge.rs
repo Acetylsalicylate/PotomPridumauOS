@@ -134,7 +134,6 @@ extern "C" fn potom_audio_stop() -> i64 {
     call(audio::STOP, 0, 0, 0, 0)
 }
 
-
 #[unsafe(no_mangle)]
 extern "C" fn potom_resize(fd: i32, length: i64) -> i64 {
     call(fs::RESIZE, fd as u64, length as u64, 0, 0)
@@ -143,4 +142,35 @@ extern "C" fn potom_resize(fd: i32, length: i64) -> i64 {
 #[unsafe(no_mangle)]
 extern "C" fn potom_seconds() -> i64 {
     (abi::syscall(2, 0, 0) / 1_000_000_000) as i64
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn potom_unlink(path: *const u8, length: usize) -> i64 {
+    call(fs::UNLINK, path.addr() as u64, length as u64, 0, 0)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn potom_getcwd(out: *mut u8, capacity: usize) -> i64 {
+    call(fs::GETCWD, out.addr() as u64, capacity as u64, 0, 0)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn potom_canonicalize(
+    path: *const u8,
+    length: usize,
+    out: *mut u8,
+    capacity: usize,
+) -> i64 {
+    call(
+        fs::CANONICALIZE,
+        path.addr() as u64,
+        length as u64,
+        out.addr() as u64,
+        capacity as u64,
+    )
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn potom_epoch() -> i64 {
+    abi::syscall(4, 0, 0) as i64
 }
