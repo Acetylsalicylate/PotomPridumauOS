@@ -2,7 +2,9 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <libgen.h>
 #include <limits.h>
+#include <sys/resource.h>
 #include <locale.h>
 #include <math.h>
 #include <stdio.h>
@@ -291,4 +293,47 @@ _Noreturn void __assert_fail(const char *test, const char *file, unsigned line, 
 {
     fprintf(stderr, "%s:%u: %s: assertion failed: %s\n", file, line, function, test);
     abort();
+}
+
+int getrusage(__rusage_who_t who, struct rusage *usage)
+{
+    memset(usage, 0, sizeof *usage);
+    errno = ENOSYS;
+    return -1;
+}
+
+static char *trim_path(char *path)
+{
+    if (!path || !*path) return NULL;
+    size_t n = strlen(path);
+    while (n > 1 && path[n - 1] == '/') path[--n] = 0;
+    return strrchr(path, '/');
+}
+
+char *basename(char *path)
+{
+    char *slash = trim_path(path);
+    if (!path || !*path) return ".";
+    return slash && slash[1] ? slash + 1 : path;
+}
+
+char *dirname(char *path)
+{
+    char *slash = trim_path(path);
+    if (!slash) return ".";
+    while (slash > path && slash[-1] == '/') --slash;
+    slash[slash == path] = 0;
+    return path;
+}
+
+char *ctime_r(const time_t *value, char *out)
+{
+    static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    static const char days[] = "SunMonTueWedThuFriSat";
+    struct tm *t = localtime(value);
+    int day = ((*value / 86400 + 4) % 7 + 7) % 7;
+    snprintf(out, 26, "%.3s %.3s %2d %02d:%02d:%02d %04d\n", days + day * 3,
+             months + t->tm_mon * 3, t->tm_mday, t->tm_hour, t->tm_min,
+             t->tm_sec, t->tm_year + 1900);
+    return out;
 }

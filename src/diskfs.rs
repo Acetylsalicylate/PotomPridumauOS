@@ -399,6 +399,23 @@ pub(crate) fn size(volume: &Volume<'_>, path: &str) -> Result<u64, i64> {
     Ok(attributes & u64::from(u32::MAX))
 }
 
+pub(crate) fn with_reader<T>(
+    volume: &Volume<'_>,
+    path: &str,
+    f: impl FnOnce(&mut dyn FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<T, i64>,
+) -> Result<T, i64> {
+    let mut file = file(volume, path)?;
+    let mut position = 0;
+    f(&mut |at, out| {
+        if position != at {
+            file.seek(SeekFrom::Start(at as u64)).map_err(errno)?;
+        }
+        file.read_exact(out).map_err(errno)?;
+        position = at + out.len();
+        Ok(())
+    })
+}
+
 pub(crate) fn read(
     volume: &Volume<'_>,
     path: &str,

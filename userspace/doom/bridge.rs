@@ -174,3 +174,34 @@ extern "C" fn potom_canonicalize(
 extern "C" fn potom_epoch() -> i64 {
     abi::syscall(4, 0, 0) as i64
 }
+
+#[path = "../src/process_abi.rs"]
+#[allow(dead_code)]
+mod process;
+
+// The serial shell uses synchronous RUN. Desktop tasks use SPAWN + WAIT.
+#[unsafe(no_mangle)]
+extern "C" fn potom_run(path: *const u8, len: usize, args: *const u8, size: usize) -> i64 {
+    let managed = call(process::GETPID, 0, 0, 0, 0) >= 0;
+    let number = if managed {
+        process::SPAWN
+    } else {
+        process::RUN
+    };
+    let pid = call(
+        number,
+        path.addr() as u64,
+        len as u64,
+        args.addr() as u64,
+        size as u64,
+    );
+    if !managed || pid < 0 {
+        return pid;
+    }
+    loop {
+        let status = call(process::WAIT, pid as u64, 1, 0, 0);
+        if status != process::WAIT_PENDING as i64 {
+            return status;
+        }
+    }
+}

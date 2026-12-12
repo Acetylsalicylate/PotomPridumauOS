@@ -46,8 +46,13 @@ def read_tree(directory):
     }
 
 
-def main(directory, image, utilities, video, doom_data):
+def main(directory, image, utilities, video, doom_data, sdk):
     tree = read_tree(directory)
+    if sdk:
+        for name, files in read_tree(sdk).items():
+            if name in tree:
+                raise ValueError(f"SDK directory conflicts with rootfs entry {name!r}")
+            tree[name] = files
     if utilities:
         binaries = tree.setdefault(b"bin", {})
         if not isinstance(binaries, dict):
@@ -86,10 +91,11 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("image", type=Path)
     parser.add_argument("utilities", type=Path, nargs="*")
+    parser.add_argument("--sdk", type=Path)
     parser.add_argument("--video", type=Path)
     parser.add_argument("--doom-data", type=Path)
     args = parser.parse_args()
     try:
-        main(args.directory, args.image, args.utilities, args.video, args.doom_data)
+        main(args.directory, args.image, args.utilities, args.video, args.doom_data, args.sdk)
     except (OSError, ValueError, struct.error, RecursionError) as error:
         raise SystemExit(f"rootfs: {error}")

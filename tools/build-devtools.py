@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Build Lua, the minimal MicroPython port, and TinyCC for the guest."""
+"""Build Lua, the minimal MicroPython port, GNU as and slimcc for the guest."""
+import hashlib
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
 import sys
+import tarfile
+import tempfile
 
 REPO = Path(__file__).resolve().parent.parent
 USER = REPO / "userspace"
@@ -31,7 +33,9 @@ SOURCES = {
         "https://github.com/micropython/micropython.git",
         "78ff170de9e32c79db6e64d3e33d2bd60002bdcd",
     ),
-    "tinycc": ("https://github.com/TinyCC/tinycc.git", "79ba990875c3c316f8cd06672896063e38f40887"),
+    "slimcc": ("https://github.com/fuhsnn/slimcc.git", "838d9fb56fe33ab18a6a2daf40bc4050acffc039"),
+    "binutils": ("https://ftp.gnu.org/gnu/binutils/binutils-2.44.tar.xz",
+                 "ce2017e059d63e67ddb9240e9d4ec49c2893605035cd60e92ad53177f4377237"),
 }
 
 
@@ -43,6 +47,15 @@ def fetch(name, destination):
     url, revision = SOURCES[name]
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+        if name == "binutils":
+            archive = Path(tmp) / "binutils.tar.xz"
+            run("curl", "-fL", url, "-o", archive)
+            if hashlib.sha256(archive.read_bytes()).hexdigest() != revision:
+                raise ValueError("invalid Binutils checksum")
+            with tarfile.open(archive) as tar:
+                tar.extractall(tmp, filter="data")
+            (Path(tmp) / "binutils-2.44").rename(destination)
+            return
         checkout = Path(tmp) / name
         run("git", "init", "-q", checkout)
         run("git", "-C", checkout, "fetch", "--depth", "1", url, revision)
@@ -74,7 +87,7 @@ def build(name, source, output):
         "--gc-sections", "-o", pending,
     ]
 
-    if name in {"lua", "tcc"}:
+    if name in {"lua", "slimcc", "as"}:
         sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
         libm = sysroot / "lib/rustlib/src/rust/library/compiler-builtins/libm/src/lib.rs"
         math = work / "libmath.a"
@@ -98,24 +111,56 @@ def build(name, source, output):
         run("make", "-C", port, f"BUILD={archive.parent}", f"MICROPY_SOURCE={source}",
             f"POTOM_ABI={ABI}", f"CC={CC}")
         run("ld", *link, *common, archive)
-    elif name == "tcc":
-        tree = work / "source"
-        shutil.copytree(source, tree, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
-        header = tree / "tcc.h"
-        header.write_text(header.read_text().replace(
-            "#if defined _WIN32 == defined TCC_TARGET_PE",
-            "#if !defined(POTOM_CROSS) && defined _WIN32 == defined TCC_TARGET_PE", 1))
-        version = (tree / "VERSION").read_text().strip()
-        (tree / "config.h").write_text(
-            f'#define TCC_VERSION "{version}"\n#define CONFIG_TCCDIR "/lib/tcc"\n'
-            '#define CC_NAME CC_gcc\n')
-        converter = work / "c2str"
-        run(os.environ.get("HOSTCC", "cc"), "-DC2STR", tree / "conftest.c", "-o", converter)
-        run(converter, tree / "include/tccdefs.h", tree / "tccdefs_.h")
-        options = ["-I", tree, "-DTCC_TARGET_X86_64", "-DPOTOM_CROSS",
-                   "-DCONFIG_TCC_STATIC", "-DCONFIG_TCC_SEMLOCK=0", "-DCONFIG_TCC_PREDEFS=1", f'-DPOTOM_TCC_VERSION="{version}"']
-        objects = [compile_c(path, *options) for path in (tree / "libtcc.c", PORT / "tcc-main.c")]
-        run("ld", *link, *objects, *common, math)
+    elif name == "slimcc":
+        main = work / "main.c"
+        run("patch", "-o", main, source / "main.c", PORT / "slimcc.patch")
+        options = ["-I", source, "-DBOOTSTRAP_NO_FENV", '-DSLIMCC_VERSTR="slimcc 838d9fb (PotomPridumauOS)"']
+        sources = [p for p in sorted(source.glob("*.c")) if p.name not in {"main.c", "platform.c"}]
+        objects = [compile_c(p, *options) for p in [main, *sources, PORT / "slim-platform.c"]]
+        libgcc = subprocess.check_output([CC, "-print-libgcc-file-name"], text=True).strip()
+        run("ld", *link, *objects, *common, math, libgcc)
+        sdk = output.parent.parent / "sdk"
+        lib = sdk / "lib"
+        lib.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(common[0], lib / "start.o")
+        run("ld", "-r", "-o", lib / "libc.o", common[1], bridge)
+        shutil.copytree(source / "slimcc_headers/include", sdk / "include", dirs_exist_ok=True)
+        shutil.copytree(PORT / "include", sdk / "include", dirs_exist_ok=True, copy_function=shutil.copy)
+        shutil.copyfile(source / "LICENSE", lib / "slimcc.LICENSE")
+    elif name == "as":
+        gas = work.parent / "gas-elf"
+        gas.mkdir(exist_ok=True)
+        if not (gas / "Makefile").exists():
+            run(source / "configure", "--target=x86_64-elf", "--disable-nls", "--disable-werror",
+                "--disable-gprof", "--disable-ld", "--disable-binutils", "--disable-gdb",
+                "--disable-sim", "--disable-shared", "--without-zstd", "--without-zlib",
+                "--disable-plugins", "--disable-gprofng", f"CC={CC}",
+                "CFLAGS=-O2 -ffunction-sections -fdata-sections -fno-pie -no-pie -mcmodel=large "
+                "-mno-red-zone -fno-stack-protector -ffreestanding", cwd=gas)
+        # configure runs on Linux, but guest processes have no TLS base.
+        # Python does not inherit the outer make jobserver file descriptors.
+        env = {k: v for k, v in os.environ.items() if k not in {"MAKEFLAGS", "MFLAGS"}}
+        run("make", "-j8", "configure-bfd", cwd=gas, env=env)
+        config = gas / "bfd/config.h"
+        lines = config.read_text().splitlines(keepends=True)
+        adapted = "".join("#define TLS\n" if line.startswith("#define TLS ") else line for line in lines)
+        if adapted != "".join(lines):
+            config.write_text(adapted)
+        run("make", "-j8", "all-gas", cwd=gas, env=env)
+        objects = sorted((gas / "gas").glob("*.o")) + sorted((gas / "gas/config").glob("*.o"))
+        # Linux configure sees glibc, but the guest needs libiberty's fallbacks.
+        for filename in ("getopt.c", "getopt1.c", "fnmatch.c"):
+            src = work / filename
+            src.write_text((source / "libiberty" / filename).read_text()
+                           .replace("defined __GLIBC__ && __GLIBC__ >= 2", "0")
+                           .replace("!defined (__GNU_LIBRARY__)", "1"))
+            objects.append(compile_c(src, "-I", source / "include", "-DHAVE_STRING_H=1"))
+        objects.append(compile_c(PORT / "gas-compat.c"))
+        run("ld", *link, "--defsym=__isoc23_sscanf=__isoc99_sscanf", *objects, *common, gas / "opcodes/.libs/libopcodes.a",
+            gas / "bfd/.libs/libbfd.a", gas / "libiberty/libiberty.a", gas / "zlib/libz.a", math)
+        lib = output.parent.parent / "sdk/lib"
+        lib.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / "COPYING3", lib / "as.COPYING")
     else:
         raise ValueError(f"unsupported tool: {name}")
     pending.replace(output)

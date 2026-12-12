@@ -82,10 +82,17 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
     };
     let builtin =
         unsafe { linked_bytes(&raw const builtin_user_start, &raw const builtin_user_end) };
-    let builtin_status = (|| {
+    let builtin_status: Result<i64, VirtualMemoryError> = (|| {
         let space = UserSpace::new()?;
         space.map(USER_BASE, builtin, false, true)?;
-        run(&space, USER_BASE, 0, 0)
+        map_stack(&space)?;
+        Ok(run(Image {
+            space,
+            entry: USER_BASE,
+            stack: USER_END - 8,
+            argc: 0,
+            argv: 0,
+        }))
     })();
     report("built-in", builtin_status.map_err(ElfError::from));
 
@@ -102,11 +109,8 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
         // during the session independently of userspace frame ownership.
         check_example_frames();
         const PATH: &str = "/bin/desktop";
-        match fs::executable(PATH.as_bytes()) {
-            Ok(elf) => {
-                let program = load_image(elf, core::iter::once(PATH.as_bytes()));
-                report("desktop", program.map(user_tasks::run));
-            }
+        match load_image(PATH.as_bytes(), core::iter::once(PATH.as_bytes())) {
+            Ok(image) => report("desktop", Ok(user_tasks::run(image))),
             Err(error) => debug::log(
                 Level::Error,
                 format_args!("{PATH} could not be opened ({error})"),
@@ -116,8 +120,8 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
     }
     if arguments.clone().any(|word| word == "--gui") {
         const PATH: &str = "/bin/gui-demo";
-        match fs::executable(PATH.as_bytes()) {
-            Ok(elf) => run_elf("GUI", elf, PATH, core::iter::empty()),
+        match load_image(PATH.as_bytes(), core::iter::once(PATH.as_bytes())) {
+            Ok(image) => report("GUI", Ok(run(image))),
             Err(error) => debug::log(
                 Level::Error,
                 format_args!("{PATH} could not be opened ({error})"),
@@ -142,13 +146,21 @@ unsafe fn linked_bytes(start: *const u8, end: *const u8) -> &'static [u8] {
     unsafe { slice::from_raw_parts(start, end.addr() - start.addr()) }
 }
 
-fn run(space: &UserSpace, entry: u64, argc: usize, argv: u64) -> Result<i64, VirtualMemoryError> {
-    map_stack(space)?;
-    // Match SysV function-entry alignment, with a zero return address.
-    let status = unsafe { user_enter(entry, USER_END - 8, space.root(), argc, argv) };
-    audio::reset_process(0);
+fn run(image: Image) -> i64 {
+    let status = unsafe {
+        user_enter(
+            image.entry,
+            image.stack,
+            image.space.root(),
+            image.argc,
+            image.argv,
+        )
+    };
+    if !fs::child_active() {
+        audio::reset_process(0);
+    }
     fs::reset_process();
-    Ok(status)
+    status
 }
 
 fn map_stack(space: &UserSpace) -> Result<(), VirtualMemoryError> {
@@ -160,12 +172,12 @@ fn map_stack(space: &UserSpace) -> Result<(), VirtualMemoryError> {
 
 fn run_elf<'a>(label: &str, elf: &[u8], name: &'a str, arguments: impl Iterator<Item = &'a str>) {
     let result = (|| {
-        let (space, entry) = load_elf(elf)?;
-        let argc = map_arguments(
-            &space,
-            core::iter::once(name).chain(arguments).map(str::as_bytes),
-        )?;
-        Ok(run(&space, entry, argc, ARGV_PAGE)?)
+        let loaded = load_elf(elf.len(), &mut |at, out| {
+            out.copy_from_slice(&elf[at..at + out.len()]);
+            Ok(())
+        })?;
+        let args = core::iter::once(name).chain(arguments).map(str::as_bytes);
+        Ok(run(prepare_image(loaded, args)?))
     })();
     report(label, result);
 }
@@ -299,22 +311,13 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
 
 fn run_child(path: u64, path_len: u64, args: u64, args_len: u64) -> i64 {
     let result = (|| {
-        if fs::child_active() {
+        if !fs::can_run_child() {
             return Err(-95);
         }
         let image = program(path, path_len, args, args_len)?;
 
         fs::begin_child();
-        let status = unsafe {
-            user_enter(
-                image.entry,
-                image.stack,
-                image.space.root(),
-                image.argc,
-                image.argv,
-            )
-        };
-        fs::reset_process();
+        let status = run(image);
         Ok(if status == FAULT_STATUS {
             process_abi::RUN_FAULT as i64
         } else {
@@ -333,20 +336,25 @@ fn program(path: u64, path_len: u64, args: u64, args_len: u64) -> Result<Image, 
             if !args.is_empty() && !args.ends_with(&[0]) {
                 return Err(-22);
             }
-            let elf = fs::executable(path)?;
             let arguments = args
                 .split_inclusive(|&byte| byte == 0)
                 .map(|arg| &arg[..arg.len() - 1]);
-            load_image(elf, core::iter::once(path).chain(arguments)).map_err(ElfError::errno)
+            load_image(path, core::iter::once(path).chain(arguments))
         })
     })
 }
 
-fn load_image<'a>(
-    elf: &[u8],
+fn load_image<'a>(path: &[u8], arguments: impl Iterator<Item = &'a [u8]>) -> Result<Image, i64> {
+    let loaded = fs::with_executable(path, |size, read| {
+        load_elf(size, read).map_err(ElfError::errno)
+    })?;
+    prepare_image(loaded, arguments).map_err(ElfError::errno)
+}
+
+fn prepare_image<'a>(
+    (space, entry): (UserSpace, u64),
     arguments: impl Iterator<Item = &'a [u8]>,
 ) -> Result<Image, ElfError> {
-    let (space, entry) = load_elf(elf)?;
     let argc = map_arguments(&space, arguments)?;
     map_stack(&space)?;
     Ok(Image {
@@ -402,6 +410,7 @@ fn read(address: u64, length: u64) -> i64 {
 }
 
 enum ElfError {
+    Io(i64),
     InvalidImage,
     TooManyArguments,
     UnsupportedImage,
@@ -411,6 +420,7 @@ enum ElfError {
 impl ElfError {
     fn errno(self) -> i64 {
         match self {
+            Self::Io(code) => code,
             Self::TooManyArguments => -7,
             Self::Memory(VirtualMemoryError::PhysicalMemory(
                 crate::mem::FrameAllocatorError::OutOfMemory,
@@ -430,6 +440,7 @@ impl From<VirtualMemoryError> for ElfError {
 impl core::fmt::Display for ElfError {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Io(code) => write!(formatter, "ELF read error {code}"),
             Self::TooManyArguments => {
                 formatter.write_str("argument list exceeds one page or 64 entries")
             }
@@ -447,7 +458,15 @@ fn field<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], ElfErro
         .ok_or(ElfError::InvalidImage)
 }
 
-fn load_elf(bytes: &[u8]) -> Result<(UserSpace, u64), ElfError> {
+fn load_elf(
+    size: usize,
+    read: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), i64>,
+) -> Result<(UserSpace, u64), ElfError> {
+    if size < 64 {
+        return Err(ElfError::InvalidImage);
+    }
+    let bytes = &mut [0; 64];
+    read(0, bytes).map_err(ElfError::Io)?;
     if field::<7>(bytes, 0)? != *b"\x7fELF\x02\x01\x01"
         || u16::from_le_bytes(field(bytes, 16)?) != 2
         || u16::from_le_bytes(field(bytes, 18)?) != 62
@@ -463,12 +482,15 @@ fn load_elf(bytes: &[u8]) -> Result<(UserSpace, u64), ElfError> {
     let headers_end = headers
         .checked_add(count * 56)
         .ok_or(ElfError::InvalidImage)?;
-    let headers = bytes
-        .get(headers..headers_end)
-        .ok_or(ElfError::InvalidImage)?;
+    if headers_end > size {
+        return Err(ElfError::InvalidImage);
+    }
     let space = UserSpace::new()?;
     let mut valid_entry = false;
-    for header in headers.chunks_exact(56) {
+    let mut page = [0; PAGE_SIZE];
+    for at in (headers..headers_end).step_by(56) {
+        let header = &mut [0; 56];
+        read(at, header).map_err(ElfError::Io)?;
         match u32::from_le_bytes(field(header, 0)?) {
             2 | 3 | 7 => return Err(ElfError::UnsupportedImage), // Dynamic linking, interpreter, TLS.
             1 => {}
@@ -504,12 +526,16 @@ fn load_elf(bytes: &[u8]) -> Result<(UserSpace, u64), ElfError> {
         let file_end = offset
             .checked_add(file_size)
             .ok_or(ElfError::InvalidImage)?;
-        let contents = bytes.get(offset..file_end).ok_or(ElfError::InvalidImage)?;
+        if file_end > size {
+            return Err(ElfError::InvalidImage);
+        }
         for address in (start..end).step_by(PAGE_SIZE) {
             let relative = (address - start) as usize;
-            let page_contents = contents
-                .get(relative..contents.len().min(relative + PAGE_SIZE))
-                .unwrap_or_default();
+            let len = file_size.saturating_sub(relative).min(PAGE_SIZE);
+            let page_contents = &mut page[..len];
+            if len != 0 {
+                read(offset + relative, page_contents).map_err(ElfError::Io)?;
+            }
             space.map(address, page_contents, writable, executable)?;
         }
         valid_entry |= executable && (start..start + file_size as u64).contains(&entry);

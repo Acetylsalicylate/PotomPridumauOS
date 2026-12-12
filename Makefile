@@ -12,9 +12,11 @@ BUILD_DIR := build
 ISO_DIR   := $(BUILD_DIR)/isodir
 USER_ELF  := $(BUILD_DIR)/hello.elf
 STD_ELF   := $(BUILD_DIR)/std-demo.elf
-UTILITY_ELFS := $(addprefix $(BUILD_DIR)/bin/,echo pwd wc tail grep sort uniq stat gui-demo desktop desktop-counter desktop-clock std-demo bad-apple)
+UTILITY_ELFS := $(addprefix $(BUILD_DIR)/bin/,ld echo pwd wc tail grep sort uniq stat gui-demo desktop desktop-counter desktop-clock std-demo bad-apple)
 C_APP_ELFS := $(addprefix $(BUILD_DIR)/bin/,head kilo)
 DEVTOOLS_SRC ?= $(BUILD_DIR)/devtools-src
+SLIMCC_SDK := $(addprefix $(BUILD_DIR)/sdk/,lib/start.o lib/libc.o lib/slimcc.LICENSE) \
+              $(patsubst userspace/devtools/%,$(BUILD_DIR)/sdk/%,$(wildcard userspace/devtools/include/*.h))
 DEVTOOLS_ELFS :=
 ifneq ($(wildcard $(DEVTOOLS_SRC)/lua/lua.h),)
 DEVTOOLS_ELFS += $(BUILD_DIR)/bin/lua
@@ -22,8 +24,11 @@ endif
 ifneq ($(wildcard $(DEVTOOLS_SRC)/micropython/py/py.mk),)
 DEVTOOLS_ELFS += $(BUILD_DIR)/bin/micropython
 endif
-ifneq ($(wildcard $(DEVTOOLS_SRC)/tinycc/libtcc.h),)
-DEVTOOLS_ELFS += $(BUILD_DIR)/bin/tcc
+TOOLCHAIN_SOURCES := $(wildcard $(DEVTOOLS_SRC)/slimcc/slimcc.h $(DEVTOOLS_SRC)/binutils-2.44/configure)
+ifneq ($(strip $(filter test-toolchain devtools,$(MAKECMDGOALS)) $(TOOLCHAIN_SOURCES)),)
+DEVTOOLS_ELFS += $(BUILD_DIR)/bin/slimcc $(BUILD_DIR)/bin/as
+SDK_ARGS := --sdk $(BUILD_DIR)/sdk
+SDK_FILES := $(SLIMCC_SDK) $(BUILD_DIR)/sdk/lib/as.COPYING
 endif
 ROOTFS_DIR ?= rootfs
 DOOM_SRC ?= $(BUILD_DIR)/id-doom
@@ -51,7 +56,7 @@ USB_ISO   := $(BUILD_DIR)/PotomPridumauOS-usb.iso
 GUI_ISO   := $(BUILD_DIR)/PotomPridumauOS-gui.iso
 DESKTOP_ISO := $(BUILD_DIR)/PotomPridumauOS-desktop.iso
 
-.PHONY: all devtools devtools-source rust run run-audio run-fs run-usb run-usb-host run-gui run-desktop doom-source doom-data run-doom disk clean force-rootfs
+.PHONY: all test-toolchain devtools devtools-source rust run run-audio run-fs run-usb run-usb-host run-gui run-desktop doom-source doom-data run-doom disk clean force-rootfs
 
 all: $(ISO)
 
@@ -78,11 +83,14 @@ $(C_APP_ELFS) &: tools/build-c-apps.py userspace/linker.ld userspace/doom/bridge
 	CC="$(CC)" python3 tools/build-c-apps.py $(BUILD_DIR)/bin
 
 DEVTOOLS_DEPS := tools/build-devtools.py userspace/linker.ld userspace/doom/bridge.rs userspace/doom/platform.h \
-                 $(wildcard userspace/src/*_abi.rs userspace/libc/* userspace/devtools/* userspace/devtools/micropython/*)
+                 $(wildcard userspace/src/*_abi.rs userspace/libc/* userspace/devtools/* userspace/devtools/include/* userspace/devtools/micropython/*)
 
-devtools: $(addprefix $(BUILD_DIR)/bin/,lua micropython tcc)
+devtools: $(addprefix $(BUILD_DIR)/bin/,lua micropython slimcc as ld) $(SDK_FILES)
 
-devtools-source: $(addsuffix /.git/HEAD,$(addprefix $(DEVTOOLS_SRC)/,lua micropython tinycc))
+test-toolchain: $(FS_ISO)
+	python3 tools/test-toolchain.py $<
+
+devtools-source: $(addsuffix /.git/HEAD,$(addprefix $(DEVTOOLS_SRC)/,lua micropython slimcc)) $(DEVTOOLS_SRC)/binutils-2.44/configure
 
 $(DEVTOOLS_SRC)/%/.git/HEAD:
 	python3 tools/build-devtools.py --fetch "$*" "$(DEVTOOLS_SRC)/$*"
@@ -94,11 +102,17 @@ $(BUILD_DIR)/bin/micropython: $(DEVTOOLS_SRC)/micropython/.git/HEAD $(DEVTOOLS_D
                              $(wildcard $(DEVTOOLS_SRC)/micropython/py/*.[ch])
 	CC="$(CC)" python3 tools/build-devtools.py micropython "$(DEVTOOLS_SRC)/micropython" "$@"
 
-$(BUILD_DIR)/bin/tcc: $(DEVTOOLS_SRC)/tinycc/.git/HEAD $(DEVTOOLS_DEPS) $(wildcard $(DEVTOOLS_SRC)/tinycc/*.[ch])
-	CC="$(CC)" python3 tools/build-devtools.py tcc "$(DEVTOOLS_SRC)/tinycc" "$@"
+$(DEVTOOLS_SRC)/binutils-2.44/configure:
+	python3 tools/build-devtools.py --fetch binutils "$(DEVTOOLS_SRC)/binutils-2.44"
 
-$(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(C_APP_ELFS) $(DEVTOOLS_ELFS) $(DOOM_ELF) $(DOOM_ASSETS) $(VIDEO) force-rootfs | $(BUILD_DIR)
-	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(C_APP_ELFS) $(DEVTOOLS_ELFS) $(DOOM_ELF) \
+$(BUILD_DIR)/bin/as $(BUILD_DIR)/sdk/lib/as.COPYING &: $(DEVTOOLS_SRC)/binutils-2.44/configure $(DEVTOOLS_DEPS)
+	CC="$(CC)" python3 tools/build-devtools.py as "$(DEVTOOLS_SRC)/binutils-2.44" "$(BUILD_DIR)/bin/as"
+
+$(BUILD_DIR)/bin/slimcc $(SLIMCC_SDK) &: $(DEVTOOLS_SRC)/slimcc/.git/HEAD $(DEVTOOLS_DEPS) $(wildcard $(DEVTOOLS_SRC)/slimcc/*.[ch])
+	CC="$(CC)" python3 tools/build-devtools.py slimcc "$(DEVTOOLS_SRC)/slimcc" "$(BUILD_DIR)/bin/slimcc"
+
+$(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(C_APP_ELFS) $(DEVTOOLS_ELFS) $(SDK_FILES) $(DOOM_ELF) $(DOOM_ASSETS) $(VIDEO) force-rootfs | $(BUILD_DIR)
+	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(C_APP_ELFS) $(DEVTOOLS_ELFS) $(DOOM_ELF) $(SDK_ARGS) \
 		$(if $(VIDEO),--video $(VIDEO)) $(if $(DOOM_ASSETS),--doom-data $(dir $(DOOM_ASSETS)))
 
 $(BUILD_DIR)/bin/doom: tools/build-doom.py userspace/linker.ld userspace/src/abi.rs \

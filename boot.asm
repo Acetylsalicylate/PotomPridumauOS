@@ -457,6 +457,8 @@ user_interrupt_stack: resb 65536
 user_interrupt_stack_top:
 child_interrupt_stack: resb 65536
 child_interrupt_stack_top:
+grandchild_interrupt_stack: resb 65536
+grandchild_interrupt_stack_top:
 saved_kernel_rsp: resq 1
 
 section .rodata
@@ -542,7 +544,8 @@ user_tss_init:
     mov [rsp + 528], r9
     test rax, rax
     jz %%enter
-    lea r9, [rel child_interrupt_stack_top]
+    ; RUN permits two nested children, each with its own 64 KiB stack.
+    add r9, child_interrupt_stack_top - user_interrupt_stack_top
     mov [rel user_tss + 4], r9
 %%enter:
     mov [rel saved_kernel_rsp], rsp

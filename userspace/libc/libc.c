@@ -254,13 +254,60 @@ int mkdir(const char *path, mode_t mode)
     return potom_mkdir(path, strlen(path)) < 0 ? -1 : 0;
 }
 
-typedef struct { int fd, eof, error; } Stream;
-static Stream console_in = {0, 0}, console_out = {1, 0}, console_error = {2, 0};
+typedef struct {
+    int fd, eof, error, pushed;
+    char **bytes;
+    size_t *length, capacity, position;
+} Stream;
+
+FILE *open_memstream(char **bytes, size_t *length)
+{
+    Stream *stream = malloc(sizeof *stream);
+    if (!stream) return NULL;
+    *bytes = malloc(1);
+    if (!*bytes) { free(stream); return NULL; }
+    **bytes = 0;
+    *length = 0;
+    *stream = (Stream){.fd = -1, .bytes = bytes, .length = length, .capacity = 1};
+    return (FILE *)stream;
+}
+
+int fileno(FILE *file) { return ((Stream *)file)->fd; }
+int fgetc(FILE *file) { return getc(file); }
+
+int ungetc(int c, FILE *file)
+{
+    Stream *stream = (Stream *)file;
+    if (c == EOF || stream->pushed) return EOF;
+    stream->eof = 0;
+    stream->pushed = (unsigned char)c + 1;
+    return stream->pushed - 1;
+}
+
+char *fgets(char *s, int n, FILE *file)
+{
+    if (n <= 0) return NULL;
+    int i = 0;
+    while (i < n - 1) {
+        int c = getc(file);
+        if (c == EOF) {
+            if (!i || ferror(file)) return NULL;
+            break;
+        }
+        s[i++] = c;
+        if (c == '\n') break;
+    }
+    s[i] = 0;
+    return s;
+}
+
+static Stream console_in = {.fd = 0}, console_out = {.fd = 1}, console_error = {.fd = 2};
 FILE *stdin = (FILE *)&console_in, *stdout = (FILE *)&console_out, *stderr = (FILE *)&console_error;
 
 FILE *fopen(const char *path, const char *mode)
 {
-    int fd = open(path, mode[0] == 'w' ? O_WRONLY | O_CREAT | O_TRUNC : O_RDONLY);
+    int fd = open(path, (strchr(mode, '+') ? O_RDWR : mode[0] == 'r' ? O_RDONLY : O_WRONLY)
+                  | (mode[0] == 'w' ? O_CREAT | O_TRUNC : mode[0] == 'a' ? O_CREAT | O_APPEND : 0));
     if (fd < 0) return NULL;
     FILE *stream = fdopen(fd, mode);
     if (!stream) close(fd);
@@ -282,7 +329,7 @@ int fclose(FILE *file)
 {
     int result;
     if (file == stdin || file == stdout || file == stderr) return 0;
-    result = close(((Stream *)file)->fd);
+    result = ((Stream *)file)->bytes ? 0 : close(fileno(file));
     free(file);
     return result;
 }
@@ -290,10 +337,17 @@ int fclose(FILE *file)
 size_t fread(void *buffer, size_t size, size_t count, FILE *file)
 {
     Stream *stream = (Stream *)file;
-    if (!size || count > SIZE_MAX / size) return 0;
-    ssize_t result = read(stream->fd, buffer, count * size);
+    if (!size || !count || count > SIZE_MAX / size) return 0;
+    size_t prefix = 0;
+    if (stream->pushed) {
+        *(unsigned char *)buffer = stream->pushed - 1;
+        stream->pushed = 0;
+        prefix = 1;
+    }
+    ssize_t result = read(stream->fd, (char *)buffer + prefix, count * size - prefix);
     if (result < 0) stream->error = 1;
-    if (result == 0 && count) stream->eof = 1;
+    if (result >= 0 && (size_t)result + prefix < count * size) stream->eof = 1;
+    if (result >= 0) result += prefix;
     return result < 0 ? 0 : (size_t)result / size;
 }
 
@@ -306,12 +360,27 @@ int getc(FILE *file)
 int fseek(FILE *file, long offset, int origin)
 {
     Stream *stream = (Stream *)file;
+    if (stream->bytes) {
+        long base = origin == SEEK_SET ? 0 : origin == SEEK_CUR ? stream->position : *stream->length;
+        if (__builtin_add_overflow(base, offset, &offset) || offset < 0) return -1;
+        stream->position = offset;
+        return 0;
+    }
+    if (origin == SEEK_CUR && stream->pushed && __builtin_sub_overflow(offset, 1L, &offset))
+        return -1;
     if (lseek(stream->fd, offset, origin) < 0) return -1;
+    stream->pushed = 0;
     stream->eof = 0;
     return 0;
 }
 
-long ftell(FILE *file) { return lseek(((Stream *)file)->fd, 0, SEEK_CUR); }
+long ftell(FILE *file)
+{
+    Stream *s = (Stream *)file;
+    if (s->bytes) return (long)s->position;
+    long pos = lseek(s->fd, 0, SEEK_CUR);
+    return pos > 0 && s->pushed ? pos - 1 : pos;
+}
 int feof(FILE *file) { return ((Stream *)file)->eof; }
 int fflush(FILE *file) { (void)file; return 0; }
 void setbuf(FILE *file, char *buffer) { (void)file; (void)buffer; }
@@ -374,15 +443,28 @@ static int build_print(char *buffer, size_t capacity, const char *format, va_lis
     while (*format) {
         if (*format != '%') { emit(&out, *format++); continue; }
         ++format;
+        int plus = *format == '+';
+        if (plus) ++format;
+        int alternate = *format == '#';
+        if (alternate) ++format;
         char padding = *format == '0' ? '0' : ' ';
         unsigned width = 0, precision = 0;
         int has_precision;
         while (*format >= '0' && *format <= '9') width = width * 10 + *format++ - '0';
+        if (*format == '*') { int w = va_arg(args, int); width = w > 0 ? w : 0; ++format; }
         has_precision = *format == '.';
         if (has_precision) {
             ++format;
+            if (*format == '*') {
+                int n = va_arg(args, int);
+                has_precision = n >= 0;
+                precision = n;
+                ++format;
+            }
             while (*format >= '0' && *format <= '9') precision = precision * 10 + *format++ - '0';
         }
+        int extended = *format == 'L';
+        if (extended) ++format;
         int wide = 0;
         if (*format == 'l' || *format == 'z' || *format == 't' || *format == 'j') {
             char modifier = *format++;
@@ -404,7 +486,7 @@ static int build_print(char *buffer, size_t capacity, const char *format, va_lis
         if (kind == 'c') { emit(&out, va_arg(args, int)); continue; }
         if (kind == 'f' || kind == 'F' || kind == 'e' || kind == 'E'
             || kind == 'g' || kind == 'G' || kind == 'a' || kind == 'A') {
-            double value = va_arg(args, double);
+            double value = extended ? (double)va_arg(args, long double) : va_arg(args, double);
             char number[384];
             int length = potom_format_float
                 ? potom_format_float(number, sizeof(number), value, kind,
@@ -415,7 +497,7 @@ static int build_print(char *buffer, size_t capacity, const char *format, va_lis
             for (int i = 0; i < length; ++i) emit(&out, number[i]);
             continue;
         }
-        unsigned base = kind == 'x' || kind == 'X' || kind == 'p' ? 16 : 10;
+        unsigned base = kind == 'x' || kind == 'X' || kind == 'p' ? 16 : kind == 'o' ? 8 : 10;
         unsigned long number;
         int negative = 0;
         if (kind == 'p') {
@@ -425,12 +507,14 @@ static int build_print(char *buffer, size_t capacity, const char *format, va_lis
             long signed_number = wide ? va_arg(args, long) : va_arg(args, int);
             negative = signed_number < 0;
             number = negative ? 0UL - (unsigned long)signed_number : (unsigned long)signed_number;
-        } else if (kind == 'u' || kind == 'x' || kind == 'X') {
+        } else if (kind == 'o' || kind == 'u' || kind == 'x' || kind == 'X') {
             number = wide ? va_arg(args, unsigned long) : va_arg(args, unsigned);
         } else {
             emit(&out, '?');
             continue;
         }
+        if (plus && !negative && (kind == 'd' || kind == 'i')) emit(&out, '+');
+        if (alternate && number && base == 16) { emit(&out, '0'); emit(&out, kind); }
         char digits[32];
         unsigned n = 0;
         const char *alphabet = kind == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
@@ -451,9 +535,20 @@ static int build_print(char *buffer, size_t capacity, const char *format, va_lis
 int vfprintf(FILE *file, const char *format, va_list args)
 {
     char bytes[2048];
-    int count = build_print(bytes, sizeof bytes, format, args);
-    size_t length = count < (int)sizeof bytes ? count : sizeof bytes - 1;
-    return write(((Stream *)file)->fd, bytes, length) == (ssize_t)length ? count : -1;
+    va_list copy;
+    va_copy(copy, args);
+    int count = build_print(bytes, sizeof bytes, format, copy);
+    va_end(copy);
+    if (count < 0) return -1;
+    char *data = bytes;
+    if ((size_t)count >= sizeof bytes) {
+        data = malloc((size_t)count + 1);
+        if (!data) return -1;
+        build_print(data, (size_t)count + 1, format, args);
+    }
+    int ok = fwrite(data, 1, count, file) == (size_t)count;
+    if (data != bytes) free(data);
+    return ok ? count : -1;
 }
 
 int fprintf(FILE *file, const char *format, ...)
@@ -537,7 +632,27 @@ int ferror(FILE *file) { return ((Stream *)file)->error; }
 size_t fwrite(const void *buffer, size_t size, size_t count, FILE *file)
 {
     Stream *stream = (Stream *)file;
-    if (!size || count > SIZE_MAX / size) return 0;
+    if (!size || !count || count > SIZE_MAX / size) return 0;
+    if (stream->bytes) {
+        size_t len = size * count;
+        if (len >= SIZE_MAX - stream->position) { stream->error = 1; return 0; }
+        size_t end = stream->position + len;
+        if (end >= stream->capacity) {
+            size_t cap = end < SIZE_MAX / 2 ? 2 * (end + 1) : end + 1;
+            char *p = realloc(*stream->bytes, cap);
+            if (!p) { stream->error = 1; return 0; }
+            *stream->bytes = p;
+            stream->capacity = cap;
+        }
+        char *p = *stream->bytes;
+        if (stream->position > *stream->length)
+            memset(p + *stream->length, 0, stream->position - *stream->length);
+        memcpy(p + stream->position, buffer, len);
+        stream->position = end;
+        if (end > *stream->length) *stream->length = end;
+        p[*stream->length] = 0;
+        return count;
+    }
     ssize_t result = write(stream->fd, buffer, size * count);
     if (result < 0 || (size_t)result < size * count) stream->error = 1;
     return result < 0 ? 0 : (size_t)result / size;
@@ -651,4 +766,73 @@ FILE *freopen64(const char *path, const char *mode, FILE *file)
     }
     fclose(file);
     return fopen(path, mode);
+}
+
+void *calloc(size_t n, size_t size)
+{
+    if (size && n > SIZE_MAX / size) { errno = ENOMEM; return NULL; }
+    void *p = malloc(n * size);
+    return p ? memset(p, 0, n * size) : NULL;
+}
+
+size_t strnlen(const char *s, size_t limit)
+{
+    size_t n = 0;
+    while (n < limit && s[n]) n++;
+    return n;
+}
+
+char *strndup(const char *s, size_t n)
+{
+    n = strnlen(s, n);
+    char *p = malloc(n + 1);
+    if (p) { memcpy(p, s, n); p[n] = 0; }
+    return p;
+}
+
+char *strdup(const char *s) { return strndup(s, SIZE_MAX); }
+
+size_t strcspn(const char *s, const char *reject)
+{
+    size_t i = 0;
+    while (s[i] && !strchr(reject, s[i])) i++;
+    return i;
+}
+
+char *strtok(char *s, const char *sep)
+{
+    static char *next;
+    if (!s) s = next;
+    if (!s) return NULL;
+    while (*s && strchr(sep, *s)) s++;
+    next = s + strcspn(s, sep);
+    if (*next) *next++ = 0;
+    return *s ? s : NULL;
+}
+
+int stat(const char *path, struct stat *info)
+{
+    int64_t result = potom_stat(path, strlen(path));
+    if (result < 0) { errno = -result; return -1; }
+    memset(info, 0, sizeof *info);
+    info->st_size = (uint32_t)result;
+    info->st_mode = (result & (1LL << 32) ? S_IFDIR : S_IFREG) | 0444;
+    if (!(result & (1LL << 33))) info->st_mode |= 0222;
+    return 0;
+}
+
+int vsprintf(char *s, const char *fmt, va_list ap)
+{
+    return build_print(s, SIZE_MAX, fmt, ap);
+}
+
+int vasprintf(char **s, const char *fmt, va_list ap)
+{
+    size_t len;
+    FILE *out = open_memstream(s, &len);
+    if (!out) return -1;
+    int result = vfprintf(out, fmt, ap);
+    fclose(out);
+    if (result < 0) { free(*s); *s = NULL; }
+    return result;
 }

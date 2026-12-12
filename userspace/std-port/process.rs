@@ -17,7 +17,7 @@ fn call(number: u64, a: u64, b: u64, c: u64, d: u64) -> io::Result<u64> {
     }
 }
 
-/// Run a boot filesystem ELF and wait for it to finish.
+/// Run a static ELF and wait for it to finish.
 ///
 /// The child inherits the current directory and the terminal streams.
 /// The result contains the exit code, or `None` if the child faulted.

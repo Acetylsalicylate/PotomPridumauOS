@@ -132,7 +132,8 @@ fn command(words: &[String], player: &mut Player) -> io::Result<bool> {
             println!("grep [-n] PATTERN FILE     stat PATH ...");
             println!("sort FILE     uniq FILE     kilo FILE");
             println!("play [MP3/WAV]    stop");
-            println!("Optional development tools: lua, micropython, tcc");
+            println!("ld [-e ENTRY] [-o FILE] OBJECT...");
+            println!("Optional development tools: lua, micropython, slimcc, as");
         }
         ["play"] => player.play("/music/snp1.mp3")?,
         ["play", path] => player.play(path)?,

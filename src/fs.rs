@@ -294,7 +294,7 @@ struct ProcessStorage {
     state: UnsafeCell<Filesystem>,
 }
 
-const FIRST_TASK_SLOT: usize = 2;
+const FIRST_TASK_SLOT: usize = 3;
 
 struct Filesystem {
     disk: Option<diskfs::MountedDisk>,
@@ -325,7 +325,7 @@ fn with_fs<T>(f: impl FnOnce(&mut Filesystem) -> T) -> T {
 pub(crate) fn reset_process() {
     with_fs(|fs| {
         reset(&mut fs.processes[fs.active]);
-        fs.active = 0;
+        fs.active = fs.active.saturating_sub(1);
     });
 }
 
@@ -357,7 +357,7 @@ pub(crate) fn reset_task(slot: usize) {
 }
 
 pub(crate) fn child_active() -> bool {
-    with_fs(|fs| fs.active == 1)
+    with_fs(|fs| fs.active != 0 && fs.active < FIRST_TASK_SLOT)
 }
 
 pub(crate) fn is_terminal(fd: u64) -> i64 {
@@ -373,21 +373,49 @@ pub(crate) fn is_terminal(fd: u64) -> i64 {
     })
 }
 
+pub(crate) fn can_run_child() -> bool {
+    with_fs(|fs| fs.active + 1 < FIRST_TASK_SLOT)
+}
+
 pub(crate) fn begin_child() {
     with_fs(|fs| {
-        assert_eq!(fs.active, 0);
-        fs.processes[1].cwd = fs.processes[0].cwd.clone();
-        fs.active = 1;
+        assert!(fs.active + 1 < FIRST_TASK_SLOT);
+        fs.processes[fs.active + 1].cwd = fs.processes[fs.active].cwd.clone();
+        fs.active += 1;
     });
 }
 
-pub(crate) fn executable(path: &[u8]) -> Result<&'static [u8], i64> {
+// Keep the filesystem locked until the loader has copied all PT_LOAD pages.
+// No disk-backed buffer or file handle survives the callback.
+pub(crate) fn with_executable<T>(
+    path: &[u8],
+    load: impl FnOnce(usize, &mut dyn FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<T, i64>,
+) -> Result<T, i64> {
     with_fs(|fs| {
         with_volume(fs.disk.as_mut(), |volume| {
-            let (location, _) = resolve(volume, &fs.processes[fs.active].cwd, path, false)?;
+            let (location, attr) = resolve(volume, &fs.processes[fs.active].cwd, path, false)?;
+            let attr = attr.ok_or(NOT_FOUND)?;
+            if is_dir(attr) {
+                return Err(IS_DIR);
+            }
             match location {
-                Location::Boot(offset) => entry(offset).unwrap().data.ok_or(IS_DIR),
-                Location::Fat(_) => Err(-13),
+                Location::Boot(offset) => {
+                    let data = entry(offset).unwrap().data.ok_or(IS_DIR)?;
+                    load(data.len(), &mut |at, out| {
+                        out.copy_from_slice(
+                            data.get(at..)
+                                .and_then(|s| s.get(..out.len()))
+                                .ok_or(-8i64)?,
+                        );
+                        Ok(())
+                    })
+                }
+                Location::Fat(path) => {
+                    let volume = volume.ok_or(-19i64)?;
+                    diskfs::with_reader(volume, path.as_str(), |read| {
+                        load(attr as u32 as usize, read)
+                    })
+                }
             }
         })
     })
