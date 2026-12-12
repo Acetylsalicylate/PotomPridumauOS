@@ -10,6 +10,11 @@ use std_demo::desktop::{HEIGHT, Input, Surface, WIDTH, send_input};
 use std_demo::graphics::{Canvas, Rect, pointer, present, shift};
 use std_demo::terminal_window::{self, Terminal};
 
+#[path = "desktop/geometry.rs"]
+mod geometry;
+use geometry::Drag;
+
+const DOOM: &str = "/data/bin/doom";
 const BACKGROUND: u32 = 0x142333;
 const BAR: u16 = 44;
 const TITLE: u16 = 32;
@@ -67,8 +72,8 @@ fn shortcut(index: usize) -> Rect {
     Rect::new(4, BAR + 16 + index as u16 * 92, 96, 82)
 }
 
-fn paint_shortcuts(canvas: &mut Canvas<'_>, hover: Option<usize>) {
-    for (index, item) in SHORTCUTS.iter().enumerate() {
+fn paint_shortcuts(canvas: &mut Canvas<'_>, hover: Option<usize>, count: usize) {
+    for (index, item) in SHORTCUTS[..count].iter().enumerate() {
         let tile = shortcut(index);
         if hover == Some(index) {
             canvas.fill(tile, 0x25415b);
@@ -107,6 +112,8 @@ struct Window {
     pid: u32,
     title: &'static str,
     bounds: Rect,
+    restore: Option<Rect>,
+    minimized: bool,
     content: Content,
     outgoing: VecDeque<Input>,
 }
@@ -116,6 +123,8 @@ impl Window {
         Self {
             pid,
             title,
+            restore: None,
+            minimized: false,
             bounds: Rect::new(x, y, WINDOW_WIDTH, WINDOW_HEIGHT),
             content: Content::App(Surface::new(0xdce4eb)),
             outgoing: VecDeque::new(),
@@ -131,9 +140,39 @@ impl Window {
         )
     }
 
-    fn close_button(&self) -> Rect {
+    fn viewport(&self) -> Rect {
+        let area = self.content();
+        let scale = (u32::from(area.width) * 1024 / u32::from(WIDTH))
+            .min(u32::from(area.height) * 1024 / u32::from(HEIGHT));
+        let width = (scale * u32::from(WIDTH) / 1024) as u16;
+        let height = (scale * u32::from(HEIGHT) / 1024) as u16;
         Rect::new(
-            self.bounds.x + self.bounds.width - 30,
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        )
+    }
+
+    fn resize(&mut self, bounds: Rect) {
+        self.bounds = bounds;
+        let area = self.content();
+        if let Content::Console(terminal) = &mut self.content {
+            terminal.resize(area);
+        }
+    }
+
+    fn task(&self) -> Rect {
+        let slot = SHORTCUTS
+            .iter()
+            .position(|item| item.label == self.title)
+            .unwrap();
+        Rect::new(220 + slot as u16 * 126, 6, 120, 30)
+    }
+
+    fn button(&self, index: u16) -> Rect {
+        Rect::new(
+            self.bounds.x + self.bounds.width - 30 - index * 29,
             self.bounds.y + 5,
             23,
             22,
@@ -208,14 +247,56 @@ impl Window {
             if focused { 0x245668 } else { 0x35485b },
         );
         canvas.text(x + 12, y + 10, self.title, 2, 0xffffff);
-        let close = self.close_button();
-        canvas.fill(close, 0x203449);
+        let close = self.button(0);
+        canvas.fill(close, if focused { 0xa43f50 } else { 0x203449 });
+        let max = self.button(1);
+        let min = self.button(2);
+        canvas.fill(min, 0x203449);
+        canvas.fill(Rect::new(min.x + 6, min.y + 14, 11, 2), 0xffffff);
+        canvas.fill(max, 0x203449);
+        if self.restore.is_some() {
+            canvas.fill(Rect::new(max.x + 9, max.y + 4, 10, 9), 0xffffff);
+            canvas.fill(Rect::new(max.x + 10, max.y + 6, 8, 6), 0x203449);
+        }
+        let offset = if self.restore.is_some() { 2 } else { 0 };
+        canvas.fill(
+            Rect::new(max.x + 6 - offset, max.y + 6 + offset, 11, 10),
+            0xffffff,
+        );
+        canvas.fill(
+            Rect::new(max.x + 7 - offset, max.y + 8 + offset, 9, 7),
+            0x203449,
+        );
         canvas.text(close.x + 6, close.y + 4, "X", 2, 0xe9f3fc);
         match &self.content {
-            Content::App(surface) => canvas.surface(self.content(), &surface.pixels, SCALE),
+            Content::App(surface) => {
+                canvas.fill(self.content(), 0x142333);
+                canvas.scaled_surface(self.viewport(), &surface.pixels, WIDTH, HEIGHT);
+            }
             Content::Console(terminal) => terminal.paint(canvas, self.content(), focused),
         }
+        if self.restore.is_none() {
+            for row in 0..4 {
+                canvas.fill(
+                    Rect::new(x + width - 4 - row * 3, y + height - 4, 2, 2),
+                    0x528b9c,
+                );
+                canvas.fill(
+                    Rect::new(x + width - 13 + row * 3, y + height - 4 - row * 3, 2, 2),
+                    0x528b9c,
+                );
+            }
+        }
     }
+}
+
+fn cursor_damage(cursor: Rect) -> Rect {
+    Rect::new(
+        cursor.x.saturating_sub(8),
+        cursor.y.saturating_sub(8),
+        24,
+        24,
+    )
 }
 
 struct Desktop {
@@ -224,14 +305,53 @@ struct Desktop {
     cursor: Rect,
     damage: Option<Rect>,
     left: bool,
-    dragging: Option<u32>,
+    dragging: Option<Drag>,
+    doom_installed: bool,
     captured: Option<u32>,
     key_owner: [Option<u32>; 512],
     status: &'static str,
 }
 
 impl Desktop {
+    fn shortcut_count(&self) -> usize {
+        SHORTCUTS.len() - usize::from(!self.doom_installed)
+    }
+
+    fn refresh_packages(&mut self) {
+        let installed = Path::new(DOOM).is_file();
+        if self.doom_installed != installed {
+            self.doom_installed = installed;
+            self.status = "";
+            self.invalidate(self.screen);
+        }
+    }
+
+    fn minimize(&mut self) {
+        let mut window = self.windows.pop().unwrap();
+        window.minimized = true;
+        self.windows.insert(0, window);
+        self.invalidate(self.screen);
+    }
+
+    fn maximize(&mut self) {
+        let window = self.windows.last_mut().unwrap();
+        let bounds = window.restore.take().unwrap_or_else(|| {
+            window.restore = Some(window.bounds);
+            Rect::new(0, BAR, self.screen.width, self.screen.height - BAR)
+        });
+        window.resize(bounds);
+        self.invalidate(self.screen);
+    }
+
+    fn active(&self) -> Option<&Window> {
+        self.windows.last().filter(|w| !w.minimized)
+    }
+
     fn launch(&mut self, index: usize) -> io::Result<()> {
+        self.status = "";
+        self.invalidate(self.screen);
+        self.dragging = None;
+
         match index {
             0 => self.open_terminal()?,
             1 | 2 => {
@@ -248,15 +368,11 @@ impl Desktop {
                     let x = (self.screen.width - WINDOW_WIDTH * 2 - 32) / 2
                         + (index as u16 - 1) * (WINDOW_WIDTH + 32);
                     let window = Window::new(pid, title, x, BAR + 12);
-                    self.invalidate(window.damage());
-                    if let Some(old) = self.windows.last() {
-                        self.invalidate(old.damage());
-                    }
                     self.windows.push(window);
                 }
             }
             3 => self.foreground("/bin/bad-apple", &[]),
-            4 if Path::new("/data/bin/doom").exists() => self.foreground("/data/bin/doom", &[]),
+            4 if Path::new(DOOM).is_file() => self.foreground(DOOM, &[]),
             4 => self.status = "INSTALL DOOM WITH postman -i doom",
             _ => unreachable!(),
         }
@@ -264,7 +380,7 @@ impl Desktop {
     }
 
     fn terminal_fullscreen(&self) -> bool {
-        matches!(self.windows.last().map(|window| &window.content),
+        matches!(self.active().map(|window| &window.content),
             Some(Content::Console(terminal)) if terminal.fullscreen())
     }
 
@@ -291,11 +407,11 @@ impl Desktop {
     }
 
     fn focus(&mut self, index: usize) {
-        if index + 1 != self.windows.len() {
-            let window = self.windows.remove(index);
-            self.invalidate(self.windows.last().unwrap().damage());
-            self.invalidate(window.damage());
+        if index + 1 != self.windows.len() || self.windows[index].minimized {
+            let mut window = self.windows.remove(index);
+            window.minimized = false;
             self.windows.push(window);
+            self.invalidate(self.screen);
         }
     }
 
@@ -309,12 +425,11 @@ impl Desktop {
             return Ok(());
         }
         let pid = terminal::spawn(Path::new("/bin/std-demo"), &["--shell"])?;
-        if let Some(window) = self.windows.last() {
-            self.invalidate(window.damage());
-        }
         let window = Window {
             pid,
             title: "TERMINAL",
+            restore: None,
+            minimized: false,
             bounds: Rect::new(
                 (self.screen.width - TERMINAL_WIDTH) / 2,
                 self.screen.height - TERMINAL_HEIGHT - 44,
@@ -324,15 +439,14 @@ impl Desktop {
             content: Content::Console(Terminal::new()),
             outgoing: VecDeque::new(),
         };
-        self.invalidate(window.damage());
         self.windows.push(window);
         Ok(())
     }
 
     fn key(&mut self, code: u16, pressed: bool, text: Option<char>) {
         if code == 0x0f && !self.terminal_fullscreen() {
-            if pressed && self.windows.len() > 1 {
-                self.focus(0);
+            if pressed && let Some(index) = self.windows.iter().position(|w| !w.minimized) {
+                self.focus(index);
             }
             return;
         }
@@ -340,15 +454,15 @@ impl Desktop {
             return;
         };
         if owner.is_none()
-            && let Some(window) = self.windows.last_mut()
+            && let Some(window) = self.windows.last_mut().filter(|w| !w.minimized)
             && let Content::Console(terminal) = &mut window.content
         {
             if pressed && terminal.fullscreen() {
                 terminal.application_key(code, text);
             } else if pressed {
                 match code {
-                    0x149 => terminal.scroll(12),
-                    0x151 => terminal.scroll(-12),
+                    0x149 => terminal.page(1),
+                    0x151 => terminal.page(-1),
                     _ => {
                         if let Some(byte) = text {
                             terminal.key(byte);
@@ -361,7 +475,12 @@ impl Desktop {
             return;
         }
         let target = if pressed {
-            *owner = owner.or_else(|| self.windows.last().map(|window| window.pid));
+            *owner = owner.or_else(|| {
+                self.windows
+                    .last()
+                    .filter(|w| !w.minimized)
+                    .map(|window| window.pid)
+            });
             *owner
         } else {
             owner.take()
@@ -383,11 +502,11 @@ impl Desktop {
         if self
             .windows
             .iter()
-            .any(|window| window.bounds.contains(x, y))
+            .any(|window| !window.minimized && window.bounds.contains(x, y))
         {
             return None;
         }
-        (0..SHORTCUTS.len()).find(|&index| shortcut(index).contains(x, y))
+        (0..self.shortcut_count()).find(|&index| shortcut(index).contains(x, y))
     }
 
     fn mouse(&mut self, dx: i32, dy: i32, buttons: u8, wheel: i32) -> io::Result<()> {
@@ -396,7 +515,7 @@ impl Desktop {
         self.cursor.x = shift(old_cursor.x, dx, self.screen.width - 1);
         self.cursor.y = shift(old_cursor.y, dy, self.screen.height - 1);
         if old_cursor != self.cursor {
-            self.invalidate(old_cursor.union(self.cursor));
+            self.invalidate(cursor_damage(old_cursor).union(cursor_damage(self.cursor)));
         }
         let left = buttons & 1 != 0;
         let press = left && !self.left;
@@ -409,24 +528,37 @@ impl Desktop {
             }
         }
 
-        if let Some(pid) = self.dragging {
+        if let Some(drag) = self.dragging {
             if !left {
                 self.dragging = None;
-            } else if let Some(window) = self.windows.iter_mut().find(|window| window.pid == pid) {
-                let old = window.damage();
-                window.bounds.x = shift(
-                    window.bounds.x,
-                    i32::from(self.cursor.x) - i32::from(old_cursor.x),
-                    self.screen.width - window.bounds.width,
-                );
-                window.bounds.y = shift(
-                    window.bounds.y,
-                    i32::from(self.cursor.y) - i32::from(old_cursor.y),
-                    self.screen.height - window.bounds.height,
-                )
-                .max(BAR);
-                let damage = old.union(window.damage());
-                self.invalidate(damage);
+            }
+            if let Some(window) = self
+                .windows
+                .iter_mut()
+                .find(|window| window.pid == drag.pid)
+            {
+                let minimum = match window.content {
+                    Content::Console(_) => (
+                        terminal_window::MIN_WIDTH + 4,
+                        terminal_window::MIN_HEIGHT + TITLE + 2,
+                    ),
+                    Content::App(_) => (200, HEIGHT + TITLE + 2),
+                };
+                let bounds = drag.bounds(x, y, self.screen, minimum);
+                if window.bounds != bounds {
+                    let old = window.damage();
+                    window.resize(bounds);
+                    let damage = old.union(window.damage());
+                    self.invalidate(damage);
+                }
+            }
+            return Ok(());
+        }
+        if press && let Some(index) = self.windows.iter().position(|w| w.task().contains(x, y)) {
+            if index + 1 == self.windows.len() && !self.windows[index].minimized {
+                self.minimize();
+            } else {
+                self.focus(index);
             }
             return Ok(());
         }
@@ -437,19 +569,29 @@ impl Desktop {
             && let Some(index) = self
                 .windows
                 .iter()
-                .rposition(|window| window.bounds.contains(x, y))
+                .rposition(|window| !window.minimized && window.bounds.contains(x, y))
         {
             self.focus(index);
             let window = self.windows.last_mut().unwrap();
-            if window.close_button().contains(x, y) {
+            if window.button(0).contains(x, y) {
                 if matches!(window.content, Content::Console(_)) {
                     return os::terminate(window.pid);
                 }
                 window.enqueue(Input::Close);
                 return Ok(());
             }
-            if y < window.bounds.y + TITLE {
-                self.dragging = Some(window.pid);
+            if window.button(1).contains(x, y) {
+                self.maximize();
+                return Ok(());
+            }
+            if window.button(2).contains(x, y) {
+                self.minimize();
+                return Ok(());
+            }
+            if window.restore.is_none()
+                && let Some(drag) = Drag::start(window.pid, window.bounds, x, y)
+            {
+                self.dragging = Some(drag);
                 return Ok(());
             }
             if window.content().contains(x, y) {
@@ -464,7 +606,7 @@ impl Desktop {
             self.windows
                 .iter()
                 .rev()
-                .find(|window| window.bounds.contains(x, y))
+                .find(|window| !window.minimized && window.bounds.contains(x, y))
                 .map(|window| window.pid)
         });
         if let Some(window) = self
@@ -473,8 +615,12 @@ impl Desktop {
             .find(|window| Some(window.pid) == target)
         {
             let content = window.content();
-            let (local_x, local_y) = if content.contains(x, y) {
-                ((x - content.x) / SCALE, (y - content.y) / SCALE)
+            let view = window.viewport();
+            let (local_x, local_y) = if view.contains(x, y) {
+                (
+                    ((x - view.x) as u32 * WIDTH as u32 / view.width as u32) as u16,
+                    ((y - view.y) as u32 * HEIGHT as u32 / view.height as u32) as u16,
+                )
             } else {
                 (u16::MAX, u16::MAX)
             };
@@ -506,12 +652,16 @@ impl Desktop {
             if let Some(status) = os::try_wait(window.pid)? {
                 let window = self.windows.remove(index);
                 println!("desktop: {} {status:?}", window.title);
+                self.invalidate(window.task());
                 self.invalidate(window.damage());
                 if self.captured == Some(window.pid) {
                     self.captured = None;
                 }
-                if self.dragging == Some(window.pid) {
+                if self.dragging.is_some_and(|drag| drag.pid == window.pid) {
                     self.dragging = None;
+                }
+                if matches!(window.content, Content::Console(_)) {
+                    self.refresh_packages();
                 }
                 if index == self.windows.len() {
                     if let Some(window) = self.windows.last() {
@@ -529,7 +679,11 @@ impl Desktop {
         canvas.fill(Rect::new(0, 0, self.screen.width, BAR), 0x1f3348);
         canvas.fill(Rect::new(0, BAR - 2, self.screen.width, 2), 0x438d99);
         canvas.text(20, 14, "POTOMPRIDUMAUOS", 2, 0xffffff);
-        paint_shortcuts(canvas, self.shortcut_at(self.cursor.x, self.cursor.y));
+        paint_shortcuts(
+            canvas,
+            self.shortcut_at(self.cursor.x, self.cursor.y),
+            self.shortcut_count(),
+        );
         canvas.text(
             20,
             self.screen.height - 32,
@@ -542,9 +696,44 @@ impl Desktop {
             0xadc4d4,
         );
         for (index, window) in self.windows.iter().enumerate() {
-            window.paint(canvas, index + 1 == self.windows.len());
+            let focused = index + 1 == self.windows.len() && !window.minimized;
+            let task = window.task();
+            canvas.fill(task, if focused { 0x276576 } else { 0x142333 });
+            canvas.text(
+                task.x + 12,
+                task.y + 8,
+                window.title,
+                2,
+                if window.minimized { 0x8da4b8 } else { 0xffffff },
+            );
+            if !window.minimized {
+                canvas.fill(
+                    Rect::new(task.x, task.y + 28, task.width, 2),
+                    if focused { 0x65e3ce } else { 0x548297 },
+                );
+                if canvas.area.intersection(window.damage()).is_some() {
+                    window.paint(canvas, focused);
+                }
+            }
         }
-        pointer(canvas, self.cursor);
+        let (x, y) = (self.cursor.x, self.cursor.y);
+        let drag = self.dragging.or_else(|| {
+            if self.captured.is_some() {
+                return None;
+            }
+            let window = self
+                .windows
+                .iter()
+                .rev()
+                .find(|w| !w.minimized && w.bounds.contains(x, y))?;
+            if window.restore.is_some() {
+                return None;
+            }
+            Drag::start(window.pid, window.bounds, x, y)
+        });
+        if !drag.is_some_and(|d| d.paint_resize_cursor(canvas, x, y)) {
+            pointer(canvas, self.cursor);
+        }
     }
 }
 
@@ -572,6 +761,7 @@ fn run() -> io::Result<()> {
         damage: Some(screen),
         left: false,
         dragging: None,
+        doom_installed: Path::new(DOOM).is_file(),
         captured: None,
         key_owner: [None; 512],
         status: "",
@@ -590,6 +780,7 @@ fn run() -> io::Result<()> {
                 .find(|window| window.pid == sender)
                 && let Content::App(surface) = &mut window.content
                 && surface.receive(sender, &packet[..length])
+                && !window.minimized
             {
                 let content = window.content();
                 desktop.invalidate(content);
@@ -600,11 +791,14 @@ fn run() -> io::Result<()> {
             if let Content::Console(terminal) = &mut window.content
                 && terminal.read()?
             {
-                terminal_damage = Some(window.content());
+                terminal_damage = Some((window.content(), window.minimized));
             }
         }
-        if let Some(damage) = terminal_damage {
-            desktop.invalidate(damage);
+        if let Some((damage, hidden)) = terminal_damage {
+            desktop.refresh_packages();
+            if !hidden {
+                desktop.invalidate(damage);
+            }
         }
         desktop.reap()?;
         for _ in 0..32 {

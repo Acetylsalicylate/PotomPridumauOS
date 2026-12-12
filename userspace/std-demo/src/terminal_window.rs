@@ -13,10 +13,8 @@ const PADDING: u16 = 12;
 pub const WIDTH: u16 = COLUMNS as u16 * CELL_WIDTH + 2 * PADDING;
 pub const HEIGHT: u16 = ROWS as u16 * CELL_HEIGHT + 2 * PADDING;
 
-struct Line {
-    cells: [char; COLUMNS],
-    wrapped: bool,
-}
+pub const MIN_WIDTH: u16 = WIDTH / 2 + PADDING;
+pub const MIN_HEIGHT: u16 = HEIGHT / 2 + PADDING;
 
 struct Screen {
     cells: [[char; COLUMNS]; ROWS],
@@ -79,7 +77,10 @@ enum Escape {
 }
 
 pub struct Terminal {
-    lines: VecDeque<Line>,
+    // Keep hard line breaks so resizing never loses text at soft wraps.
+    lines: VecDeque<Vec<char>>,
+    columns: usize,
+    rows: usize,
     column: usize,
     scroll: usize,
     input: VecDeque<u8>,
@@ -93,6 +94,8 @@ impl Terminal {
     pub fn new() -> Self {
         let mut terminal = Self {
             lines: VecDeque::new(),
+            columns: COLUMNS,
+            rows: ROWS,
             column: 0,
             scroll: 0,
             input: VecDeque::new(),
@@ -101,18 +104,32 @@ impl Terminal {
             utf8: [0; 4],
             utf8_len: 0,
         };
-        terminal.newline(false);
+        terminal.newline();
         terminal
     }
 
-    fn newline(&mut self, wrapped: bool) {
+    pub fn resize(&mut self, area: Rect) {
+        self.columns = usize::from((area.width - 2 * PADDING) / CELL_WIDTH);
+        self.rows = usize::from((area.height - 2 * PADDING) / CELL_HEIGHT);
+        self.scroll(0);
+    }
+
+    pub fn page(&mut self, direction: i32) {
+        self.scroll(direction * (self.rows as i32 - 1));
+    }
+
+    fn visual_rows(&self) -> usize {
+        self.lines
+            .iter()
+            .map(|line| line.len().div_ceil(self.columns).max(1))
+            .sum()
+    }
+
+    fn newline(&mut self) {
         if self.lines.len() == HISTORY {
             self.lines.pop_front();
         }
-        self.lines.push_back(Line {
-            cells: [' '; COLUMNS],
-            wrapped,
-        });
+        self.lines.push_back(Vec::new());
         self.column = 0;
         if self.scroll != 0 {
             self.scroll(1);
@@ -120,11 +137,21 @@ impl Terminal {
     }
 
     fn put(&mut self, character: char) {
-        if self.column == COLUMNS {
-            self.newline(true);
+        let line = self.lines.back_mut().unwrap();
+        if self.column == line.len() {
+            // Bound output from programs that never emit a newline.
+            if line.len() == HISTORY * COLUMNS {
+                line.drain(..self.columns);
+                self.column -= self.columns;
+            }
+            line.push(character);
+        } else {
+            line[self.column] = character;
         }
-        self.lines.back_mut().unwrap().cells[self.column] = character;
         self.column += 1;
+        if self.scroll != 0 && self.column > 1 && (self.column - 1) % self.columns == 0 {
+            self.scroll(1);
+        }
     }
 
     fn output_byte(&mut self, byte: u8) {
@@ -186,13 +213,9 @@ impl Terminal {
             return;
         }
         match character {
-            '\n' => self.newline(false),
+            '\n' => self.newline(),
             '\r' => self.column = 0,
             '\x08' if self.column != 0 => self.column -= 1,
-            '\x08' if self.lines.len() > 1 && self.lines.back().unwrap().wrapped => {
-                self.lines.pop_back();
-                self.column = COLUMNS - 1;
-            }
             '\t' => {
                 for _ in 0..4 - self.column % 4 {
                     self.put(' ');
@@ -269,28 +292,36 @@ impl Terminal {
         self.scroll = self
             .scroll
             .saturating_add_signed(rows as isize)
-            .min(self.lines.len().saturating_sub(ROWS));
+            .min(self.visual_rows().saturating_sub(self.rows));
     }
 
     pub fn paint(&self, canvas: &mut Canvas<'_>, area: Rect, focused: bool) {
         canvas.fill(area, 0x0d1926);
         if let Some(screen) = &self.screen {
+            // Alternate-screen programs expect a fixed 49x13 TTY.
+            let scale = if area.width >= WIDTH && area.height >= HEIGHT {
+                2
+            } else {
+                1
+            };
+            let cell_width = CELL_WIDTH * scale / 2;
+            let cell_height = CELL_HEIGHT * scale / 2;
             for (row, line) in screen.cells.iter().enumerate() {
                 let text: String = line.iter().collect();
                 canvas.text(
                     area.x + PADDING,
-                    area.y + PADDING + row as u16 * CELL_HEIGHT,
+                    area.y + PADDING + row as u16 * cell_height,
                     text.trim_end(),
-                    2,
+                    scale,
                     0xdceadc,
                 );
             }
             if focused && screen.cursor && screen.column < COLUMNS {
                 canvas.fill(
                     Rect::new(
-                        area.x + PADDING + screen.column as u16 * CELL_WIDTH,
-                        area.y + PADDING + (screen.row as u16 + 1) * CELL_HEIGHT - 2,
-                        CELL_WIDTH - 2,
+                        area.x + PADDING + screen.column as u16 * cell_width,
+                        area.y + PADDING + (screen.row as u16 + 1) * cell_height - 2,
+                        cell_width - 2,
                         2,
                     ),
                     0x86dba9,
@@ -298,28 +329,37 @@ impl Terminal {
             }
             return;
         }
-        let end = self.lines.len() - self.scroll;
-        let start = end.saturating_sub(ROWS);
-        for (row, line) in self.lines.range(start..end).enumerate() {
-            let text: String = line.cells.iter().collect();
-            canvas.text(
-                area.x + PADDING,
-                area.y + PADDING + row as u16 * CELL_HEIGHT,
-                text.trim_end(),
-                2,
-                0xdceadc,
-            );
-        }
-        if focused && self.scroll == 0 && self.column < COLUMNS {
-            canvas.fill(
-                Rect::new(
-                    area.x + PADDING + self.column as u16 * CELL_WIDTH,
-                    area.y + PADDING + (end - start) as u16 * CELL_HEIGHT - 2,
-                    CELL_WIDTH - 2,
-                    2,
-                ),
-                0x86dba9,
-            );
+        let total = self.visual_rows();
+        let end = total.saturating_sub(self.scroll);
+        let start = end.saturating_sub(self.rows);
+        let mut base = 0;
+        for (index, line) in self.lines.iter().enumerate() {
+            let count = line.len().div_ceil(self.columns).max(1);
+            for part in start.saturating_sub(base)..count.min(end.saturating_sub(base)) {
+                let y = area.y + PADDING + (base + part - start) as u16 * CELL_HEIGHT;
+                if u32::from(y) >= canvas.area.bottom()
+                    || u32::from(y + CELL_HEIGHT) <= u32::from(canvas.area.y)
+                {
+                    continue;
+                }
+                let offset = part * self.columns;
+                let text: String = line[offset..line.len().min(offset + self.columns)]
+                    .iter()
+                    .collect();
+                canvas.text(area.x + PADDING, y, text.trim_end(), 2, 0xdceadc);
+                if focused
+                    && self.scroll == 0
+                    && index + 1 == self.lines.len()
+                    && self.column / self.columns == part
+                {
+                    let x = area.x + PADDING + (self.column % self.columns) as u16 * CELL_WIDTH;
+                    canvas.fill(
+                        Rect::new(x, y + CELL_HEIGHT - 2, CELL_WIDTH - 2, 2),
+                        0x86dba9,
+                    );
+                }
+            }
+            base += count;
         }
     }
 }

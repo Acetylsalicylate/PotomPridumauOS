@@ -70,7 +70,7 @@ $(USER_ELF): userspace/Cargo.toml userspace/Cargo.lock userspace/build.rs usersp
 
 $(STD_ELF) $(UTILITY_ELFS) &: Makefile userspace/linker.ld $(wildcard userspace/src/*_abi.rs) userspace/src/abi.rs userspace/src/heap.rs \
            $(wildcard userspace/vendor/*/Cargo.toml userspace/vendor/*/src/*.rs userspace/vendor/*/src/*/*.rs) \
-           $(wildcard userspace/std-port/* userspace/gui-toolkit/Cargo.toml userspace/gui-toolkit/src/*.rs userspace/std-demo/Cargo.* userspace/std-demo/src/*.rs userspace/std-demo/src/bin/*.rs) | $(BUILD_DIR)
+           $(wildcard userspace/std-port/* userspace/gui-toolkit/Cargo.toml userspace/gui-toolkit/src/*.rs userspace/std-demo/Cargo.* userspace/std-demo/src/*.rs userspace/std-demo/src/bin/*.rs userspace/std-demo/src/bin/desktop/*.rs) | $(BUILD_DIR)
 	python3 userspace/std-port/build.py $(STD_ELF) $(UTILITY_ELFS)
 
 ifneq ($(VIDEO),)

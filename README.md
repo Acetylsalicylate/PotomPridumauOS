@@ -323,10 +323,14 @@ space. This boot mode runs one foreground graphical application.
 
 ### Desktop in QEMU
 
-The default boot starts the desktop with a terminal, counter and clock.
+The desktop starts with shortcuts for the terminal, counter, clock and video.
 The terminal runs the same shell as the serial recovery console. Click a
-window or press Tab to focus it. Drag a title bar to move a window and
-use its **X** button to close it. F1 opens or focuses the terminal,
+window or press Tab to focus it. Drag the title bar to move a window or
+drag edges and corners to resize it. Title bar controls minimize, maximize,
+restore and close windows. Click a window on the top bar to bring it forward
+or minimize the active window. The Doom shortcut appears after
+`postman -i doom` and disappears after `postman -r doom`.
+F1 opens or focuses the terminal,
 Page Up and Page Down scroll its output and Esc ends the session.
 
 The compositor owns the framebuffer and raw PS/2 input. Each application

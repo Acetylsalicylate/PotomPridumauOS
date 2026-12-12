@@ -158,6 +158,27 @@ impl Canvas<'_> {
             }
         }
     }
+
+    /// Nearest-neighbour mapping in destination coordinates, including partial repaints.
+    pub fn scaled_surface(&mut self, rect: Rect, pixels: &[u32], width: u16, height: u16) {
+        let Some(clipped) = self.area.intersection(rect) else {
+            return;
+        };
+        if width == 0 || height == 0 || usize::from(width) * usize::from(height) > pixels.len() {
+            return;
+        }
+        for y in u32::from(clipped.y)..clipped.bottom() {
+            let row = (y - u32::from(rect.y)) * u32::from(height) / u32::from(rect.height);
+            let src = row as usize * usize::from(width);
+            let dst = (y - u32::from(self.area.y)) as usize * usize::from(self.area.width)
+                + usize::from(clipped.x - self.area.x);
+            for column in 0..usize::from(clipped.width) {
+                let x = usize::from(clipped.x - rect.x) + column;
+                self.pixels[dst + column] =
+                    pixels[src + x * usize::from(width) / usize::from(rect.width)];
+            }
+        }
+    }
 }
 
 // Five columns by seven rows for ASCII A-Z and 0-9.
@@ -311,6 +332,17 @@ fn cyrillic(character: char) -> Option<[u8; 7]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scales_partial_stripes_in_surface_coordinates() {
+        let mut pixels = [0; 6];
+        Canvas {
+            area: Rect::new(12, 11, 3, 2),
+            pixels: &mut pixels,
+        }
+        .scaled_surface(Rect::new(10, 10, 5, 3), &[1, 2, 3, 4], 2, 2);
+        assert_eq!(pixels, [1, 2, 2, 3, 4, 4]);
+    }
 
     #[test]
     fn clips_and_copies_at_the_u16_boundary() {
