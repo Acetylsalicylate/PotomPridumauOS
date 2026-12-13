@@ -22,5 +22,9 @@ void _start(int argc, char **argv)
         next += length;
     }
     arguments[argc] = NULL;
+#ifdef POTOM_CXX
+    extern void (*__init_array_start[])(void), (*__init_array_end[])(void);
+    for (void (**p)(void) = __init_array_start; p != __init_array_end; ++p) (*p)();
+#endif
     exit(main(argc, arguments));
 }

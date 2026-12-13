@@ -1,0 +1,6 @@
+#!/bin/bash
+set -eu
+dir=build/cxx
+ld -T userspace/linker.ld --defsym=__heap_size=1048576 --build-id=none -z max-page-size=0x1000 \
+  -z noexecstack --gc-sections -static -o "$1" "$dir/start.o" --start-group "${@:2}" \
+  "$dir"/{libc.o,bridge.o,libc++.a,libgui.a} --end-group

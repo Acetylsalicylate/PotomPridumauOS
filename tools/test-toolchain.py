@@ -38,6 +38,8 @@ def test(vm, suite):
         return result
 
     command("cd /data")
+    if b"CXX fini" not in command("cxx-check", b"CXX OK"):
+        raise RuntimeError("C++ destructor did not run")
     suite(command)
     vm.stdin.write(b"exit\n")
     vm.stdin.flush()

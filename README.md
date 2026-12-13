@@ -90,6 +90,7 @@ The following tools are required to build the project:
 - Rust with the `x86_64-unknown-none` target;
 - Cargo and the matching `rust-src` component with vendored dependencies;
 - Python 3 for building the Rust standard-library port;
+- Linux x86_64, Bash, GCC, GNU binutils, curl and sha256sum for C++. The first build downloads the [Clang and libc++ bundle](docs/ports.md#c23).
 - NASM;
 - GNU `ld`;
 - `grub-mkrescue`;
@@ -332,6 +333,7 @@ drag edges and corners to resize it. Title bar controls minimize, maximize,
 restore and close windows. Click a window on the top bar to bring it forward
 or minimize the active window. The Doom shortcut appears after
 `postman -i doom` and disappears after `postman -r doom`.
+F4 opens [CoolTaskManager](docs/desktop.md#cooltaskmanager).
 F1 opens or focuses the terminal,
 Page Up and Page Down scroll its output and Esc ends the session.
 

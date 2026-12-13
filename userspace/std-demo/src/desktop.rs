@@ -119,16 +119,20 @@ impl Client {
 }
 
 pub struct Surface {
+    pub width: u16,
+    pub height: u16,
     pub pixels: Vec<u32>,
     staging: Vec<u32>,
     sequence: u32,
 }
 
 impl Surface {
-    pub fn new(background: u32) -> Self {
+    pub fn new(background: u32, width: u16, height: u16) -> Self {
         Self {
-            pixels: vec![background; PIXELS],
-            staging: vec![0; PIXELS],
+            width,
+            height,
+            pixels: vec![background; width as usize * height as usize],
+            staging: vec![0; width as usize * height as usize],
             sequence: 0,
         }
     }
@@ -137,12 +141,14 @@ impl Surface {
         if bytes != FRAME {
             return false;
         }
-        let Ok(address) = gui::shared_lookup(sender, SURFACE_BYTES) else {
+        let Ok(address) = gui::shared_lookup(sender, (self.pixels.len() + 1) * 4) else {
             return false;
         };
         // The read-only alias is kept alive by the kernel until this task
         // reaps the sender. No reference escapes this call.
-        let shared = unsafe { std::slice::from_raw_parts(address as *const AtomicU32, PIXELS + 1) };
+        let shared = unsafe {
+            std::slice::from_raw_parts(address as *const AtomicU32, self.pixels.len() + 1)
+        };
         let sequence = shared[0].load(Ordering::Acquire);
         if sequence % 2 != 0 || sequence == self.sequence {
             return false;

@@ -1595,6 +1595,14 @@ impl Controller {
         }
     }
 
+    pub(super) fn active_devices(&self) -> usize {
+        self.caps
+            .ports
+            .iter()
+            .filter(|port| port.device.as_ref().is_some_and(|dev| !dev.retired))
+            .count()
+    }
+
     pub(super) fn storage_ports(&self) -> impl Iterator<Item = (usize, u64)> + '_ {
         self.caps
             .ports

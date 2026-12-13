@@ -975,3 +975,17 @@ fn disk_handle(
         _ => Err(BAD_FD),
     }
 }
+
+pub(crate) fn descriptor_count(slot: usize) -> u32 {
+    with_fs(|fs| {
+        fs.processes[FIRST_TASK_SLOT + slot]
+            .handles
+            .iter()
+            .flatten()
+            .count() as u32
+    })
+}
+
+pub(crate) fn mounted_bytes() -> [u64; 2] {
+    with_fs(|fs| [&fs.disk, &fs.repo].map(|disk| disk.as_ref().map_or(0, |disk| disk.length)))
+}

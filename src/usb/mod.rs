@@ -146,6 +146,17 @@ struct DeviceId {
 #[derive(Clone, Copy)]
 pub(crate) struct DriveId(DeviceId);
 
+pub(crate) fn device_count() -> usize {
+    with_usb(|state| {
+        state.as_ref().map_or(0, |usb| {
+            usb.controllers
+                .iter()
+                .map(xhci::Controller::active_devices)
+                .sum()
+        })
+    })
+}
+
 pub(crate) fn storage_devices() -> Result<Vec<DriveId>, block::Error> {
     with_usb(|state| {
         let usb = state.as_ref().ok_or(block::Error::NoDevice)?;

@@ -1,0 +1,11 @@
+#!/bin/bash
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+zig="$root/build/llvm/ziglang"
+lib="$zig/lib"
+exec "$zig/zig" clang --target=x86_64-unknown-none-elf -std=c++23 -x c++ \
+ -include __config_site -nostdinc -isystem "$root/userspace/runtime" -isystem "$root/userspace/libcxx/include" -isystem "$lib/libcxx/include" \
+ -isystem "$lib/include" -isystem "$lib/libc/include/x86_64-linux-musl" \
+ -isystem "$lib/libc/include/generic-musl" -fno-exceptions -fno-rtti -fno-pie \
+ -fno-stack-protector -mno-red-zone -mcmodel=large -ffunction-sections -fdata-sections \
+ -O2 -c "$@"

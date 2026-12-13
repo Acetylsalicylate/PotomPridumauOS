@@ -1,6 +1,7 @@
 #ifndef POTOM_STRING_H
 #define POTOM_STRING_H
 #include <stddef.h>
+void *memchr(const void *, int, size_t);
 size_t strlen(const char *);
 size_t strnlen(const char *, size_t);
 char *strdup(const char *);

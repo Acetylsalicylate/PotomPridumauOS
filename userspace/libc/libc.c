@@ -184,6 +184,12 @@ long strtol(const char *str, char **end, int radix)
 
 void exit(int status)
 {
+#ifdef POTOM_CXX
+    extern void potom_finalize(void);
+    extern void (*__fini_array_start[])(void), (*__fini_array_end[])(void);
+    potom_finalize();
+    for (void (**p)(void) = __fini_array_end; p != __fini_array_start;) (*--p)();
+#endif
     potom_exit(status);
 }
 
@@ -734,7 +740,7 @@ void perror(const char *prefix)
 }
 
 int putc(int c, FILE *file) { return fputc(c, file); }
-void abort(void) { exit(134); }
+void abort(void) { potom_exit(134); }
 
 int memcmp(const void *left, const void *right, size_t n)
 {
@@ -835,4 +841,14 @@ int vasprintf(char **s, const char *fmt, va_list ap)
     fclose(out);
     if (result < 0) { free(*s); *s = NULL; }
     return result;
+}
+
+int getpagesize(void) { return 4096; }
+
+void *memchr(const void *buffer, int character, size_t length)
+{
+    const unsigned char *bytes = buffer;
+    for (size_t i = 0; i < length; ++i)
+        if (bytes[i] == (unsigned char)character) return (void *)(bytes + i);
+    return NULL;
 }

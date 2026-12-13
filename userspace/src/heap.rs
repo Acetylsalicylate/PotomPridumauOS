@@ -3,7 +3,12 @@ use core::cell::UnsafeCell;
 use core::ptr;
 
 const BLOCK_SIZE: usize = 16;
-pub const HEAP_SIZE: usize = 512 * 1024;
+// The compositor retains front and staging buffers for every window.
+pub const HEAP_SIZE: usize = if cfg!(target_os = "none") {
+    512 * 1024
+} else {
+    2 * 1024 * 1024
+};
 
 core::arch::global_asm!(
     ".globl __heap_size",

@@ -18,6 +18,7 @@ const INTERRUPT_FLAG: usize = 1 << 9;
 static FREE_BUDDY_BITMAP: [AtomicU64; BUDDY_BITMAP_WORD_COUNT] =
     [const { AtomicU64::new(0) }; BUDDY_BITMAP_WORD_COUNT];
 static ALLOCATED_ORDER: [AtomicU8; FRAME_COUNT] = [const { AtomicU8::new(0) }; FRAME_COUNT];
+pub(crate) static MANAGED_FRAMES: AtomicUsize = AtomicUsize::new(0);
 static FREE_FRAME_COUNT: AtomicUsize = AtomicUsize::new(0);
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static LOCKED: AtomicBool = AtomicBool::new(false);
@@ -136,6 +137,7 @@ pub fn init_physical_allocator(
         return Err(FrameAllocatorError::NoUsableMemory);
     }
 
+    MANAGED_FRAMES.store(free_frames, Ordering::Relaxed);
     FREE_FRAME_COUNT.store(free_frames, Ordering::Relaxed);
     INITIALIZED.store(true, Ordering::Release);
     Ok(free_frames)

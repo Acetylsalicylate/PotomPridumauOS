@@ -91,6 +91,9 @@ struct Inbox {
 }
 
 struct Task {
+    path: [u8; 96],
+    started: u64,
+    cycles: u64,
     pid: u32,
     parent: Option<u32>,
     terminal: Option<u32>,
@@ -106,6 +109,9 @@ impl Task {
         Self {
             pid,
             parent,
+            path: image.path,
+            started: timer::elapsed_nanos(),
+            cycles: 0,
             terminal: None,
             space: Some(image.space),
             frame: UserFrame {
@@ -130,6 +136,7 @@ impl Task {
 }
 
 pub(crate) struct Image {
+    pub path: [u8; 96],
     pub space: UserSpace,
     pub entry: u64,
     pub stack: u64,
@@ -294,8 +301,15 @@ pub(crate) fn run(image: Image) -> i64 {
         };
         next = (slot + 1) % MAX_TASKS;
         fs::select_task(slot);
+        // All desktop tasks run on the BSP. Charge short slices too, including syscalls.
+        let start = unsafe { core::arch::x86_64::_rdtsc() };
         unsafe { user_resume(frame, fpu, root) };
-        with_session(|session| session.complete_switch(slot));
+        let elapsed = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start);
+        with_session(|session| {
+            let task = session.tasks[slot].as_mut().unwrap();
+            task.cycles = task.cycles.wrapping_add(elapsed);
+            session.complete_switch(slot)
+        });
     };
     with_session(|session| {
         for (slot, task) in session.tasks.iter_mut().enumerate() {
@@ -598,4 +612,103 @@ pub(crate) fn shared_lookup(pid: u64, bytes: u64) -> i64 {
             _ => -22,
         }
     })
+}
+
+// Fixed-width C layout. No padding, pointers, or kernel addresses cross the ABI.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessInfo {
+    cycles: u64,
+    started_ns: u64,
+    pid: u32,
+    parent: u32,
+    private_pages: u32,
+    descriptors: u32,
+    state: u32,
+    shared_pages: u32,
+    path: [u8; 96],
+}
+
+#[repr(C)]
+struct Snapshot {
+    tsc: u64,
+    uptime_ns: u64,
+    disks: [u64; 2],
+    frames: u32,
+    free: u32,
+    cpus: u32,
+    usb: u32,
+    tasks: [ProcessInfo; MAX_TASKS],
+}
+
+pub(crate) fn snapshot(address: u64, length: u64) -> i64 {
+    if length != size_of::<Snapshot>() as u64 {
+        return -22;
+    }
+    fs::with_output(address, length, |out| {
+        // All fields are integers, including the empty PID sentinel.
+        let mut data: Snapshot = unsafe { core::mem::zeroed() };
+        data.tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        data.uptime_ns = timer::elapsed_nanos();
+        data.disks = fs::mounted_bytes();
+        data.frames = crate::mem::MANAGED_FRAMES.load(core::sync::atomic::Ordering::Relaxed) as u32;
+        data.free = crate::mem::free_frame_count().map_err(|_| -5i64)? as u32;
+        data.cpus = crate::smp::online_count() as u32;
+        data.usb = crate::usb::device_count() as u32;
+        with_session(|session| {
+            for (slot, task) in session.tasks.iter().enumerate() {
+                let Some(task) = task else { continue };
+                let Some(space) = &task.space else { continue };
+                data.tasks[slot] = ProcessInfo {
+                    cycles: task.cycles,
+                    started_ns: task.started,
+                    pid: task.pid,
+                    parent: task.parent.unwrap_or(0),
+                    private_pages: space.private_pages.get(),
+                    descriptors: fs::descriptor_count(slot),
+                    shared_pages: session.shared[slot]
+                        .as_ref()
+                        .map_or(0, |s| s.bytes.div_ceil(vm::PAGE_SIZE) as u32),
+                    state: match task.state {
+                        State::Ready => 1,
+                        State::Sleep(_) => 2,
+                        State::Wait(_) => 3,
+                        State::Receive => 4,
+                        State::Exited(_) => continue,
+                    },
+                    path: task.path,
+                };
+            }
+        });
+        unsafe { out.as_mut_ptr().cast::<Snapshot>().write_unaligned(data) };
+        Ok(0)
+    })
+    .unwrap_or_else(|e| e)
+}
+
+pub(crate) fn pci_list(address: u64, length: u64) -> i64 {
+    if length == 0 || length > 4096 || length % 8 != 0 {
+        return -22;
+    }
+    fs::with_output(address, length, |out| {
+        let mut count = 0;
+        crate::pci::find_device(|dev, interface| {
+            let [a, b] = dev.vendor_id.to_le_bytes();
+            let [c, d] = dev.device_id.to_le_bytes();
+            out[count..count + 8].copy_from_slice(&[
+                a,
+                b,
+                c,
+                d,
+                dev.class_code,
+                dev.subclass,
+                interface,
+                dev.bus,
+            ]);
+            count += 8;
+            count == out.len()
+        });
+        Ok((count / 8) as i64)
+    })
+    .unwrap_or_else(|e| e)
 }

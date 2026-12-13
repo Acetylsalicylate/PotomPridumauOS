@@ -78,11 +78,11 @@ $(VIDEO): $(BAD_APPLE) tools/encode-video.py | $(BUILD_DIR)
 	python3 tools/encode-video.py "$<" $@
 endif
 
-$(C_APP_ELFS): tools/build-c-apps.py userspace/linker.ld userspace/doom/bridge.rs userspace/doom/platform.h \
+$(C_APP_ELFS): tools/build-c-apps.py userspace/linker.ld userspace/runtime/bridge.rs userspace/runtime/platform.h \
                  $(wildcard userspace/src/*_abi.rs userspace/libc/* userspace/vendor/kilo/* userspace/vendor/sbase/* userspace/vendor/sbase/libutil/*) | $(BUILD_DIR)
 	CC="$(CC)" python3 tools/build-c-apps.py $@
 
-DEVTOOLS_DEPS := tools/build-devtools.py userspace/linker.ld userspace/doom/bridge.rs userspace/doom/platform.h \
+DEVTOOLS_DEPS := tools/build-devtools.py userspace/linker.ld userspace/runtime/bridge.rs userspace/runtime/platform.h \
                  $(wildcard userspace/src/*_abi.rs userspace/libc/* userspace/devtools/* userspace/devtools/include/* userspace/devtools/micropython/*)
 
 devtools: $(addprefix $(BUILD_DIR)/bin/,lua micropython slimcc as ld) $(SDK_FILES)
@@ -114,11 +114,26 @@ $(BUILD_DIR)/bin/as $(BUILD_DIR)/sdk/lib/as.COPYING &: $(DEVTOOLS_SRC)/binutils-
 $(BUILD_DIR)/bin/slimcc $(SLIMCC_SDK) &: $(DEVTOOLS_SRC)/slimcc/.git/HEAD $(DEVTOOLS_DEPS) $(wildcard $(DEVTOOLS_SRC)/slimcc/*.[ch])
 	CC="$(CC)" python3 tools/build-devtools.py slimcc "$(DEVTOOLS_SRC)/slimcc" "$(BUILD_DIR)/bin/slimcc"
 
-$(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(BUILD_DIR)/bin/head $(DEVTOOLS_ELFS) $(SDK_FILES) $(VIDEO) force-rootfs | $(BUILD_DIR)
-	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(BUILD_DIR)/bin/head $(DEVTOOLS_ELFS) $(SDK_ARGS) \
+CXX_APPS := $(BUILD_DIR)/bin/cxx-check $(BUILD_DIR)/bin/ctm
+.PHONY: cxx
+cxx: $(CXX_APPS)
+
+$(BUILD_DIR)/cxx/ready: tools/build-cxx.sh tools/potom-clang++ userspace/runtime/platform.h \
+        $(wildcard userspace/runtime/*.rs userspace/src/*.rs userspace/libc/* userspace/libcxx/include/* userspace/gui-toolkit/src/*.rs) userspace/libcxx/runtime.cpp userspace/libcxx/filesystem.cpp | $(BUILD_DIR)
+	CC="$(CC)" bash tools/build-cxx.sh
+	touch $@
+
+$(BUILD_DIR)/bin/ctm: userspace/ctm/main.cpp userspace/ctm/ProcessInfo.h
+$(BUILD_DIR)/bin/cxx-check: userspace/libcxx/check.cpp
+$(CXX_APPS): $(BUILD_DIR)/cxx/ready tools/link-cxx userspace/linker.ld
+	tools/potom-clang++ $(filter %.cpp,$^) -o $(BUILD_DIR)/cxx/$(@F).o
+	tools/link-cxx $@ $(BUILD_DIR)/cxx/$(@F).o
+
+$(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(CXX_APPS) $(BUILD_DIR)/bin/head $(DEVTOOLS_ELFS) $(SDK_FILES) $(VIDEO) force-rootfs | $(BUILD_DIR)
+	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(CXX_APPS) $(BUILD_DIR)/bin/head $(DEVTOOLS_ELFS) $(SDK_ARGS) \
 		$(if $(VIDEO),--video $(VIDEO))
 
-$(BUILD_DIR)/bin/doom: tools/build-doom.py userspace/linker.ld userspace/src/abi.rs \
+$(BUILD_DIR)/bin/doom: tools/build-doom.py userspace/runtime/bridge.rs userspace/runtime/platform.h userspace/linker.ld userspace/src/abi.rs \
                       $(wildcard userspace/src/*_abi.rs userspace/doom/* userspace/libc/libc.c $(DOOM_SRC)/linuxdoom-1.10/*.[ch]) | $(BUILD_DIR)
 	CC="$(CC)" python3 tools/build-doom.py "$(DOOM_SRC)" $@
 

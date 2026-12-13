@@ -92,6 +92,7 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
             stack: USER_END - 8,
             argc: 0,
             argv: 0,
+            path: [0;96],
         }))
     })();
     report("built-in", builtin_status.map_err(ElfError::from));
@@ -299,6 +300,8 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
         process_abi::TTY_OUTPUT if user_tasks::compositor() => {
             tty::drain(frame.rdi, frame.rsi) as u64
         }
+        process_abi::SNAPSHOT if managed => user_tasks::snapshot(frame.rdi, frame.rsi) as u64,
+        process_abi::PCI_LIST if managed => user_tasks::pci_list(frame.rdi, frame.rsi) as u64,
         process_abi::TERMINATE if managed => user_tasks::terminate(frame.rdi) as u64,
         process_abi::WAIT if managed => user_tasks::wait(frame, fpu) as u64,
         process_abi::GETPID if managed => user_tasks::pid(false) as u64,
@@ -350,7 +353,10 @@ fn load_image<'a>(path: &[u8], arguments: impl Iterator<Item = &'a [u8]>) -> Res
     let loaded = fs::with_executable(path, |size, read| {
         load_elf(size, read).map_err(ElfError::errno)
     })?;
-    prepare_image(loaded, arguments).map_err(ElfError::errno)
+    let mut image = prepare_image(loaded, arguments).map_err(ElfError::errno)?;
+    let len = path.len().min(image.path.len() - 1);
+    image.path[..len].copy_from_slice(&path[..len]);
+    Ok(image)
 }
 
 fn prepare_image<'a>(
@@ -365,6 +371,7 @@ fn prepare_image<'a>(
         stack: USER_END - 8,
         argc,
         argv: ARGV_PAGE,
+        path: [0;96],
     })
 }
 

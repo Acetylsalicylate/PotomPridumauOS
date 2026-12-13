@@ -531,6 +531,7 @@ impl Drop for SharedPages {
 }
 
 pub(crate) struct UserSpace {
+    pub(crate) private_pages: core::cell::Cell<u32>,
     tables: [u64; 3],
 }
 
@@ -543,7 +544,10 @@ impl UserSpace {
         if read_entry(root, indexes[0])? & (PRESENT | USER) == PRESENT {
             return Err(VirtualMemoryError::AlreadyMapped);
         }
-        let mut space = Self { tables: [0; 3] };
+        let mut space = Self {
+            tables: [0; 3],
+            private_pages: core::cell::Cell::new(0),
+        };
         for table in &mut space.tables {
             *table = allocate_table_frame()?;
         }
@@ -593,7 +597,9 @@ impl UserSpace {
             | USER
             | if writable { WRITABLE } else { 0 }
             | if executable { 0 } else { NO_EXECUTE };
-        write_entry(table, index, frame | flags)
+        write_entry(table, index, frame | flags)?;
+        self.private_pages.set(self.private_pages.get() + 1);
+        Ok(())
     }
 
     fn empty_leaf(&self, address: u64) -> Result<(u64, usize), VirtualMemoryError> {

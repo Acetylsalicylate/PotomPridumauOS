@@ -13,7 +13,7 @@ The vendored sources are from Kilo revision
 the Kilo terminal adaptation to a copy of its source.
 
 Doom and both C applications share `libc.c` and the Rust syscall bridge in
-`userspace/doom/bridge.rs`. The port provides allocation, ASCII strings,
+`userspace/runtime/bridge.rs`. The port provides allocation, ASCII strings,
 file descriptors and a subset of stdio and formatted output. It uses
 the build host's headers for the x86-64 C types and constants. It does not
 provide general POSIX termios, locale handling or a complete C standard library.

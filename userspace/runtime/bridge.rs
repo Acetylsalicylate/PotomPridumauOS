@@ -1,4 +1,4 @@
-//! C ABI for the operating-system calls used by the Doom port.
+//! Shared C ABI for user programs.
 #![no_std]
 
 #[path = "../src/abi.rs"]

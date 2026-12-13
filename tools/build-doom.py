@@ -135,7 +135,7 @@ def build(checkout, output):
         "rustc", "--edition=2024", "--crate-type=lib", "--emit=obj",
         "--target=x86_64-unknown-none", "-C", "panic=abort", "-C", "opt-level=2",
         "-C", "relocation-model=static", "-C", "code-model=large", "-C", "no-redzone=yes",
-        PORT / "bridge.rs", "-o", bridge,
+        REPO / "userspace/runtime/bridge.rs", "-o", bridge,
     ], check=True)
     output.parent.mkdir(parents=True, exist_ok=True)
     tmp = output.with_suffix(".new")

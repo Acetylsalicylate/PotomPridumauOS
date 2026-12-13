@@ -8,7 +8,7 @@ import sys
 REPO = Path(__file__).resolve().parent.parent
 USER = REPO / "userspace"
 LIBC = USER / "libc"
-DOOM = USER / "doom"
+ABI = USER / "runtime"
 VENDOR = USER / "vendor"
 
 
@@ -27,7 +27,7 @@ def build(output, source=None):
     flags = [
         "-O2", "-std=gnu11", "-fno-pie", "-fno-stack-protector", "-ffreestanding",
         "-ffunction-sections", "-fdata-sections", "-mno-red-zone", "-mcmodel=large",
-        "-I", DOOM, "-I", VENDOR / "sbase",
+        "-I", ABI, "-I", VENDOR / "sbase",
     ]
 
     def compile_c(source, *extra):
@@ -40,7 +40,7 @@ def build(output, source=None):
         "rustc", "--edition=2024", "--crate-type=lib", "--emit=obj",
         "--target=x86_64-unknown-none", "-C", "panic=abort", "-C", "opt-level=2",
         "-C", "relocation-model=static", "-C", "code-model=large", "-C", "no-redzone=yes",
-        DOOM / "bridge.rs", "-o", bridge,
+        ABI / "bridge.rs", "-o", bridge,
     ], check=True)
     common = [compile_c(LIBC / "libc.c"), compile_c(LIBC / "start.c"), bridge]
 

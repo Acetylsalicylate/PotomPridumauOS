@@ -30,7 +30,7 @@ struct Shortcut {
     glyph: [u16; 12],
 }
 
-const SHORTCUTS: [Shortcut; 5] = [
+const SHORTCUTS: [Shortcut; 6] = [
     Shortcut {
         label: "TERMINAL",
         color: 0x3c7974,
@@ -57,6 +57,13 @@ const SHORTCUTS: [Shortcut; 5] = [
         color: 0x8b5e9b,
         glyph: [
             0, 0, 0x200, 0x300, 0x380, 0x3c0, 0x3e0, 0x3c0, 0x380, 0x300, 0x200, 0,
+        ],
+    },
+    Shortcut {
+        label: "TASKS",
+        color: 0x28767a,
+        glyph: [
+            0, 0xfff, 0x801, 0x821, 0x851, 0x951, 0xaa9, 0xc07, 0x801, 0xfff, 0, 0,
         ],
     },
     Shortcut {
@@ -120,13 +127,18 @@ struct Window {
 
 impl Window {
     fn new(pid: u32, title: &'static str, x: u16, y: u16) -> Self {
+        let (width, height) = if title == "TASKS" {
+            (320, 192)
+        } else {
+            (WIDTH, HEIGHT)
+        };
         Self {
             pid,
             title,
             restore: None,
             minimized: false,
-            bounds: Rect::new(x, y, WINDOW_WIDTH, WINDOW_HEIGHT),
-            content: Content::App(Surface::new(0xdce4eb)),
+            bounds: Rect::new(x, y, width * SCALE + 4, height * SCALE + TITLE + 2),
+            content: Content::App(Surface::new(0xdce4eb, width, height)),
             outgoing: VecDeque::new(),
         }
     }
@@ -142,10 +154,13 @@ impl Window {
 
     fn viewport(&self) -> Rect {
         let area = self.content();
-        let scale = (u32::from(area.width) * 1024 / u32::from(WIDTH))
-            .min(u32::from(area.height) * 1024 / u32::from(HEIGHT));
-        let width = (scale * u32::from(WIDTH) / 1024) as u16;
-        let height = (scale * u32::from(HEIGHT) / 1024) as u16;
+        let Content::App(surface) = &self.content else {
+            return area;
+        };
+        let scale = (u32::from(area.width) * 1024 / u32::from(surface.width))
+            .min(u32::from(area.height) * 1024 / u32::from(surface.height));
+        let width = (scale * u32::from(surface.width) / 1024) as u16;
+        let height = (scale * u32::from(surface.height) / 1024) as u16;
         Rect::new(
             area.x + (area.width - width) / 2,
             area.y + (area.height - height) / 2,
@@ -167,7 +182,12 @@ impl Window {
             .iter()
             .position(|item| item.label == self.title)
             .unwrap();
-        Rect::new(220 + slot as u16 * 126, 6, 120, 30)
+        Rect::new(
+            220 + (if slot == 4 { 3 } else { slot }) as u16 * 126,
+            6,
+            120,
+            30,
+        )
     }
 
     fn button(&self, index: u16) -> Rect {
@@ -271,7 +291,12 @@ impl Window {
         match &self.content {
             Content::App(surface) => {
                 canvas.fill(self.content(), 0x142333);
-                canvas.scaled_surface(self.viewport(), &surface.pixels, WIDTH, HEIGHT);
+                canvas.scaled_surface(
+                    self.viewport(),
+                    &surface.pixels,
+                    surface.width,
+                    surface.height,
+                );
             }
             Content::Console(terminal) => terminal.paint(canvas, self.content(), focused),
         }
@@ -354,26 +379,32 @@ impl Desktop {
 
         match index {
             0 => self.open_terminal()?,
-            1 | 2 => {
+            1 | 2 | 4 => {
                 let title = SHORTCUTS[index].label;
                 if let Some(window) = self.windows.iter().position(|window| window.title == title) {
                     self.focus(window);
                 } else {
-                    let path = if index == 1 {
+                    let path = if index == 4 {
+                        "/bin/ctm"
+                    } else if index == 1 {
                         "/bin/desktop-counter"
                     } else {
                         "/bin/desktop-clock"
                     };
                     let pid = os::spawn(Path::new(path), &[] as &[&str])?;
-                    let x = (self.screen.width - WINDOW_WIDTH * 2 - 32) / 2
-                        + (index as u16 - 1) * (WINDOW_WIDTH + 32);
+                    let x = if index == 4 {
+                        (self.screen.width - 644) / 2
+                    } else {
+                        (self.screen.width - WINDOW_WIDTH * 2 - 32) / 2
+                            + (index as u16 - 1) * (WINDOW_WIDTH + 32)
+                    };
                     let window = Window::new(pid, title, x, BAR + 12);
                     self.windows.push(window);
                 }
             }
             3 => self.foreground("/bin/bad-apple", &[]),
-            4 if Path::new(DOOM).is_file() => self.foreground(DOOM, &[]),
-            4 => self.status = "INSTALL DOOM WITH postman -i doom",
+            5 if Path::new(DOOM).is_file() => self.foreground(DOOM, &[]),
+            5 => self.status = "INSTALL DOOM WITH postman -i doom",
             _ => unreachable!(),
         }
         Ok(())
@@ -616,10 +647,12 @@ impl Desktop {
         {
             let content = window.content();
             let view = window.viewport();
-            let (local_x, local_y) = if view.contains(x, y) {
+            let (local_x, local_y) = if let Content::App(surface) = &window.content
+                && view.contains(x, y)
+            {
                 (
-                    ((x - view.x) as u32 * WIDTH as u32 / view.width as u32) as u16,
-                    ((y - view.y) as u32 * HEIGHT as u32 / view.height as u32) as u16,
+                    ((x - view.x) as u32 * surface.width as u32 / view.width as u32) as u16,
+                    ((y - view.y) as u32 * surface.height as u32 / view.height as u32) as u16,
                 )
             } else {
                 (u16::MAX, u16::MAX)
@@ -688,7 +721,7 @@ impl Desktop {
             20,
             self.screen.height - 32,
             if self.status.is_empty() {
-                "TAB SWITCHES WINDOWS   PGUP PGDN SCROLL   ESC EXIT"
+                "F4 TASKS    TAB SWITCH    PGUP PGDN SCROLL    ESC EXIT"
             } else {
                 self.status
             },
@@ -774,6 +807,27 @@ fn run() -> io::Result<()> {
             let Some((sender, length)) = ipc::try_receive(&mut packet)? else {
                 break;
             };
+            // Only the compositor-launched manager may control sibling windows.
+            if desktop
+                .windows
+                .iter()
+                .any(|w| w.pid == sender && w.title == "TASKS")
+            {
+                match packet[..length] {
+                    [5, a, b, c, d] => {
+                        let pid = u32::from_le_bytes([a, b, c, d]);
+                        if pid != sender && desktop.windows.iter().any(|w| w.pid == pid) {
+                            let _ = os::terminate(pid);
+                        }
+                    }
+                    [6, index @ 0..=2] => {
+                        if desktop.launch(index as usize).is_err() {
+                            desktop.status = "CANNOT START TASK";
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if let Some(window) = desktop
                 .windows
                 .iter_mut()
@@ -826,6 +880,13 @@ fn run() -> io::Result<()> {
                 }
                 Some(gui::Event::Key {
                     scan_code: 0x3d,
+                    pressed: true,
+                    ..
+                }) => {
+                    desktop.launch(5)?;
+                }
+                Some(gui::Event::Key {
+                    scan_code: 0x3e,
                     pressed: true,
                     ..
                 }) => {

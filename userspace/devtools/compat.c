@@ -13,14 +13,6 @@
 #include <time.h>
 #include <unistd.h>
 
-void *memchr(const void *buffer, int character, size_t length)
-{
-    const unsigned char *bytes = buffer;
-    for (size_t i = 0; i < length; ++i)
-        if (bytes[i] == (unsigned char)character) return (void *)(bytes + i);
-    return NULL;
-}
-
 size_t strspn(const char *text, const char *accept)
 {
     const char *start = text;

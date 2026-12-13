@@ -12,7 +12,7 @@ import tempfile
 REPO = Path(__file__).resolve().parent.parent
 USER = REPO / "userspace"
 PORT = USER / "devtools"
-ABI = USER / "doom"
+ABI = USER / "runtime"
 LIBC = USER / "libc"
 CC = os.environ.get("CC", "cc")
 RUST = [

@@ -68,7 +68,7 @@ pub(crate) struct MountedDisk {
     generation: u64,
     disk: block::Disk,
     start: u64,
-    length: u64,
+    pub(crate) length: u64,
 }
 
 pub(crate) struct Cursor<'a> {
