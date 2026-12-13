@@ -494,6 +494,9 @@ impl Desktop {
                 match code {
                     0x149 => terminal.page(1),
                     0x151 => terminal.page(-1),
+                    0x147 | 0x148 | 0x14b | 0x14d | 0x14f | 0x150 | 0x153 => {
+                        terminal.application_key(code, text);
+                    }
                     _ => {
                         if let Some(byte) = text {
                             terminal.key(byte);
