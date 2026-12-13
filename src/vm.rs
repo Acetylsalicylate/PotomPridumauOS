@@ -496,11 +496,13 @@ impl Drop for VmLock {
     }
 }
 
-/// User programs own a sparse 32 MiB window in an otherwise shared kernel map.
+/// User programs own a sparse 1 GiB window (one page directory) in an otherwise shared kernel map.
 pub(crate) const USER_BASE: u64 = 1 << 39;
-pub(crate) const USER_END: u64 = USER_BASE + 32 * 1024 * 1024;
+pub(crate) const USER_END: u64 = USER_BASE + (1 << 30);
+pub(crate) const MMAP_BASE: u64 = USER_BASE + (256 << 20);
+pub(crate) const STACK_START: u64 = USER_END - (8 << 20);
 
-pub(crate) const SHARED_BASE: u64 = USER_END - 4 * 1024 * 1024;
+pub(crate) const SHARED_BASE: u64 = STACK_START - 4 * 1024 * 1024;
 pub(crate) const SHARED_STRIDE: usize = 256 * 1024;
 
 pub(crate) struct SharedPages {
@@ -530,7 +532,11 @@ impl Drop for SharedPages {
     }
 }
 
+mod anonymous;
+pub(crate) use anonymous::{resolve_user_page, run_direct, with_active_space};
+
 pub(crate) struct UserSpace {
+    regions: core::cell::RefCell<Vec<anonymous::Region>>,
     pub(crate) private_pages: core::cell::Cell<u32>,
     tables: [u64; 3],
 }
@@ -545,6 +551,7 @@ impl UserSpace {
             return Err(VirtualMemoryError::AlreadyMapped);
         }
         let mut space = Self {
+            regions: Default::default(),
             tables: [0; 3],
             private_pages: core::cell::Cell::new(0),
         };
@@ -706,6 +713,9 @@ pub(crate) fn user_buffer(address: u64, length: u64, write: bool) -> bool {
             let Ok(entry) = read_entry(table, index) else {
                 return false;
             };
+            if entry & PRESENT == 0 && resolve_user_page(page, write) {
+                break;
+            }
             if entry & required != required || level < 3 && entry & HUGE_PAGE != 0 {
                 return false;
             }

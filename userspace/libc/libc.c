@@ -12,53 +12,94 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 extern unsigned char __heap_start[];
 extern unsigned char __heap_size[];
 
+void *mmap(void *hint, size_t len, int prot, int flags, int fd, off_t offset)
+{
+    if (fd != -1 || offset != 0) { errno = ENOTSUP; return MAP_FAILED; }
+    int64_t result = potom_mmap((uintptr_t)hint, len, prot, flags);
+    if (result < 0) { errno = -result; return MAP_FAILED; }
+    return (void *)(uintptr_t)result;
+}
+
+int munmap(void *address, size_t len)
+{
+    int64_t result = potom_munmap((uintptr_t)address, len);
+    if (result < 0) { errno = -result; return -1; }
+    return 0;
+}
+
+// Only the first block of a dynamic arena carries its mapping length.
+// Never coalesce across arena boundaries, even for adjacent mappings.
 typedef struct Block {
-    size_t size;
-    struct Block *next;
+    size_t size, mapped;
+    struct Block *next, *prev;
     unsigned free;
 } __attribute__((aligned(16))) Block;
 
 static Block *heap;
 
+static void prepend_arena(Block *first, size_t bytes, size_t mapped)
+{
+    *first = (Block){bytes - sizeof(Block), mapped, heap, NULL, 1};
+    if (heap) heap->prev = first;
+    heap = first;
+}
+
 void *malloc(size_t size)
 {
-    Block *block;
-    if (size > ((size_t)__heap_size) - sizeof(Block)) return NULL;
+    if (size > SIZE_MAX - sizeof(Block) - 4095) { errno = ENOMEM; return NULL; }
     size = ((size ? size : 1) + 15) & ~(size_t)15;
-    if (!heap) {
-        heap = (Block *)__heap_start;
-        *heap = (Block){((size_t)__heap_size) - sizeof(Block), NULL, 1};
+    if (!heap) prepend_arena((Block *)__heap_start, (size_t)__heap_size, 0);
+    Block *block = heap;
+    while (block && (!block->free || block->size < size)) block = block->next;
+    if (!block) {
+        size_t bytes = (size + sizeof(Block) + 4095) & ~(size_t)4095;
+        if (bytes < 1024 * 1024) bytes = 1024 * 1024;
+        block = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (block == MAP_FAILED) return NULL;
+        prepend_arena(block, bytes, bytes);
     }
-    for (block = heap; block; block = block->next) {
-        if (!block->free || block->size < size) continue;
-        if (block->size - size >= sizeof(Block) + 16) {
-            Block *tail = (Block *)((unsigned char *)(block + 1) + size);
-            *tail = (Block){block->size - size - sizeof(Block), block->next, 1};
-            block->next = tail;
-            block->size = size;
-        }
-        block->free = 0;
-        return block + 1;
+    if (block->size - size >= sizeof(Block) + 16) {
+        Block *tail = (Block *)((unsigned char *)(block + 1) + size);
+        *tail = (Block){block->size - size - sizeof(Block), 0, block->next, block, 1};
+        if (tail->next) tail->next->prev = tail;
+        block->next = tail;
+        block->size = size;
     }
-    return NULL;
+    block->free = 0;
+    return block + 1;
+}
+
+static void merge_next(Block *block)
+{
+    Block *next = block->next;
+    if (!next || !next->free || next->mapped || next == (Block *)__heap_start) return;
+    block->size += sizeof(Block) + next->size;
+    block->next = next->next;
+    if (block->next) block->next->prev = block;
 }
 
 void free(void *ptr)
 {
-    Block *block;
     if (!ptr) return;
-    ((Block *)ptr - 1)->free = 1;
-    for (block = heap; block && block->next;) {
-        if (block->free && block->next->free) {
-            block->size += sizeof(Block) + block->next->size;
-            block->next = block->next->next;
-        } else {
-            block = block->next;
+    Block *block = (Block *)ptr - 1;
+    block->free = 1;
+    merge_next(block);
+    if (!block->mapped && block != (Block *)__heap_start && block->prev->free) {
+        block = block->prev;
+        merge_next(block);
+    }
+    if (block->mapped && block->mapped == sizeof(Block) + block->size) {
+        Block *prev = block->prev, *next = block->next;
+        if (!munmap(block, block->mapped)) {
+            if (prev) prev->next = next;
+            else heap = next;
+            if (next) next->prev = prev;
         }
     }
 }

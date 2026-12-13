@@ -111,9 +111,17 @@ pub extern "C" fn exception_handler_inner(
     instruction_pointer: u64,
     code_segment: u64,
     flags: u64,
-) -> ! {
+) {
     unsafe { asm!("cli", options(nomem, nostack)) };
     let fault_address = if vector == 14 { read_cr2() } else { 0 };
+    // Only non-present ring-3 data reads/writes are demand-paged.
+    if vector == 14
+        && code_segment & 3 == 3
+        && matches!(error_code, 4 | 6)
+        && crate::vm::resolve_user_page(fault_address, error_code == 6)
+    {
+        return;
+    }
     debug::log(
         Level::Exception,
         format_args!(

@@ -20,3 +20,5 @@ pub const MAX_MESSAGE_BYTES: usize = 4096;
 // Desktop session snapshot and PCI inventory. See userspace/libcxx/include/potom.h.
 pub const SNAPSHOT: u64 = 48;
 pub const PCI_LIST: u64 = 49;
+pub const MMAP: u64 = 50;
+pub const MUNMAP: u64 = 51;

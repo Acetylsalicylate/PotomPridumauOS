@@ -15,6 +15,8 @@ typedef struct {
 _Noreturn
 #endif
 void potom_exit(int32_t status);
+int64_t potom_mmap(uintptr_t hint, size_t length, uint32_t prot, uint32_t flags);
+int64_t potom_munmap(uintptr_t address, size_t length);
 uint64_t potom_nanos(void);
 int64_t potom_seconds(void);
 int64_t potom_resize(int32_t fd, int64_t length);

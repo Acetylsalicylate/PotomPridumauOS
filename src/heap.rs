@@ -87,6 +87,16 @@ pub fn initialize() -> Result<(), HeapError> {
     Ok(())
 }
 
+/// Kernel heap growth persists across user sessions. Its contiguous, 2 MiB
+/// aligned range uses one additional leaf table per 512 data pages. The
+/// upper levels are already present after the boot allocator self-test.
+pub(crate) fn backing_frames() -> usize {
+    let _lock = GLOBAL_ALLOCATOR.lock();
+    let end = unsafe { (*GLOBAL_ALLOCATOR.state.get()).heap_end };
+    let pages = (end - HEAP_START) as usize / mem::FRAME_SIZE;
+    pages + pages.div_ceil(512)
+}
+
 unsafe impl GlobalAlloc for HeapAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let _lock = self.lock();

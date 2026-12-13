@@ -1,3 +1,4 @@
+QEMU_RAM ?= 1G
 AS      := nasm
 LD      := ld
 CARGO   := cargo
@@ -16,7 +17,7 @@ UTILITY_ELFS := $(addprefix $(BUILD_DIR)/bin/,postman ld echo pwd wc tail grep s
 C_APP_ELFS := $(addprefix $(BUILD_DIR)/bin/,head kilo)
 DEVTOOLS_SRC ?= $(BUILD_DIR)/devtools-src
 SLIMCC_SDK := $(addprefix $(BUILD_DIR)/sdk/,lib/start.o lib/libc.o lib/slimcc.LICENSE) \
-              $(patsubst userspace/devtools/%,$(BUILD_DIR)/sdk/%,$(wildcard userspace/devtools/include/*.h))
+              $(patsubst userspace/devtools/%,$(BUILD_DIR)/sdk/%,$(wildcard userspace/devtools/include/*.h userspace/devtools/include/sys/*.h))
 DEVTOOLS_ELFS :=
 ifneq ($(wildcard $(DEVTOOLS_SRC)/lua/lua.h),)
 DEVTOOLS_ELFS += $(BUILD_DIR)/bin/lua
@@ -83,7 +84,7 @@ $(C_APP_ELFS): tools/build-c-apps.py userspace/linker.ld userspace/runtime/bridg
 	CC="$(CC)" python3 tools/build-c-apps.py $@
 
 DEVTOOLS_DEPS := tools/build-devtools.py userspace/linker.ld userspace/runtime/bridge.rs userspace/runtime/platform.h \
-                 $(wildcard userspace/src/*_abi.rs userspace/libc/* userspace/devtools/* userspace/devtools/include/* userspace/devtools/micropython/*)
+                 $(wildcard userspace/src/*_abi.rs userspace/libc/* userspace/devtools/* userspace/devtools/include/* userspace/devtools/include/sys/* userspace/devtools/micropython/*)
 
 devtools: $(addprefix $(BUILD_DIR)/bin/,lua micropython slimcc as ld) $(SDK_FILES)
 
@@ -129,6 +130,23 @@ $(CXX_APPS): $(BUILD_DIR)/cxx/ready tools/link-cxx userspace/linker.ld
 	tools/potom-clang++ $(filter %.cpp,$^) -o $(BUILD_DIR)/cxx/$(@F).o
 	tools/link-cxx $@ $(BUILD_DIR)/cxx/$(@F).o
 
+# Keep the large LLVM source download out of ordinary OS builds.
+.PHONY: clang-probe test-clang
+clang-probe: $(BUILD_DIR)/bin/clang-probe
+$(BUILD_DIR)/bin/clang-probe: tools/build-clang.sh tools/link-cxx userspace/linker.ld $(BUILD_DIR)/cxx/ready \
+        $(wildcard userspace/clang/*.cpp userspace/clang/include/llvm/Config/*.h)
+	bash tools/build-clang.sh
+
+ifneq ($(filter test-clang,$(MAKECMDGOALS)),)
+WITH_CLANG := 1
+endif
+ifeq ($(WITH_CLANG),1)
+DEVTOOLS_ELFS += $(BUILD_DIR)/bin/clang-probe
+endif
+
+test-clang: $(FS_ISO)
+	python3 tools/test-toolchain.py $< --clang
+
 $(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(CXX_APPS) $(BUILD_DIR)/bin/head $(DEVTOOLS_ELFS) $(SDK_FILES) $(VIDEO) force-rootfs | $(BUILD_DIR)
 	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(CXX_APPS) $(BUILD_DIR)/bin/head $(DEVTOOLS_ELFS) $(SDK_ARGS) \
 		$(if $(VIDEO),--video $(VIDEO))
@@ -157,7 +175,7 @@ $(BUILD_DIR)/boot.o: boot.asm $(USER_ELF) $(STD_ELF) $(ROOTFS_IMG) | $(BUILD_DIR
 
 rust: $(RUST_LIB)
 
-$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml $(wildcard userspace/src/*_abi.rs src/*.rs src/usb/*.rs src/usb/xhci/*.rs) \
+$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml $(wildcard userspace/src/*_abi.rs src/*.rs src/vm/*.rs src/usb/*.rs src/usb/xhci/*.rs) \
              $(wildcard userspace/vendor/*/Cargo.toml userspace/vendor/*/src/*.rs userspace/vendor/*/src/*/*.rs)
 	$(CARGO) build --release --locked --offline
 
@@ -200,7 +218,7 @@ $(PACKAGES_IMG): tools/build-packages.py $(BUILD_DIR)/bin/kilo $(DOOM_ELF) $(DOO
 	CC="$(CC)" python3 tools/build-packages.py packages "$@" "$(if $(DOOM_ELF),$(DOOM_SRC))"
 
 run: $(ISO) $(DATA_IMG) $(PACKAGES_IMG)
-	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(ISO) -boot order=d -serial stdio -monitor none \
+	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cdrom $(ISO) -boot order=d -serial stdio -monitor none \
 		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" $(PACKAGES_DRIVE) \
 		-audiodev $(AUDIO_BACKEND),id=audio,out.frequency=48000 -device AC97,audiodev=audio
 
@@ -213,11 +231,11 @@ $(DATA_IMG):
 		truncate -s 256M "$$temp"; mkfs.fat -F 32 -n POTOMDATA "$$temp"; ln "$$temp" "$@"
 
 run-fs: $(FS_ISO) $(DATA_IMG) $(PACKAGES_IMG)
-	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(FS_ISO) -boot order=d \
+	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cdrom $(FS_ISO) -boot order=d \
 		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" $(PACKAGES_DRIVE) -display none -serial stdio -monitor none
 
 run-usb: $(USB_ISO) $(DATA_IMG) $(PACKAGES_IMG)
-	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(USB_ISO) -boot order=d \
+	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cdrom $(USB_ISO) -boot order=d \
 		-device qemu-xhci,id=xhci -drive "file=$(DATA_IMG),format=raw,if=none,id=usbdata" \
 		-device usb-storage,bus=xhci.0,drive=usbdata $(PACKAGES_DRIVE) -display none -serial stdio -monitor none
 
@@ -225,7 +243,7 @@ run-usb-host: $(USB_ISO)
 	python3 tools/run-usb-host.py "$(USB_DISK)" "$(USB_ISO)"
 
 run-gui: $(GUI_ISO)
-	qemu-system-x86_64 -m 256M -smp 4 -cdrom $(GUI_ISO) -serial stdio -monitor none
+	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cdrom $(GUI_ISO) -serial stdio -monitor none
 
 run-desktop: run
 

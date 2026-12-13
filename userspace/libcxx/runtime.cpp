@@ -1,5 +1,6 @@
 #include <chrono>
 #include <cstdlib>
+#include <cstdint>
 #include <new>
 #include <__verbose_abort>
 
@@ -20,6 +21,32 @@ void operator delete(void *p) noexcept { free(p); }
 void operator delete[](void *p) noexcept { free(p); }
 void operator delete(void *p, size_t) noexcept { free(p); }
 void operator delete[](void *p, size_t) noexcept { free(p); }
+
+// LLVM passes even small alignments to aligned new. Keep the original
+// allocation immediately before the aligned payload for matching delete.
+void *operator new(size_t size, std::align_val_t alignment) {
+    size_t a = static_cast<size_t>(alignment);
+    if (!a || (a & (a - 1)))
+        abort();
+    if (a < alignof(void *))
+        a = alignof(void *);
+    size_t extra = sizeof(void *) + a - 1;
+    if (size > SIZE_MAX - extra)
+        abort();
+    void *raw = ::operator new(size + extra);
+    auto base = reinterpret_cast<uintptr_t>(raw) + extra;
+    auto ptr = reinterpret_cast<void **>(base & ~(a - 1));
+    ptr[-1] = raw;
+    return ptr;
+}
+void *operator new[](size_t n, std::align_val_t a) { return ::operator new(n, a); }
+void operator delete(void *p, std::align_val_t) noexcept {
+    if (p)
+        ::operator delete(static_cast<void **>(p)[-1]);
+}
+void operator delete[](void *p, std::align_val_t a) noexcept { ::operator delete(p, a); }
+void operator delete(void *p, size_t, std::align_val_t a) noexcept { ::operator delete(p, a); }
+void operator delete[](void *p, size_t, std::align_val_t a) noexcept { ::operator delete(p, a); }
 
 _LIBCPP_BEGIN_NAMESPACE_STD
 void __libcpp_verbose_abort(char const *, ...) { abort(); }

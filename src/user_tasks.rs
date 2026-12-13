@@ -327,6 +327,10 @@ pub(crate) fn run(image: Image) -> i64 {
     status
 }
 
+pub(crate) fn with_space<T>(f: impl FnOnce(&UserSpace) -> T) -> T {
+    with_session(|session| f(session.current().space.as_ref().unwrap()))
+}
+
 pub(crate) fn active() -> bool {
     with_session(|session| session.current.is_some())
 }

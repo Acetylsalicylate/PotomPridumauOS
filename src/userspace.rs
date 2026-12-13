@@ -11,7 +11,7 @@ use crate::{audio, audio_abi, framebuffer, fs, fs_abi, gui_abi, input, process_a
 
 const PAGE: u64 = PAGE_SIZE as u64;
 // Userspace decoders keep per-frame scratch space on the stack.
-const STACK_START: u64 = USER_END - 32 * PAGE;
+const STACK_START: u64 = vm::STACK_START;
 const ARGV_PAGE: u64 = STACK_START - 2 * PAGE; // Guard page between argv and stack.
 const MAX_ARGS: usize = 64;
 const POINTER_BYTES: usize = size_of::<u64>();
@@ -72,11 +72,15 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
             ),
         }
     }
-    let free_frames = crate::mem::free_frame_count().expect("count free frames");
+    // The region index may grow the kernel heap, which retains freed blocks.
+    let available = || {
+        crate::mem::free_frame_count().expect("count free frames") + crate::heap::backing_frames()
+    };
+    let free_frames = available();
     let check_example_frames = || {
         assert_eq!(
-            crate::mem::free_frame_count(),
-            Ok(free_frames),
+            available(),
+            free_frames,
             "userspace frame cleanup"
         );
     };
@@ -148,7 +152,7 @@ unsafe fn linked_bytes(start: *const u8, end: *const u8) -> &'static [u8] {
 }
 
 fn run(image: Image) -> i64 {
-    let status = unsafe {
+    let status = vm::run_direct(&image.space, || unsafe {
         user_enter(
             image.entry,
             image.stack,
@@ -156,7 +160,7 @@ fn run(image: Image) -> i64 {
             image.argc,
             image.argv,
         )
-    };
+    });
     if !fs::child_active() {
         audio::reset_process(0);
     }
@@ -165,10 +169,7 @@ fn run(image: Image) -> i64 {
 }
 
 fn map_stack(space: &UserSpace) -> Result<(), VirtualMemoryError> {
-    for address in (STACK_START..USER_END).step_by(PAGE_SIZE) {
-        space.map(address, &[], true, false)?;
-    }
-    Ok(())
+    space.map(USER_END - PAGE, &[], true, false)
 }
 
 fn run_elf<'a>(label: &str, elf: &[u8], name: &'a str, arguments: impl Iterator<Item = &'a str>) {
@@ -299,6 +300,12 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
         }
         process_abi::TTY_OUTPUT if user_tasks::compositor() => {
             tty::drain(frame.rdi, frame.rsi) as u64
+        }
+        process_abi::MMAP => {
+            vm::with_active_space(|s| s.mmap(frame.rdi, frame.rsi, frame.rdx, frame.rcx)) as u64
+        }
+        process_abi::MUNMAP => {
+            vm::with_active_space(|s| s.munmap(frame.rdi, frame.rsi)) as u64
         }
         process_abi::SNAPSHOT if managed => user_tasks::snapshot(frame.rdi, frame.rsi) as u64,
         process_abi::PCI_LIST if managed => user_tasks::pci_list(frame.rdi, frame.rsi) as u64,
@@ -527,7 +534,7 @@ fn load_elf(
             || start % PAGE != 0
             || offset % PAGE_SIZE != 0
             || start < USER_BASE
-            || end > vm::SHARED_BASE
+            || end > vm::MMAP_BASE
             || file_size as u64 > memory_size
         {
             return Err(ElfError::UnsupportedImage);

@@ -14,6 +14,20 @@ mod fs;
 #[allow(dead_code)]
 mod gui;
 
+#[path = "../src/process_abi.rs"]
+#[allow(dead_code)]
+mod process;
+
+#[unsafe(no_mangle)]
+extern "C" fn potom_mmap(hint: usize, length: usize, prot: u32, flags: u32) -> i64 {
+    call(process::MMAP, hint as u64, length as u64, prot as u64, flags as u64)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn potom_munmap(address: usize, length: usize) -> i64 {
+    call(process::MUNMAP, address as u64, length as u64, 0, 0)
+}
+
 fn call(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
     abi::syscall4(number, a, b, c, d) as i64
 }
@@ -174,10 +188,6 @@ extern "C" fn potom_canonicalize(
 extern "C" fn potom_epoch() -> i64 {
     abi::syscall(4, 0, 0) as i64
 }
-
-#[path = "../src/process_abi.rs"]
-#[allow(dead_code)]
-mod process;
 
 // The serial shell uses synchronous RUN. Desktop tasks use SPAWN + WAIT.
 #[unsafe(no_mangle)]

@@ -161,7 +161,7 @@ independently linked Rust executables, `build/hello.elf` on `core` and
 `alloc` and `build/std-demo.elf` on the ported Rust `std`. Both ELF
 files are embedded in the ISO's kernel image. The loader accepts
 page-aligned, non-overlapping loadable segments within its fixed user
-window. Each program gets a private address space, a 128 KiB NX stack with a
+window. Each program gets a private address space, an 8 MiB demand-paged NX stack with a
 guard page, and supervisor-only kernel mappings. A synchronous user
 exception returns control to the boot code with status `-1`.
 

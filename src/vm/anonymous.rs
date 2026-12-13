@@ -1,0 +1,168 @@
+//! Private anonymous mappings. Only the BSP runs user code, with interrupts
+//! disabled during syscalls and page fault handling.
+use super::*;
+use core::sync::atomic::AtomicPtr;
+
+// Synchronous RUN can nest. Desktop tasks instead own their space in Session.
+static DIRECT: AtomicPtr<UserSpace> = AtomicPtr::new(core::ptr::null_mut());
+
+pub(crate) fn run_direct<T>(space: &UserSpace, run: impl FnOnce() -> T) -> T {
+    let previous = DIRECT.swap(core::ptr::from_ref(space).cast_mut(), Ordering::Relaxed);
+    let result = run();
+    DIRECT.store(previous, Ordering::Relaxed);
+    result
+}
+
+pub(crate) fn with_active_space<T>(f: impl FnOnce(&UserSpace) -> T) -> T {
+    let direct = DIRECT.load(Ordering::Relaxed);
+    if direct.is_null() {
+        crate::user_tasks::with_space(f)
+    } else {
+        // SAFETY: run_direct keeps the shared borrow alive until user_leave.
+        unsafe { f(&*direct) }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Region {
+    start: u64,
+    end: u64,
+    prot: u64,
+}
+
+fn rounded(length: u64) -> Option<u64> {
+    (length != 0).then_some(length.checked_add(PAGE_MASK)? & !PAGE_MASK)
+}
+
+impl UserSpace {
+    pub(crate) fn mmap(&self, hint: u64, length: u64, prot: u64, flags: u64) -> i64 {
+        let Some(size) = rounded(length) else {
+            return -22;
+        };
+        // MAP_PRIVATE | MAP_ANONYMOUS. x86 cannot enforce write-only pages.
+        if flags != 0x22 || !matches!(prot, 0 | 1 | 3) {
+            return -95;
+        }
+        if size > SHARED_BASE - MMAP_BASE {
+            return -12;
+        }
+        let mut ranges = self.regions.borrow_mut();
+        let hint = hint & !PAGE_MASK;
+        let mut start = MMAP_BASE;
+        if (MMAP_BASE..=SHARED_BASE - size).contains(&hint)
+            && ranges
+                .iter()
+                .all(|r| r.end <= hint || r.start >= hint + size)
+        {
+            start = hint;
+        } else {
+            for r in ranges.iter() {
+                if r.start - start >= size {
+                    break;
+                }
+                start = r.end;
+            }
+        }
+        if start > SHARED_BASE - size || ranges.try_reserve(1).is_err() {
+            return -12;
+        }
+        let index = ranges.partition_point(|r| r.end <= start);
+        ranges.insert(
+            index,
+            Region {
+                start,
+                end: start + size,
+                prot,
+            },
+        );
+        start as i64
+    }
+
+    pub(crate) fn munmap(&self, start: u64, length: u64) -> i64 {
+        let Some(size) = rounded(length) else {
+            return -22;
+        };
+        if !(MMAP_BASE..SHARED_BASE).contains(&start)
+            || start & PAGE_MASK != 0
+            || size > SHARED_BASE - start
+        {
+            return -22;
+        }
+        let end = start + size;
+        let mut ranges = self.regions.borrow_mut();
+        let mut i = ranges.partition_point(|r| r.end <= start);
+        while i < ranges.len() && ranges[i].start < end {
+            let r = ranges[i];
+            if r.start < start && r.end > end {
+                // Reserve before modifying anything. Only the first region can split.
+                if ranges.try_reserve(1).is_err() {
+                    return -12;
+                }
+                ranges[i].end = start;
+                ranges.insert(i + 1, Region { start: end, ..r });
+                break;
+            } else if r.start < start {
+                ranges[i].end = start;
+                i += 1;
+            } else if r.end > end {
+                ranges[i].start = end;
+                break;
+            } else {
+                ranges.remove(i);
+            }
+        }
+        // Walk only populated leaf tables. Each directory covers 2 MiB.
+        for d in page_table_indexes(start)[2]..=page_table_indexes(end - 1)[2] {
+            let entry = read_entry(self.tables[2], d).unwrap();
+            if entry & PRESENT == 0 {
+                continue;
+            }
+            let table = entry & PAGE_TABLE_ADDRESS_MASK;
+            let base = USER_BASE + ((d as u64) << 21);
+            for page in (start.max(base)..end.min(base + (1 << 21))).step_by(PAGE_SIZE) {
+                let i = page_table_indexes(page)[3];
+                let pte = read_entry(table, i).unwrap();
+                if pte & PRESENT != 0 {
+                    debug_assert_eq!(pte & SHARED_USER_FRAME, 0);
+                    write_entry(table, i, 0).unwrap();
+                    invalidate_page(page);
+                    mem::free_frame(pte & PAGE_TABLE_ADDRESS_MASK).expect("anonymous page");
+                    self.private_pages.set(self.private_pages.get() - 1);
+                }
+            }
+            if (0..ENTRY_COUNT).all(|i| read_entry(table, i).unwrap() == 0) {
+                write_entry(self.tables[2], d, 0).unwrap();
+                mem::free_frame(table).expect("empty leaf table");
+            }
+        }
+        0
+    }
+}
+
+pub(crate) fn resolve_user_page(address: u64, write: bool) -> bool {
+    let page = address & !PAGE_MASK;
+    if !(MMAP_BASE..SHARED_BASE).contains(&page) && !(STACK_START..USER_END).contains(&page) {
+        return false;
+    }
+    with_active_space(|space| {
+        if space.root() != read_cr3() & PAGE_TABLE_ADDRESS_MASK {
+            return false;
+        }
+        let writable = if page >= STACK_START {
+            true
+        } else {
+            let ranges = space.regions.borrow();
+            let i = ranges.partition_point(|r| r.end <= page);
+            let Some(r) = ranges.get(i) else { return false };
+            if page < r.start || r.prot == 0 {
+                return false;
+            }
+            r.prot & 2 != 0
+        };
+        if (write && !writable) || space.map(page, &[], writable, false).is_err() {
+            return false;
+        }
+        invalidate_page(page);
+        true
+    })
+}

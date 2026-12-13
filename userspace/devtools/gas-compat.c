@@ -54,12 +54,6 @@ int getrlimit(__rlimit_resource_t key, struct rlimit *limit)
     return 0;
 }
 void *sbrk(intptr_t n) { errno = ENOSYS; return (void *)-1; }
-void *mmap(void *at, size_t len, int prot, int flags, int fd, off_t pos)
-{
-    errno = ENOSYS;
-    return MAP_FAILED;
-}
-int munmap(void *at, size_t len) { errno = ENOSYS; return -1; }
 int ffs(int n) { return n ? __builtin_ctz((unsigned)n) + 1 : 0; }
 void *mempcpy(void *dst, const void *src, size_t n) { return (char *)memcpy(dst, src, n) + n; }
 size_t mbstowcs(wchar_t *dst, const char *src, size_t n)

@@ -9,7 +9,7 @@ import tempfile
 import time
 
 
-def expect(vm, marker):
+def expect(vm, marker, *, page_fault=False):
     end = time.monotonic() + 60
     data = bytearray()
     while marker not in data:
@@ -21,7 +21,7 @@ def expect(vm, marker):
         data.extend(chunk.replace(b"\r", b""))
         sys.stdout.buffer.write(chunk)
         sys.stdout.buffer.flush()
-        if b"[PANIC]" in data or b"[EXCEPTION]" in data:
+        if b"[PANIC]" in data or (not page_fault and b"[EXCEPTION]" in data):
             raise RuntimeError("guest fault")
     return bytes(data)
 
@@ -29,16 +29,19 @@ def expect(vm, marker):
 def test(vm, suite):
     expect(vm, b"/> ")
 
-    def command(line, expected=b""):
+    def command(line, expected=b"", *, page_fault=False):
         vm.stdin.write(line.encode() + b"\n")
         vm.stdin.flush()
-        result = expect(vm, b"/data> ").split(b"\n", 1)[-1]
+        result = expect(vm, b"/data> ", page_fault=page_fault).split(b"\n", 1)[-1]
         if expected not in result or (b"exited with status" in result and not expected):
             raise RuntimeError(f"{line}: unexpected output {result!r}")
         return result
 
     command("cd /data")
-    if b"CXX fini" not in command("cxx-check", b"CXX OK"):
+    result = command("cxx-check", b"CXX OK")
+    if b"MMAP OK" not in result:
+        raise RuntimeError("anonymous mapping checks did not pass")
+    if b"CXX fini" not in result:
         raise RuntimeError("C++ destructor did not run")
     suite(command)
     vm.stdin.write(b"exit\n")
@@ -46,8 +49,33 @@ def test(vm, suite):
     expect(vm, b"kernel resumed after userspace examples")
 
 
+def clang(command):
+    command("write sample.cpp 'int main() {}'")
+    command("clang-probe -std=c++23 sample.cpp", b"Clang 19.1.7 driver: c++ c++23, 14 bytes")
+    command("clang-probe -std=c17 sample.cpp", b"invalid language standard")
+    command("clang-probe --unsupported-potom-option sample.cpp", b"invalid option")
+    command("clang-probe absent.c", b"cannot open source")
+    command("write sample.c 'int x;'")
+    command("clang-probe sample.c", b"driver: c gnu17, 7 bytes")
+
+
 def toolchain(command):
     command("as --version", b"GNU Binutils")
+    command("write map.c '#include <sys/mman.h>'")
+    command("append map.c 'int main(void) { char *p = mmap(0, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0); if (p == MAP_FAILED) return 1; *p = 42; return munmap(p, 4096); }'")
+    command("slimcc map.c -o map")
+    command("./map")
+    command("write protect.c '#include <sys/mman.h>'")
+    command("append protect.c 'int main(int n, char **v) {'")
+    command("append protect.c 'volatile char *p = mmap(0, 4096, n == 3 ? PROT_NONE : PROT_READ, MAP_PRIVATE|MAP_ANON, -1, 0);'")
+    command("append protect.c 'if (p == MAP_FAILED || *p) return 1;'")
+    command("append protect.c 'if (n == 2) { if (munmap((void *)p, 4096)) return 2; return *p; } *p = 1; return 3; }'")
+    command("slimcc protect.c -o protect")
+    for args, fault in [("", b"present=true write=true"), (" unmap", b"present=false write=false"),
+                        (" no access", b"present=false write=false")]:
+        log = command("./protect" + args, b"terminated by a fault", page_fault=True)
+        if log.count(b"vector=14 ") != 1 or fault + b" user=true" not in log:
+            raise RuntimeError(f"unexpected protection fault: {log!r}")
     command("write hello.c '#include <stdio.h>'")
     command(r'''append hello.c 'int main(void) { printf("Hello %d!\n", 6*7); return 0; }' ''')
     command("slimcc -S hello.c -o hello.s")
@@ -103,7 +131,7 @@ def offline(command):
 def boot(iso, disk, suite, packages=None):
     extra = ["-drive", f"file={packages},format=raw,if=ide,index=1"] if packages else []
     with subprocess.Popen([
-        "qemu-system-x86_64", "-m", "256M", "-smp", "4", "-cdrom", iso,
+        "qemu-system-x86_64", "-m", "1G" if suite == clang else "256M", "-smp", "4", "-cdrom", iso,
         "-boot", "order=d", "-drive", f"file={disk},format=raw,if=ide,index=0",
         *extra, "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot",
     ], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as vm:
@@ -119,7 +147,9 @@ def main(iso, packages=None):
         with disk.open("wb") as f:
             f.truncate(64 << 20)
         subprocess.run(["mkfs.fat", "-F", "32", "-n", "POTOMDATA", disk], check=True)
-        if packages:
+        if packages == "--clang":
+            boot(iso, disk, clang)
+        elif packages:
             boot(iso, disk, install, packages)
             boot(iso, disk, offline)
         else:

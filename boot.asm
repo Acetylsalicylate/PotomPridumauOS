@@ -286,11 +286,15 @@ extern exception_handler_inner
     ; Pass an aligned stack to Rust while preserving the original exception frame.
     mov rax, rsp
     and rsp, -16
-    sub rsp, 16
+    sub rsp, 528
     mov [rsp], rax
+    fxsave64 [rsp + 16]
     cld
     call exception_handler_inner
-    ud2
+    ; Only a resolved user page fault returns. Skip the CPU error word.
+    fxrstor64 [rsp + 16]
+    mov rsp, [rsp]
+    jmp restore_fault_frame
 %endmacro
 
 %macro isr_no_err_stub 1
@@ -623,7 +627,7 @@ user_syscall_stub:
     call user_syscall
     fxrstor64 [rsp + 16]
     mov rsp, [rsp]
-restore_user_frame:
+%macro POP_USER_REGISTERS 0
     pop r15
     pop r14
     pop r13
@@ -639,4 +643,11 @@ restore_user_frame:
     pop rcx
     pop rbx
     pop rax
+%endmacro
+restore_user_frame:
+    POP_USER_REGISTERS
+    iretq
+restore_fault_frame:
+    POP_USER_REGISTERS
+    add rsp, 8
     iretq
