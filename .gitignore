@@ -1,6 +1,7 @@
 /target/
 /build/
 /potom-data.img
+__pycache__/
 
 *.o
 *.elf

@@ -1,5 +1,12 @@
 # lamfat — Provenance
 
+## Local change in PotomPridumauOS
+
+The vendored copy adds `DirIter::next_at` in `src/dir.rs` so the kernel can
+resume a directory scan across system calls after earlier entries are removed.
+It uses the existing directory stream and entry offsets. The remaining notes
+describe the original lamfat release.
+
 This crate is a faithful republish of the upstream `fatfs` crate under a distinct
 name, so it can be a published crates.io dependency of the LamBoot bootloader
 family and packaged for Debian/Fedora (debcargo).

@@ -3,38 +3,90 @@
 extern crate libm;
 
 macro_rules! unary {
-    ($($name:ident),*) => {$(
+    ($ty:ty => $($name:ident),*) => {$(
         #[unsafe(no_mangle)]
-        extern "C" fn $name(x: f64) -> f64 {
+        extern "C" fn $name(x: $ty) -> $ty {
             libm::$name(x)
         }
     )*};
 }
 
 macro_rules! binary {
-    ($($name:ident),*) => {$(
+    ($ty:ty => $($name:ident),*) => {$(
         #[unsafe(no_mangle)]
-        extern "C" fn $name(x: f64, y: f64) -> f64 {
+        extern "C" fn $name(x: $ty, y: $ty) -> $ty {
             libm::$name(x, y)
         }
     )*};
 }
 
-unary!(
-    acos, asin, ceil, cos, exp, fabs, floor, log, log10, log2, sin, sqrt, tan
+unary!(f64 =>
+    acos, acosh, asin, asinh, atan, atanh, cbrt, ceil, cos, cosh, erf, erfc, exp, exp2,
+    expm1, fabs, floor, lgamma, log, log1p, log10, log2, rint, round, sin, sinh, sqrt,
+    tan, tanh, tgamma, trunc
 );
-binary!(atan2, fmod, pow);
+// ceilf also has a local implementation in the small C++ runtime.
+unary!(f32 =>
+    acosf, acoshf, asinf, asinhf, atanf, atanhf, cbrtf, cosf, coshf, erff, erfcf, expf,
+    exp2f, expm1f, fabsf, floorf, lgammaf, logf, log1pf, log10f, log2f, rintf, roundf,
+    sinf, sinhf, sqrtf, tanf, tanhf, tgammaf, truncf
+);
+binary!(f64 =>
+    atan2, copysign, fdim, fmax, fmin, fmod, hypot, nextafter, pow, remainder
+);
+binary!(f32 =>
+    atan2f, copysignf, fdimf, fmaxf, fminf, fmodf, hypotf, nextafterf, powf, remainderf
+);
 
-#[unsafe(no_mangle)]
-extern "C" fn modf(x: f64, integer: &mut f64) -> f64 {
-    let (fraction, whole) = libm::modf(x);
-    *integer = whole;
-    fraction
+macro_rules! math_abi {
+    ($ty:ty, $fma:ident, $ilogb:ident, $scale:ident, $ldexp:ident,
+     $frexp:ident, $modf:ident, $sincos:ident) => {
+        #[unsafe(no_mangle)]
+        extern "C" fn $fma(x: $ty, y: $ty, z: $ty) -> $ty {
+            libm::$fma(x, y, z)
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn $ilogb(x: $ty) -> i32 {
+            libm::$ilogb(x)
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn $scale(x: $ty, n: i32) -> $ty {
+            libm::$scale(x, n)
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn $ldexp(x: $ty, exponent: i32) -> $ty {
+            libm::$ldexp(x, exponent)
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn $frexp(x: $ty, exponent: &mut i32) -> $ty {
+            let (fraction, shift) = libm::$frexp(x);
+            *exponent = shift;
+            fraction
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn $modf(x: $ty, integer: &mut $ty) -> $ty {
+            let (fraction, whole) = libm::$modf(x);
+            *integer = whole;
+            fraction
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn $sincos(x: $ty, sine: &mut $ty, cosine: &mut $ty) {
+            (*sine, *cosine) = libm::$sincos(x);
+        }
+    };
 }
 
+math_abi!(f64, fma, ilogb, scalbn, ldexp, frexp, modf, sincos);
+math_abi!(f32, fmaf, ilogbf, scalbnf, ldexpf, frexpf, modff, sincosf);
+
+// Precompiled core can retain a reference in its DWARF personality slot.
+// Unwinding is disabled in the guest, including for the libm bridge.
 #[unsafe(no_mangle)]
-extern "C" fn ldexp(x: f64, exponent: i32) -> f64 {
-    libm::ldexp(x, exponent)
+extern "C" fn rust_eh_personality() -> ! {
+    unsafe extern "C" {
+        fn abort() -> !;
+    }
+    unsafe { abort() }
 }
 
 #[unsafe(no_mangle)]
@@ -52,13 +104,6 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
         fn abort() -> !;
     }
     unsafe { abort() }
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn frexp(x: f64, exponent: &mut i32) -> f64 {
-    let (fraction, shift) = libm::frexp(x);
-    *exponent = shift;
-    fraction
 }
 
 struct Buffer<'a> {

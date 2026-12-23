@@ -20,7 +20,13 @@ mod process;
 
 #[unsafe(no_mangle)]
 extern "C" fn potom_mmap(hint: usize, length: usize, prot: u32, flags: u32) -> i64 {
-    call(process::MMAP, hint as u64, length as u64, prot as u64, flags as u64)
+    call(
+        process::MMAP,
+        hint as u64,
+        length as u64,
+        prot as u64,
+        flags as u64,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -161,6 +167,48 @@ extern "C" fn potom_seconds() -> i64 {
 #[unsafe(no_mangle)]
 extern "C" fn potom_unlink(path: *const u8, length: usize) -> i64 {
     call(fs::UNLINK, path.addr() as u64, length as u64, 0, 0)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn potom_rename(old: *const u8, n: usize, new: *const u8, m: usize) -> i64 {
+    call(
+        fs::RENAME,
+        old.addr() as u64,
+        n as u64,
+        new.addr() as u64,
+        m as u64,
+    )
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn potom_rmdir(path: *const u8, length: usize) -> i64 {
+    call(fs::RMDIR, path.addr() as u64, length as u64, 0, 0)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn potom_readdir(fd: i32, out: *mut u8, capacity: usize) -> i64 {
+    call(
+        fs::READ_DIR,
+        fd as u64,
+        out.addr() as u64,
+        capacity as u64,
+        0,
+    )
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn potom_sync(fd: i32) -> i64 {
+    call(fs::SYNC, fd as u64, 0, 0, 0)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn potom_is_terminal(fd: i32) -> i64 {
+    call(process::IS_TERMINAL, fd as u64, 0, 0, 0)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn potom_getpid() -> i64 {
+    call(process::GETPID, 0, 0, 0, 0)
 }
 
 #[unsafe(no_mangle)]

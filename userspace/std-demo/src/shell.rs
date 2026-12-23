@@ -199,9 +199,17 @@ fn read_line(
             0x08 | 0x7f | 0x04 => {}
             control if control.is_ascii_control() => {}
             character if !too_long && line.len() < MAX_LINE => {
-                line.splice(cursor..cursor, [character]);
-                cursor += 1;
-                redraw(&mut output, prompt, line, cursor, 0)?;
+                if cursor == line.len() {
+                    // Echoing a long compiler command over serial should be linear.
+                    line.push(character);
+                    cursor += 1;
+                    output.write_all(&byte)?;
+                    output.flush()?;
+                } else {
+                    line.insert(cursor, character);
+                    cursor += 1;
+                    redraw(&mut output, prompt, line, cursor, 0)?;
+                }
             }
             _ => too_long = true,
         }
@@ -477,7 +485,8 @@ fn complete_line(
     } else if preceding.len() == 1 && matches!(preceding[0].as_str(), "wc" | "tail" | "grep" | "ld")
     {
         options_for(&preceding[0])
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|name| name.starts_with(prefix))
             .map(str::to_owned)
             .collect()
@@ -666,7 +675,7 @@ fn command(words: &[String], player: &mut Player, history: &mut History) -> io::
             println!("history [purge | last N | on | off | uo]");
             println!("Optional development tools: lua, micropython, slimcc, as");
         }
-        ["history", arguments @ ..] => history_command(arguments, history)?,
+        ["history", ..] => history_command(&words[1..], history)?,
         ["play"] => player.play("/music/snp1.mp3")?,
         ["play", path] => player.play(path)?,
         ["stop"] => player.stop()?,

@@ -2,8 +2,6 @@
 #include "platform.h"
 #include <fcntl.h>
 
-extern int64_t potom_run(const char *, size_t, const char *, size_t);
-
 void platform_init_driver(void) {
     dumpmachine_str = "x86_64-potompridumau";
     default_as = "/bin/as";

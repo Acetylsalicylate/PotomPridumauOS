@@ -1,0 +1,11 @@
+#pragma once
+// LLVM is built with LLVM_ENABLE_THREADS=OFF. Its implementation still uses
+// libc++ mutexes and call_once for process-local initialization.
+#define _LIBCPP_ABI_VERSION 1
+#define _LIBCPP_ABI_NAMESPACE __1
+#define _LIBCPP_HARDENING_MODE_DEFAULT _LIBCPP_HARDENING_MODE_FAST
+#define _LIBCPP_HAS_THREAD_API_PTHREAD
+#define _LIBCPP_HAS_NO_RANDOM_DEVICE
+#define _LIBCPP_HAS_NO_VENDOR_AVAILABILITY_ANNOTATIONS
+#define _LIBCPP_HAS_MUSL_LIBC
+#define _LIBCPP_DISABLE_EXTERN_TEMPLATE

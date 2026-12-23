@@ -358,18 +358,16 @@ pub(crate) fn lookup(volume: &Volume<'_>, parent: &str, part: &str) -> Result<(N
 pub(crate) fn list(
     volume: &Volume<'_>,
     path: &str,
-    index: u64,
-) -> Result<Option<(Name, u64)>, i64> {
-    let mut seen = 0;
-    for entry in directory(volume, path)?.iter() {
-        let entry = entry.map_err(errno)?;
+    mut cursor: u64,
+) -> Result<Option<(Name, u64, u64)>, i64> {
+    // Count bytes in the FAT directory stream, including deleted slots
+    // and long names. Removing a child must not skip its successor.
+    let mut entries = directory(volume, path)?.iter();
+    while let Some(entry) = entries.next_at(&mut cursor).map_err(errno)? {
         if matches!(entry.short_file_name_as_bytes(), b"." | b"..") {
             continue;
         }
-        if seen == index {
-            return Ok(Some((name(&entry)?, attributes(&entry))));
-        }
-        seen += 1;
+        return Ok(Some((name(&entry)?, attributes(&entry), cursor)));
     }
     Ok(None)
 }

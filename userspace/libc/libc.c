@@ -1,4 +1,4 @@
-/* C runtime subset used by the Doom platform port. */
+/* Shared C runtime for freestanding user programs. */
 #include "platform.h"
 
 #include <ctype.h>
@@ -33,75 +33,173 @@ int munmap(void *address, size_t len)
     return 0;
 }
 
-// Only the first block of a dynamic arena carries its mapping length.
-// Never coalesce across arena boundaries, even for adjacent mappings.
+// Each arena has its own chain in address order for coalescing. Allocation
+// searches only free blocks, never all the live objects in a compiler AST.
 typedef struct Block {
     size_t size, mapped;
     struct Block *next, *prev;
     unsigned free;
 } __attribute__((aligned(16))) Block;
 
-static Block *heap;
+// The intrusive list is stored in the payload while a block is free.
+typedef struct { Block *next, *prev; } FreeLinks;
+_Static_assert(sizeof(FreeLinks) <= 16, "minimum allocation holds free links");
+static int initialized;
+static Block *bins[64];
+static uint64_t occupied;
 
-static void prepend_arena(Block *first, size_t bytes, size_t mapped)
+static unsigned bin_for(size_t bytes)
 {
-    *first = (Block){bytes - sizeof(Block), mapped, heap, NULL, 1};
-    if (heap) heap->prev = first;
-    heap = first;
+    // Exact sizes up to 512 bytes, then (512, 1024], (1024, 2048], ...
+    if (bytes <= 512) return (unsigned)(bytes / 16 - 1);
+    unsigned exponent = 63 - __builtin_clzll(bytes - 1);
+    unsigned bin = 32 + exponent - 9;
+    return bin < 64 ? bin : 63;
+}
+
+static FreeLinks *links(Block *block) { return (FreeLinks *)(block + 1); }
+
+static void insert_free(Block *block)
+{
+    unsigned i = bin_for(block->size);
+    block->free = 1;
+    *links(block) = (FreeLinks){bins[i], NULL};
+    if (bins[i]) links(bins[i])->prev = block;
+    bins[i] = block;
+    occupied |= UINT64_C(1) << i;
+}
+
+static void remove_free(Block *block)
+{
+    unsigned i = bin_for(block->size);
+    FreeLinks f = *links(block);
+    if (f.prev) links(f.prev)->next = f.next;
+    else bins[i] = f.next;
+    if (f.next) links(f.next)->prev = f.prev;
+    if (!bins[i]) occupied &= ~(UINT64_C(1) << i);
+    block->free = 0;
+}
+
+static Block *find_block(size_t size)
+{
+    uint64_t available = occupied & (UINT64_MAX << bin_for(size));
+    while (available) {
+        Block *block = bins[__builtin_ctzll(available)];
+        while (block && block->size < size) block = links(block)->next;
+        if (block) {
+            remove_free(block);
+            return block;
+        }
+        available &= available - 1;
+    }
+    return NULL;
+}
+
+// Both blocks must be out of the free lists.
+static void join_next(Block *block)
+{
+    Block *next = block->next;
+    block->size += sizeof(Block) + next->size;
+    block->next = next->next;
+    if (block->next) block->next->prev = block;
+}
+
+static void merge_next(Block *block)
+{
+    if (block->next && block->next->free) {
+        remove_free(block->next);
+        join_next(block);
+    }
+}
+
+static void split_block(Block *block, size_t size)
+{
+    if (block->size - size < sizeof(Block) + 16) return;
+    Block *tail = (Block *)((unsigned char *)(block + 1) + size);
+    *tail = (Block){block->size - size - sizeof(Block), 0, block->next, block, 0};
+    if (tail->next) tail->next->prev = tail;
+    block->next = tail;
+    block->size = size;
+    merge_next(tail);
+    insert_free(tail);
 }
 
 void *malloc(size_t size)
 {
     if (size > SIZE_MAX - sizeof(Block) - 4095) { errno = ENOMEM; return NULL; }
     size = ((size ? size : 1) + 15) & ~(size_t)15;
-    if (!heap) prepend_arena((Block *)__heap_start, (size_t)__heap_size, 0);
-    Block *block = heap;
-    while (block && (!block->free || block->size < size)) block = block->next;
+    if (!initialized) {
+        initialized = 1;
+        size_t bytes = (size_t)__heap_size;
+        if (bytes >= sizeof(Block) + 16) {
+            Block *first = (Block *)__heap_start;
+            *first = (Block){.size = bytes - sizeof(Block)};
+            insert_free(first);
+        }
+    }
+    Block *block = find_block(size);
     if (!block) {
         size_t bytes = (size + sizeof(Block) + 4095) & ~(size_t)4095;
         if (bytes < 1024 * 1024) bytes = 1024 * 1024;
         block = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (block == MAP_FAILED) return NULL;
-        prepend_arena(block, bytes, bytes);
+        *block = (Block){.size = bytes - sizeof(Block), .mapped = bytes};
     }
-    if (block->size - size >= sizeof(Block) + 16) {
-        Block *tail = (Block *)((unsigned char *)(block + 1) + size);
-        *tail = (Block){block->size - size - sizeof(Block), 0, block->next, block, 1};
-        if (tail->next) tail->next->prev = tail;
-        block->next = tail;
-        block->size = size;
-    }
-    block->free = 0;
+    split_block(block, size);
     return block + 1;
-}
-
-static void merge_next(Block *block)
-{
-    Block *next = block->next;
-    if (!next || !next->free || next->mapped || next == (Block *)__heap_start) return;
-    block->size += sizeof(Block) + next->size;
-    block->next = next->next;
-    if (block->next) block->next->prev = block;
 }
 
 void free(void *ptr)
 {
     if (!ptr) return;
     Block *block = (Block *)ptr - 1;
-    block->free = 1;
-    merge_next(block);
-    if (!block->mapped && block != (Block *)__heap_start && block->prev->free) {
+    if (block->prev && block->prev->free) {
         block = block->prev;
-        merge_next(block);
+        remove_free(block);
+        join_next(block);
     }
-    if (block->mapped && block->mapped == sizeof(Block) + block->size) {
-        Block *prev = block->prev, *next = block->next;
-        if (!munmap(block, block->mapped)) {
-            if (prev) prev->next = next;
-            else heap = next;
-            if (next) next->prev = prev;
-        }
+    merge_next(block);
+    if (block->mapped && !block->next && !munmap(block, block->mapped)) return;
+    insert_free(block);
+}
+
+// Split off a reusable prefix so that even highly aligned allocations use
+// the normal block header and can be passed to free() or realloc().
+static void *allocate_aligned(size_t alignment, size_t size)
+{
+    if (alignment <= 16) return malloc(size);
+    size_t extra = alignment + sizeof(Block) + 16;
+    if (size > SIZE_MAX - extra) { errno = ENOMEM; return NULL; }
+    void *raw = malloc(size + extra);
+    if (!raw) return NULL;
+    uintptr_t payload = ((uintptr_t)raw + extra - 1) & ~(uintptr_t)(alignment - 1);
+    Block *prefix = (Block *)raw - 1;
+    split_block(prefix, payload - (uintptr_t)raw - sizeof(Block));
+    Block *block = prefix->next;
+    remove_free(block);
+    free(raw);
+    split_block(block, ((size ? size : 1) + 15) & ~(size_t)15);
+    return block + 1;
+}
+
+void *aligned_alloc(size_t alignment, size_t size)
+{
+    if (!alignment || (alignment & (alignment - 1)) || size % alignment) {
+        errno = EINVAL;
+        return NULL;
     }
+    return allocate_aligned(alignment, size);
+}
+
+int posix_memalign(void **out, size_t alignment, size_t size)
+{
+    if (alignment < sizeof(void *) || (alignment & (alignment - 1))) return EINVAL;
+    int saved = errno;
+    void *p = allocate_aligned(alignment, size);
+    errno = saved;
+    if (!p) return ENOMEM;
+    *out = p;
+    return 0;
 }
 
 void *realloc(void *ptr, size_t size)
@@ -110,8 +208,14 @@ void *realloc(void *ptr, size_t size)
     size_t old;
     if (!ptr) return malloc(size);
     if (size == 0) { free(ptr); return NULL; }
-    old = ((Block *)ptr - 1)->size;
-    if (size <= old) return ptr;
+    Block *block = (Block *)ptr - 1;
+    old = block->size;
+    if (size <= old || (block->next && block->next->free &&
+                        size <= old + sizeof(Block) + block->next->size)) {
+        if (size > old) merge_next(block);
+        split_block(block, (size + 15) & ~(size_t)15);
+        return ptr;
+    }
     replacement = malloc(size);
     if (replacement) {
         memcpy(replacement, ptr, old);
@@ -196,10 +300,16 @@ long strtol(const char *str, char **end, int radix)
     const char *begin = str;
     unsigned long value = 0;
     int negative, any = 0, digit;
+    if (radix && (radix < 2 || radix > 36)) {
+        errno = EINVAL;
+        if (end) *end = (char *)begin;
+        return 0;
+    }
     while (whitespace(*str)) ++str;
     negative = *str == '-';
     if (*str == '-' || *str == '+') ++str;
-    if ((radix == 0 || radix == 16) && str[0] == '0' && lower_ascii(str[1]) == 'x') {
+    if ((radix == 0 || radix == 16) && str[0] == '0' && lower_ascii(str[1]) == 'x' &&
+        ((str[2] >= '0' && str[2] <= '9') || (lower_ascii(str[2]) >= 'a' && lower_ascii(str[2]) <= 'f'))) {
         str += 2;
         radix = 16;
     } else if (!radix) {
@@ -223,18 +333,101 @@ long strtol(const char *str, char **end, int radix)
     return negative ? (long)(0UL - value) : (long)value;
 }
 
+// A static executable has a single lifetime. Interleave atexit handlers
+// and C++ destructors in reverse registration order, including handlers
+// registered by a callback while the list is being drained.
+typedef struct Handler {
+    void (*plain)(void);
+    void (*destructor)(void *);
+    void *object;
+    struct Handler *next;
+} Handler;
+
+static Handler *on_exit_list, *on_quick_exit_list;
+
+static int register_handler(Handler **list, void (*fn)(void), void (*dtor)(void *), void *object)
+{
+    Handler *entry = malloc(sizeof *entry);
+    if (!entry) return -1;
+    *entry = (Handler){fn, dtor, object, *list};
+    *list = entry;
+    return 0;
+}
+
+static void run_handlers(Handler **list)
+{
+    while (*list) {
+        Handler entry = **list;
+        free(*list);
+        *list = entry.next;
+        if (entry.plain) entry.plain();
+        else entry.destructor(entry.object);
+    }
+}
+
+int atexit(void (*fn)(void)) { return register_handler(&on_exit_list, fn, NULL, NULL); }
+int at_quick_exit(void (*fn)(void)) { return register_handler(&on_quick_exit_list, fn, NULL, NULL); }
+
+int __cxa_atexit(void (*dtor)(void *), void *object, void *dso)
+{
+    (void)dso;
+    return register_handler(&on_exit_list, NULL, dtor, object);
+}
+
+void quick_exit(int status)
+{
+    run_handlers(&on_quick_exit_list);
+    potom_exit(status);
+}
+
 void exit(int status)
 {
+    run_handlers(&on_exit_list);
 #ifdef POTOM_CXX
-    extern void potom_finalize(void);
     extern void (*__fini_array_start[])(void), (*__fini_array_end[])(void);
-    potom_finalize();
     for (void (**p)(void) = __fini_array_end; p != __fini_array_start;) (*--p)();
 #endif
     potom_exit(status);
 }
 
 /* Path and I/O calls use the host C headers for their public types. */
+// The filesystem ABI reports size and type but has no inode numbers. File
+// caches (notably Clang's include guards) need the same identity from stat
+// and fstat, including alternate paths to the same file. Open paths cannot
+// be renamed in this OS. FAT lookup is case-insensitive for ASCII names.
+static uint64_t file_ids[3 + 32];
+
+static uint64_t path_id(const char *name)
+{
+    char canonical[4096];
+    int64_t count = potom_canonicalize(name, strlen(name), canonical, sizeof canonical);
+    const char *path = count < 0 ? name : canonical;
+    size_t len = count < 0 ? strlen(name) : (size_t)count;
+    int fold = (len >= 6 && !memcmp(path, "/data/", 6)) ||
+               (len >= 10 && !memcmp(path, "/packages/", 10));
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char byte = path[i];
+        hash = (hash ^ (fold ? lower_ascii(byte) : byte)) * UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static int metadata(int64_t attr, uint64_t id, struct stat *info)
+{
+    if (attr < 0) { errno = -attr; return -1; }
+    memset(info, 0, sizeof *info);
+    info->st_size = (uint32_t)attr;
+    info->st_mode = (attr & (1LL << 32) ? S_IFDIR | 0111 : S_IFREG) | 0444;
+    if (!(attr & (1LL << 33))) info->st_mode |= 0222;
+    info->st_nlink = 1;
+    info->st_dev = 1;
+    info->st_ino = id;
+    info->st_blksize = 4096;
+    info->st_blocks = (info->st_size + 511) / 512;
+    return 0;
+}
+
 int open(const char *path, int flags, ...)
 {
     unsigned bits = 0;
@@ -244,12 +437,23 @@ int open(const char *path, int flags, ...)
     if (flags & O_CREAT) bits |= 16;
     if (flags & O_TRUNC) bits |= 32;
     if (flags & O_EXCL) bits |= 64;
+    if (flags & O_DIRECTORY) {
+        if (bits != 2) { errno = EINVAL; return -1; }
+        bits = 1;
+    }
     int64_t result = potom_open(path, strlen(path), bits);
     if (result < 0) { errno = -result; return -1; }
+    if ((size_t)result < sizeof file_ids / sizeof *file_ids)
+        file_ids[result] = path_id(path);
     return (int)result;
 }
 
-int close(int fd) { return potom_close(fd) < 0 ? -1 : 0; }
+int close(int fd)
+{
+    int64_t result = potom_close(fd);
+    if (result < 0) { errno = -result; return -1; }
+    return 0;
+}
 
 static ssize_t transfer(int fd, uintptr_t bytes, size_t length, int writing)
 {
@@ -276,29 +480,37 @@ ssize_t write(int fd, const void *buffer, size_t count) { return transfer(fd, (u
 
 off_t lseek(int fd, off_t offset, int origin)
 {
+    if (fd >= 0 && fd <= 2) { errno = ESPIPE; return -1; }
     int64_t result = potom_seek(fd, offset, origin);
-    return result < 0 ? (off_t)-1 : (off_t)result;
+    if (result < 0) { errno = -result; return -1; }
+    return (off_t)result;
 }
 
 int fstat(int fd, struct stat *info)
 {
-    int64_t result = potom_fstat(fd);
-    if (result < 0) return -1;
-    memset(info, 0, sizeof *info);
-    info->st_size = (uint32_t)result;
-    return 0;
+    if (fd >= 0 && fd <= 2) {
+        metadata(0, fd + 1, info);
+        info->st_mode = S_IFCHR | (fd ? 0222 : 0444);
+        return 0;
+    }
+    uint64_t id = (unsigned)fd < sizeof file_ids / sizeof *file_ids ? file_ids[fd] : 0;
+    return metadata(potom_fstat(fd), id, info);
 }
 
 int access(const char *path, int mode)
 {
-    (void)mode;
-    return potom_stat(path, strlen(path)) < 0 ? -1 : 0;
+    int64_t attr = potom_stat(path, strlen(path));
+    if (attr < 0) { errno = -attr; return -1; }
+    if ((mode & W_OK) && (attr & (1LL << 33))) { errno = EACCES; return -1; }
+    return 0;
 }
 
 int mkdir(const char *path, mode_t mode)
 {
     (void)mode;
-    return potom_mkdir(path, strlen(path)) < 0 ? -1 : 0;
+    int64_t result = potom_mkdir(path, strlen(path));
+    if (result < 0) { errno = -result; return -1; }
+    return 0;
 }
 
 typedef struct {
@@ -321,6 +533,7 @@ FILE *open_memstream(char **bytes, size_t *length)
 
 int fileno(FILE *file) { return ((Stream *)file)->fd; }
 int fgetc(FILE *file) { return getc(file); }
+int getchar(void) { return getc(stdin); }
 
 int ungetc(int c, FILE *file)
 {
@@ -353,7 +566,9 @@ FILE *stdin = (FILE *)&console_in, *stdout = (FILE *)&console_out, *stderr = (FI
 
 FILE *fopen(const char *path, const char *mode)
 {
+    if (!*mode || !strchr("rwa", *mode)) { errno = EINVAL; return NULL; }
     int fd = open(path, (strchr(mode, '+') ? O_RDWR : mode[0] == 'r' ? O_RDONLY : O_WRONLY)
+                  | (strchr(mode, 'x') ? O_EXCL : 0)
                   | (mode[0] == 'w' ? O_CREAT | O_TRUNC : mode[0] == 'a' ? O_CREAT | O_APPEND : 0));
     if (fd < 0) return NULL;
     FILE *stream = fdopen(fd, mode);
@@ -391,7 +606,15 @@ size_t fread(void *buffer, size_t size, size_t count, FILE *file)
         stream->pushed = 0;
         prefix = 1;
     }
-    ssize_t result = read(stream->fd, (char *)buffer + prefix, count * size - prefix);
+    // Raw reads support nonblocking applications. A stdio consumer such
+    // as scanf or std::cin should wait for input instead of seeing EOF.
+    ssize_t result;
+    for (;;) {
+        result = read(stream->fd, (char *)buffer + prefix, count * size - prefix);
+        if (result >= 0 || stream->fd != STDIN_FILENO || errno != EAGAIN) break;
+        if (prefix) return prefix / size;
+        potom_pause_ms(5);
+    }
     if (result < 0) stream->error = 1;
     if (result >= 0 && (size_t)result + prefix < count * size) stream->eof = 1;
     if (result >= 0) result += prefix;
@@ -429,6 +652,12 @@ long ftell(FILE *file)
     return pos > 0 && s->pushed ? pos - 1 : pos;
 }
 int feof(FILE *file) { return ((Stream *)file)->eof; }
+void clearerr(FILE *file)
+{
+    Stream *s = (Stream *)file;
+    s->error = s->eof = 0;
+}
+void rewind(FILE *file) { fseek(file, 0, SEEK_SET); clearerr(file); }
 int fflush(FILE *file) { (void)file; return 0; }
 void setbuf(FILE *file, char *buffer) { (void)file; (void)buffer; }
 
@@ -616,6 +845,8 @@ int printf(const char *format, ...)
     return result;
 }
 
+int vprintf(const char *format, va_list args) { return vfprintf(stdout, format, args); }
+
 int sprintf(char *out, const char *format, ...)
 {
     va_list args;
@@ -721,11 +952,6 @@ ssize_t getline(char **line, size_t *capacity, FILE *file)
             *capacity = size;
         }
         int byte = getc(file);
-        while (file == stdin && byte == EOF && ferror(file) && errno == EAGAIN) {
-            ((Stream *)file)->error = 0;
-            potom_pause_ms(5);
-            byte = getc(file);
-        }
         if (byte == EOF) {
             if (ferror(file) || !used) return -1;
             break;
@@ -767,7 +993,24 @@ time_t time(time_t *out)
 char *strerror(int error)
 {
     switch (error) {
+    case 0: return "Success";
     case ENOENT: return "No such file";
+    case EACCES: return "Permission denied";
+    case EBUSY: return "Device or resource busy";
+    case EEXIST: return "File exists";
+    case EFAULT: return "Bad address";
+    case EBADF: return "Bad file descriptor";
+    case EISDIR: return "Is a directory";
+    case ENOTDIR: return "Not a directory";
+    case ENOTEMPTY: return "Directory not empty";
+    case ENOSYS: return "Function not implemented";
+    case ENOTSUP: return "Operation not supported";
+    case ENAMETOOLONG: return "File name too long";
+    case EMFILE: return "Too many open files";
+    case EXDEV: return "Cross-device link";
+    case ERANGE: return "Result out of range";
+    case ESPIPE: return "Illegal seek";
+    case EILSEQ: return "Invalid byte sequence";
     case EROFS: return "Read-only file system";
     case ENOMEM: return "Out of memory";
     case EINVAL: return "Invalid argument";
@@ -860,12 +1103,7 @@ char *strtok(char *s, const char *sep)
 int stat(const char *path, struct stat *info)
 {
     int64_t result = potom_stat(path, strlen(path));
-    if (result < 0) { errno = -result; return -1; }
-    memset(info, 0, sizeof *info);
-    info->st_size = (uint32_t)result;
-    info->st_mode = (result & (1LL << 32) ? S_IFDIR : S_IFREG) | 0444;
-    if (!(result & (1LL << 33))) info->st_mode |= 0222;
-    return 0;
+    return metadata(result, result < 0 ? 0 : path_id(path), info);
 }
 
 int vsprintf(char *s, const char *fmt, va_list ap)

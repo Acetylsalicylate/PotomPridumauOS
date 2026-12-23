@@ -389,8 +389,29 @@ MP3-потока должны быть постоянными.
 `make run-fs` подключает отдельный диск из каталога `packages/`. Для его
 создания нужны `mkfs.fat` и `mcopy` из mtools. В гостевой ОС выполните
 `postman list`, `postman -i kilo`, `postman installed` или `postman -r kilo`.
-С установленным slimcc можно собрать калькулятор командой `postman -i -c calc`.
+Команда `postman -i -c calc` собирает калькулятор из исходников. Она использует
+slimcc, а при его отсутствии — установленный пакет Clang.
 [Формат пакета и команды](docs/userspace.md#локальные-пакеты).
+
+### Clang в гостевой ОС
+
+В Linux или WSL выполните `make clang`, затем `make WITH_CLANG=1 run-fs`.
+Для графической сессии используйте `make WITH_CLANG=1 run`. Образ
+`build/packages-clang.img` содержит пакет с Clang и LLD 19.1.7 и заголовками
+для C и C++. Оставьте на `/data` около 70 МиБ для установки и место для сборки.
+
+```sh
+postman -i clang
+cd /data
+write hello.cpp '#include <iostream>'
+append hello.cpp 'int main() { std::cout << 6 * 7 << std::endl; }'
+clang++ -std=c++23 hello.cpp -o hello
+./hello
+```
+
+Установленные команды `clang`, `clang++`, `ld.lld`, `llvm-ar` и `llvm-ranlib`
+работают после отключения диска пакетов. Команда `make test-clang` на хосте проверяет сборку и выполнение
+программ в QEMU с временным диском. [Зависимости, примеры и ограничения](docs/ports.md#нативный-clang).
 
 ### Doom и Bad Apple в QEMU
 

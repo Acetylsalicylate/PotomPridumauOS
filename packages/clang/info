@@ -1,0 +1,3 @@
+Clang and LLD 19.1.7 for PotomPridumauOS x86-64
+Native C/C++ compiler, integrated assembler, static linker and SDK.
+Requires about 70 MiB free on /data. Recommended RAM: 1 GiB.

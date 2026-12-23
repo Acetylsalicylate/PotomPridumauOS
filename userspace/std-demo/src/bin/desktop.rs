@@ -24,88 +24,87 @@ const WINDOW_HEIGHT: u16 = HEIGHT * SCALE + TITLE + 2;
 const TERMINAL_WIDTH: u16 = terminal_window::WIDTH + 4;
 const TERMINAL_HEIGHT: u16 = terminal_window::HEIGHT + TITLE + 2;
 
+#[path = "desktop/icons.rs"]
+mod icons;
+use icons::{Icon, rounded};
+
 struct Shortcut {
     label: &'static str,
-    color: u32,
-    glyph: [u16; 12],
+    name: &'static str,
+    icon: Icon,
 }
-
 const SHORTCUTS: [Shortcut; 6] = [
     Shortcut {
         label: "TERMINAL",
-        color: 0x3c7974,
-        glyph: [
-            0, 0xffe, 0x802, 0xa02, 0x902, 0x882, 0x90e, 0xa02, 0x802, 0xffe, 0, 0,
-        ],
+        name: "Terminal",
+        icon: Icon::Terminal,
     },
     Shortcut {
         label: "COUNTER",
-        color: 0x496fb4,
-        glyph: [
-            0, 0x420, 0x420, 0x420, 0xffe, 0x420, 0x420, 0xffe, 0x420, 0x420, 0x420, 0,
-        ],
+        name: "Counter",
+        icon: Icon::Counter,
     },
     Shortcut {
         label: "CLOCK",
-        color: 0xa36b36,
-        glyph: [
-            0, 0x1f0, 0x208, 0x444, 0x442, 0x442, 0x47a, 0x402, 0x204, 0x108, 0x0f0, 0,
-        ],
+        name: "Clock",
+        icon: Icon::Clock,
     },
     Shortcut {
         label: "VIDEO",
-        color: 0x8b5e9b,
-        glyph: [
-            0, 0, 0x200, 0x300, 0x380, 0x3c0, 0x3e0, 0x3c0, 0x380, 0x300, 0x200, 0,
-        ],
+        name: "Video Player",
+        icon: Icon::Video,
     },
     Shortcut {
         label: "TASKS",
-        color: 0x28767a,
-        glyph: [
-            0, 0xfff, 0x801, 0x821, 0x851, 0x951, 0xaa9, 0xc07, 0x801, 0xfff, 0, 0,
-        ],
+        name: "Task Manager",
+        icon: Icon::Tasks,
     },
     Shortcut {
         label: "DOOM",
-        color: 0x9d4947,
-        glyph: [
-            0, 0x1f8, 0x3fc, 0x7fe, 0x672, 0x672, 0x7fe, 0x3fc, 0x1f8, 0x158, 0, 0,
-        ],
+        name: "Doom",
+        icon: Icon::Game,
     },
 ];
 
-fn shortcut(index: usize) -> Rect {
-    Rect::new(4, BAR + 16 + index as u16 * 92, 96, 82)
+fn shortcut(index: usize, height: u16) -> Rect {
+    let pitch = ((height - BAR - 40) / 6).min(92);
+    Rect::new(
+        8,
+        BAR + pitch.saturating_sub(82) + index as u16 * pitch,
+        156,
+        pitch.min(86),
+    )
 }
 
-fn paint_shortcuts(canvas: &mut Canvas<'_>, hover: Option<usize>, count: usize) {
+fn paint_shortcuts(canvas: &mut Canvas<'_>, hover: Option<usize>, count: usize, height: u16) {
     for (index, item) in SHORTCUTS[..count].iter().enumerate() {
-        let tile = shortcut(index);
+        let tile = shortcut(index, height);
+        if tile.intersection(canvas.area).is_none() {
+            continue;
+        }
         if hover == Some(index) {
-            canvas.fill(tile, 0x25415b);
+            rounded(canvas, tile, 9, 0x57728b);
+            rounded(
+                canvas,
+                Rect::new(tile.x + 1, tile.y + 1, tile.width - 2, tile.height - 2),
+                8,
+                0x29435f,
+            );
         }
-        let x = tile.x + 24;
-        let y = tile.y + 5;
-        canvas.fill(Rect::new(x + 2, y + 3, 48, 48), 0x101c2b);
-        canvas.fill(Rect::new(x, y, 48, 48), item.color);
-        for (row, bits) in item.glyph.iter().copied().enumerate() {
-            for column in 0..12 {
-                if bits & (0x800 >> column) != 0 {
-                    canvas.fill(
-                        Rect::new(x + 6 + column * 3, y + 6 + row as u16 * 3, 3, 3),
-                        0xf3f8fd,
-                    );
-                }
-            }
-        }
-        let text_width = item.label.len() as u16 * 12;
-        canvas.text(
-            tile.x + (tile.width - text_width) / 2,
-            tile.y + 62,
-            item.label,
-            2,
-            0xe5f3fa,
+        item.icon.paint(canvas, tile.x + 52, tile.y + 4);
+        let x = tile.x + (tile.width - item.name.len() as u16 * 12) / 2 + 1;
+        canvas.text(x, tile.y + 64, item.name, 2, 0x081424);
+        canvas.text(x, tile.y + 62, item.name, 2, 0xf1f6fc);
+    }
+}
+
+fn wallpaper(canvas: &mut Canvas<'_>, screen: Rect) {
+    for y in u32::from(canvas.area.y)..canvas.area.bottom() {
+        let level = (screen.height as u32 - y) * 64 / screen.height as u32;
+        let color = 0x0d1726 + (level / 5 << 16) + (level / 2 << 8) + level * 2 / 3;
+        canvas.fill(
+            Rect::new(canvas.area.x, y as u16, canvas.area.width, 1),
+            color,
         );
     }
 }
@@ -177,11 +176,22 @@ impl Window {
         }
     }
 
-    fn task(&self) -> Rect {
-        let slot = SHORTCUTS
+    fn slot(&self) -> usize {
+        SHORTCUTS
             .iter()
             .position(|item| item.label == self.title)
-            .unwrap();
+            .unwrap()
+    }
+    fn display_name(&self, available: u16) -> &'static str {
+        let name = SHORTCUTS[self.slot()].name;
+        if name.len() * 12 > usize::from(available) {
+            "Tasks"
+        } else {
+            name
+        }
+    }
+    fn task(&self) -> Rect {
+        let slot = self.slot();
         Rect::new(
             220 + (if slot == 4 { 3 } else { slot }) as u16 * 126,
             6,
@@ -264,9 +274,15 @@ impl Window {
         canvas.fill(self.bounds, 0xced7df);
         canvas.fill(
             Rect::new(x, y, width, TITLE),
-            if focused { 0x245668 } else { 0x35485b },
+            if focused { 0x304964 } else { 0x233246 },
         );
-        canvas.text(x + 12, y + 10, self.title, 2, 0xffffff);
+        canvas.text(
+            x + 12,
+            y + 10,
+            self.display_name(width.saturating_sub(104)),
+            2,
+            0xffffff,
+        );
         let close = self.button(0);
         canvas.fill(close, if focused { 0xa43f50 } else { 0x203449 });
         let max = self.button(1);
@@ -540,7 +556,7 @@ impl Desktop {
         {
             return None;
         }
-        (0..self.shortcut_count()).find(|&index| shortcut(index).contains(x, y))
+        (0..self.shortcut_count()).find(|&index| shortcut(index, self.screen.height).contains(x, y))
     }
 
     fn mouse(&mut self, dx: i32, dy: i32, buttons: u8, wheel: i32) -> io::Result<()> {
@@ -558,7 +574,7 @@ impl Desktop {
         let hovered = self.shortcut_at(x, y);
         if old_shortcut != hovered {
             for index in [old_shortcut, hovered].into_iter().flatten() {
-                self.invalidate(shortcut(index));
+                self.invalidate(shortcut(index, self.screen.height));
             }
         }
 
@@ -712,40 +728,42 @@ impl Desktop {
     }
 
     fn paint(&self, canvas: &mut Canvas<'_>) {
-        canvas.fill(Rect::new(0, 0, self.screen.width, BAR), 0x1f3348);
-        canvas.fill(Rect::new(0, BAR - 2, self.screen.width, 2), 0x438d99);
-        canvas.text(20, 14, "POTOMPRIDUMAUOS", 2, 0xffffff);
+        wallpaper(canvas, self.screen);
+        canvas.fill(Rect::new(0, 0, self.screen.width, BAR), 0x101a29);
+        canvas.fill(Rect::new(0, BAR - 1, self.screen.width, 1), 0x384b61);
+        canvas.text(20, 15, "PotomPridumauOS", 2, 0xffffff);
         paint_shortcuts(
             canvas,
             self.shortcut_at(self.cursor.x, self.cursor.y),
             self.shortcut_count(),
+            self.screen.height,
         );
         canvas.text(
             20,
             self.screen.height - 32,
             if self.status.is_empty() {
-                "F4 TASKS    TAB SWITCH    PGUP PGDN SCROLL    ESC EXIT"
+                "F4 Tasks    Tab Switch    PgUp/PgDn Scroll    Esc Exit"
             } else {
                 self.status
             },
             2,
-            0xadc4d4,
+            0x91a8bf,
         );
         for (index, window) in self.windows.iter().enumerate() {
             let focused = index + 1 == self.windows.len() && !window.minimized;
             let task = window.task();
-            canvas.fill(task, if focused { 0x276576 } else { 0x142333 });
+            rounded(canvas, task, 5, if focused { 0x304964 } else { 0x1b2b40 });
             canvas.text(
                 task.x + 12,
                 task.y + 8,
-                window.title,
+                window.display_name(task.width - 24),
                 2,
                 if window.minimized { 0x8da4b8 } else { 0xffffff },
             );
             if !window.minimized {
                 canvas.fill(
                     Rect::new(task.x, task.y + 28, task.width, 2),
-                    if focused { 0x65e3ce } else { 0x548297 },
+                    if focused { 0x60ebc3 } else { 0x548297 },
                 );
                 if canvas.area.intersection(window.damage()).is_some() {
                     window.paint(canvas, focused);

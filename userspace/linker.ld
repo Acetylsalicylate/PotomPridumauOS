@@ -22,6 +22,10 @@ SECTIONS
         KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*))) KEEP(*(.fini_array))
         __fini_array_end = .;
     } :data
+    /* The loader has no per-thread storage and rejects PT_TLS. */
+    .tdata : { *(.tdata .tdata.*) } :data
+    .tbss : { *(.tbss .tbss.*) } :data
+    ASSERT(SIZEOF(.tdata) == 0 && SIZEOF(.tbss) == 0, "TLS is unsupported by the PotomPridumauOS loader")
     .bss : { *(.bss .bss.* .lbss .lbss.*) *(COMMON) } :data
     .heap ALIGN(4K) (NOLOAD) :
     {

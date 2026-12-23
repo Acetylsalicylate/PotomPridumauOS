@@ -1,0 +1,31 @@
+#!/bin/bash
+# Host Clang driver for the PotomPridumauOS static userspace ABI.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+rt="$root/build/cxx"
+lib="$root/build/llvm/ziglang/lib"
+clang=${POTOM_CLANG:-clang-19}
+link=yes
+cxx=no
+for arg in "$@"; do
+    case "$arg" in
+        -E|-S|-c|-fsyntax-only|-M|-MM|--version|--help) link=no ;;
+        *.cpp|*.cc|*.cxx|*.C|c++|-xc++) cxx=yes ;;
+    esac
+done
+flags=(--target=x86_64-unknown-none-elf -D__potompridumau__ -D__potom__ -D__unix__
+       -nostdinc -isystem "$root/userspace/runtime"
+       -fno-pie -fno-stack-protector -mno-red-zone -mcmodel=large
+       -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti)
+if [[ $cxx == yes ]]; then
+    flags+=(-include __config_site -isystem "$root/userspace/libcxx/include"
+            -isystem "$lib/libcxx/include")
+fi
+flags+=(-isystem "$("$clang" -print-resource-dir)/include"
+        -isystem "$lib/libc/include/x86_64-linux-musl" -isystem "$lib/libc/include/generic-musl")
+if [[ $link == yes ]]; then
+    set -- "$@" -nostdlib -fuse-ld=lld -static -Wl,-T,"$root/userspace/linker.ld" \
+        -Wl,--defsym=__heap_size=1048576,--build-id=none,-z,max-page-size=0x1000,-z,noexecstack,--gc-sections \
+        "$rt/start.o" -Wl,--start-group "$rt"/{libc.o,bridge.o,libc++.a,libgui.a} -Wl,--end-group
+fi
+exec "$clang" "${flags[@]}" "$@"

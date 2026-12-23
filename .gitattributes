@@ -1,0 +1,6 @@
+# WSL runs these files directly from a Windows checkout as well.
+/Makefile text eol=lf
+/grub.cfg text eol=lf
+/tools/*.sh text eol=lf
+/tools/potom-clang* text eol=lf
+/tools/link-cxx text eol=lf

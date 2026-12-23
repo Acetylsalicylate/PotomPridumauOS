@@ -370,10 +370,32 @@ rate and channel count throughout the stream.
 
 `make run-fs` attaches a second FAT32 disk built from `packages/` with
 `mkfs.fat` and `mcopy` (mtools). Run `postman list`, `postman -i kilo`,
-`postman installed` or `postman -r kilo` in the guest. After building
-the ISO with the optional development tools, use `postman -i -c calc`
-or `postman -i -c hexdump` to compile in the guest. Run `make packages`
+`postman installed` or `postman -r kilo` in the guest. Use `postman -i -c calc`
+or `postman -i -c hexdump` to compile in the guest. Postman uses slimcc
+when available and falls back to the installed Clang package. Run `make packages`
 on the host to refresh the repository. Existing data disks keep their size.
+
+### Native Clang
+
+Run `make clang` on Linux or WSL, then `make WITH_CLANG=1 run-fs` for the
+serial shell or `make WITH_CLANG=1 run` for the desktop. The optional
+`build/packages-clang.img` contains Clang and LLD 19.1.7 with the C and C++
+SDK. Allow about 70 MiB on `/data` for installation plus space for builds.
+
+```sh
+postman -i clang
+cd /data
+write hello.cpp '#include <iostream>'
+append hello.cpp 'int main() { std::cout << 6 * 7 << std::endl; }'
+clang++ -std=c++23 hello.cpp -o hello
+./hello
+```
+
+Once installed, `clang`, `clang++`, `ld.lld`, `llvm-ar` and `llvm-ranlib`
+run with the package disk disconnected. The target is static, single-threaded x86-64 ELF. The SDK
+uses the project's libc and a subset of libc++ without exceptions or RTTI.
+Run `make test-clang` on the host to exercise the toolchain in QEMU with
+a disposable disk. [Build dependencies and examples](docs/ports.md#нативный-clang).
 
 ### Doom and Bad Apple in QEMU
 

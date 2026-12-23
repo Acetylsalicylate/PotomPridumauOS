@@ -1,6 +1,7 @@
 /* BFD's host probes assume Linux. Fall back to stream I/O, C locale and
    process-local descriptors on PotomPridumauOS. */
 #define _GNU_SOURCE
+#include "platform.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <locale.h>
@@ -23,7 +24,7 @@ char *setlocale(int category, const char *name)
     return "C";
 }
 
-void _exit(int code) { exit(code); }
+void _exit(int code) { potom_exit(code); }
 char *strsignal(int sig) { return "signal"; }
 __sighandler_t signal(int sig, __sighandler_t handler) { errno = ENOSYS; return SIG_ERR; }
 int lstat(const char *path, struct stat *info) { return stat(path, info); }
@@ -44,6 +45,7 @@ long sysconf(int key)
 {
     if (key == _SC_PAGESIZE) return 4096;
     if (key == _SC_OPEN_MAX) return 32;
+    if (key == _SC_NPROCESSORS_ONLN || key == _SC_NPROCESSORS_CONF) return 1;
     errno = EINVAL;
     return -1;
 }
@@ -56,17 +58,6 @@ int getrlimit(__rlimit_resource_t key, struct rlimit *limit)
 void *sbrk(intptr_t n) { errno = ENOSYS; return (void *)-1; }
 int ffs(int n) { return n ? __builtin_ctz((unsigned)n) + 1 : 0; }
 void *mempcpy(void *dst, const void *src, size_t n) { return (char *)memcpy(dst, src, n) + n; }
-size_t mbstowcs(wchar_t *dst, const char *src, size_t n)
-{
-    size_t i = 0;
-    while (!dst || i < n) {
-        if ((unsigned char)src[i] > 127) { errno = EILSEQ; return (size_t)-1; }
-        if (dst) dst[i] = src[i];
-        if (!src[i]) break;
-        ++i;
-    }
-    return i;
-}
 size_t strftime(char *s, size_t n, const char *fmt, const struct tm *t)
 {
     if (strcmp(fmt, "%Y-%m-%dT%H:%M:%S.000%z")) return 0;

@@ -922,14 +922,14 @@ fn disk_handle(
         if !directory {
             return Err(NOT_DIR);
         }
-        if let Some((name, attr)) = diskfs::list(volume, path, handle.position)? {
+        if let Some((name, attr, next)) = diskfs::list(volume, path, handle.position)? {
             let length = dir_record(
                 name.as_bytes(),
                 attr | (handle.attributes & abi::READ_ONLY),
                 b,
                 c,
             )?;
-            handle.position += 1;
+            handle.position = next;
             return Ok(length);
         }
         return Ok(0);

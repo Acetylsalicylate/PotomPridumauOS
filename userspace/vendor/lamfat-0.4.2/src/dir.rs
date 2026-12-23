@@ -686,6 +686,27 @@ impl<'a, IO: ReadWriteSeek, TP, OCC> DirIter<'a, IO, TP, OCC> {
 }
 
 impl<'a, IO: ReadWriteSeek, TP: TimeProvider, OCC> DirIter<'a, IO, TP, OCC> {
+    /// Resume at a directory-relative byte offset, updating it only on
+    /// success. Start with zero and reuse the returned cursor in this
+    /// directory. Deleted entries keep their slots in the FAT stream.
+    #[allow(clippy::type_complexity)]
+    pub fn next_at(
+        &mut self,
+        cursor: &mut u64,
+    ) -> Result<Option<DirEntry<'a, IO, TP, OCC>>, Error<IO::Error>> {
+        if *cursor % u64::from(DIR_ENTRY_SIZE) != 0 {
+            return Err(Error::InvalidInput);
+        }
+        if self.stream.seek(SeekFrom::Start(*cursor))? != *cursor {
+            return Ok(None);
+        }
+        let entry = self.read_dir_entry()?;
+        if let Some(ref item) = entry {
+            *cursor = item.offset_range.1;
+        }
+        Ok(entry)
+    }
+
     fn should_skip_entry(&self, raw_entry: &DirEntryData) -> bool {
         if raw_entry.is_deleted() {
             return true;

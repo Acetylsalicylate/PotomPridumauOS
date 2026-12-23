@@ -272,11 +272,21 @@ struct tm *localtime(const time_t *time)
     unsigned year = (day - day / 1460 + day / 36524 - day / 146096) / 365;
     unsigned ordinal = day - (365 * year + year / 4 - year / 100);
     unsigned month = (5 * ordinal + 2) / 153;
+    time_t calendar_year = year + era * 400 + (month >= 10);
+    if (calendar_year - 1900 < INT_MIN || calendar_year - 1900 > INT_MAX) {
+        errno = EOVERFLOW;
+        return NULL;
+    }
+    int leap = calendar_year % 4 == 0 &&
+               (calendar_year % 100 != 0 || calendar_year % 400 == 0);
     result = (struct tm){
-        .tm_year = year + era * 400 + (month >= 10) - 1900,
+        .tm_year = calendar_year - 1900,
         .tm_mon = month < 10 ? month + 2 : month - 10,
         .tm_mday = ordinal - (153 * month + 2) / 5 + 1,
         .tm_hour = seconds / 3600, .tm_min = seconds / 60 % 60, .tm_sec = seconds % 60,
+        .tm_wday = ((days + 4) % 7 + 7) % 7,
+        .tm_yday = month < 10 ? ordinal + 59 + leap : ordinal - 306,
+        .tm_zone = "UTC",
     };
     return &result;
 }
@@ -318,14 +328,23 @@ char *dirname(char *path)
     return path;
 }
 
-char *ctime_r(const time_t *value, char *out)
+char *asctime_r(const struct tm *t, char *out)
 {
     static const char months[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
     static const char days[] = "SunMonTueWedThuFriSat";
-    struct tm *t = localtime(value);
-    int day = ((*value / 86400 + 4) % 7 + 7) % 7;
-    snprintf(out, 26, "%.3s %.3s %2d %02d:%02d:%02d %04d\n", days + day * 3,
+    if ((unsigned)t->tm_mon > 11 || (unsigned)t->tm_wday > 6 ||
+        t->tm_year < -1900 || t->tm_year > 8099) {
+        errno = EOVERFLOW;
+        return NULL;
+    }
+    snprintf(out, 26, "%.3s %.3s %2d %02d:%02d:%02d %04d\n", days + t->tm_wday * 3,
              months + t->tm_mon * 3, t->tm_mday, t->tm_hour, t->tm_min,
              t->tm_sec, t->tm_year + 1900);
     return out;
+}
+
+char *ctime_r(const time_t *value, char *out)
+{
+    struct tm *t = localtime(value);
+    return t ? asctime_r(t, out) : NULL;
 }

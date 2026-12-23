@@ -63,6 +63,23 @@ def fetch(name, destination):
         checkout.rename(destination)
 
 
+def build_math(work):
+    """The same no_std libm and decimal routines serve the C and Clang SDKs."""
+    work.mkdir(parents=True, exist_ok=True)
+    sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+    libm = sysroot / "lib/rustlib/src/rust/library/compiler-builtins/libm/src/lib.rs"
+    archive = work / "libmath.a"
+    rlib = work / "liblibm.rlib"
+    rust_float = [arg.replace("x86_64-unknown-none", "x86_64-unknown-linux-gnu") for arg in RUST]
+    # Keep panic locations in the static runtime independent of the checkout
+    # and the host user's rustup directory.
+    rust_float.extend([f"--remap-path-prefix={REPO}=.", f"--remap-path-prefix={sysroot}=rust"])
+    run(*rust_float, "--crate-name", "libm", "--crate-type=rlib", libm, "-o", rlib)
+    run(*rust_float, "--crate-type=staticlib", "--extern", f"libm={rlib}",
+        PORT / "math.rs", "-o", archive)
+    return archive
+
+
 def build(name, source, output):
     output = output.resolve()
     work = output.parent.parent / "devtools" / name
@@ -88,15 +105,7 @@ def build(name, source, output):
     ]
 
     if name in {"lua", "slimcc", "as"}:
-        sysroot = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
-        libm = sysroot / "lib/rustlib/src/rust/library/compiler-builtins/libm/src/lib.rs"
-        math = work / "libmath.a"
-        rlib = work / "liblibm.rlib"
-        rust_float = [arg.replace("x86_64-unknown-none", "x86_64-unknown-linux-gnu") for arg in RUST]
-        run(*rust_float, "--crate-name", "libm",
-            "--crate-type=rlib", libm, "-o", rlib)
-        run(*rust_float, "--crate-type=staticlib",
-            "--extern", f"libm={rlib}", PORT / "math.rs", "-o", math)
+        math = build_math(work)
 
     if name == "lua":
         sources = sorted(path for path in source.glob("*.c") if path.stem not in {
@@ -156,6 +165,7 @@ def build(name, source, output):
                            .replace("!defined (__GNU_LIBRARY__)", "1"))
             objects.append(compile_c(src, "-I", source / "include", "-DHAVE_STRING_H=1"))
         objects.append(compile_c(PORT / "gas-compat.c"))
+        objects.append(compile_c(LIBC / "sdk/wide.c"))
         run("ld", *link, "--defsym=__isoc23_sscanf=__isoc99_sscanf", *objects, *common, gas / "opcodes/.libs/libopcodes.a",
             gas / "bfd/.libs/libbfd.a", gas / "libiberty/libiberty.a", gas / "zlib/libz.a", math)
         lib = output.parent.parent / "sdk/lib"
@@ -167,7 +177,9 @@ def build(name, source, output):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--fetch":
+    if sys.argv[1] == "--math":
+        build_math(Path(sys.argv[2]))
+    elif sys.argv[1] == "--fetch":
         fetch(sys.argv[2], Path(sys.argv[3]))
     else:
         build(sys.argv[1], Path(sys.argv[2]).resolve(), Path(sys.argv[3]))

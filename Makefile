@@ -45,7 +45,8 @@ ifneq ($(wildcard $(BAD_APPLE)),)
 VIDEO := $(BUILD_DIR)/bad-apple.pav
 endif
 AUDIO_BACKEND ?= pa
-PACKAGES_IMG := $(BUILD_DIR)/packages.img
+CLANG_IMG := $(BUILD_DIR)/packages-clang.img
+PACKAGES_IMG := $(if $(filter 1,$(WITH_CLANG)),$(CLANG_IMG),$(BUILD_DIR)/packages.img)
 PACKAGES_DRIVE := -drive "file=$(PACKAGES_IMG),format=raw,if=ide,index=1"
 DATA_IMG  ?= potom-data.img
 USB_DISK  ?=
@@ -109,7 +110,7 @@ $(BUILD_DIR)/bin/micropython: $(DEVTOOLS_SRC)/micropython/.git/HEAD $(DEVTOOLS_D
 $(DEVTOOLS_SRC)/binutils-2.44/configure:
 	python3 tools/build-devtools.py --fetch binutils "$(DEVTOOLS_SRC)/binutils-2.44"
 
-$(BUILD_DIR)/bin/as $(BUILD_DIR)/sdk/lib/as.COPYING &: $(DEVTOOLS_SRC)/binutils-2.44/configure $(DEVTOOLS_DEPS)
+$(BUILD_DIR)/bin/as $(BUILD_DIR)/sdk/lib/as.COPYING &: $(DEVTOOLS_SRC)/binutils-2.44/configure $(DEVTOOLS_DEPS) userspace/libc/sdk/wide.c
 	CC="$(CC)" python3 tools/build-devtools.py as "$(DEVTOOLS_SRC)/binutils-2.44" "$(BUILD_DIR)/bin/as"
 
 $(BUILD_DIR)/bin/slimcc $(SLIMCC_SDK) &: $(DEVTOOLS_SRC)/slimcc/.git/HEAD $(DEVTOOLS_DEPS) $(wildcard $(DEVTOOLS_SRC)/slimcc/*.[ch])
@@ -130,22 +131,36 @@ $(CXX_APPS): $(BUILD_DIR)/cxx/ready tools/link-cxx userspace/linker.ld
 	tools/potom-clang++ $(filter %.cpp,$^) -o $(BUILD_DIR)/cxx/$(@F).o
 	tools/link-cxx $@ $(BUILD_DIR)/cxx/$(@F).o
 
-# Keep the large LLVM source download out of ordinary OS builds.
-.PHONY: clang-probe test-clang
-clang-probe: $(BUILD_DIR)/bin/clang-probe
-$(BUILD_DIR)/bin/clang-probe: tools/build-clang.sh tools/link-cxx userspace/linker.ld $(BUILD_DIR)/cxx/ready \
-        $(wildcard userspace/clang/*.cpp userspace/clang/include/llvm/Config/*.h)
+# LLVM and the native SDK only belong to the optional package disk.
+.PHONY: clang test-clang test-clang-cross
+test-clang-cross: $(BUILD_DIR)/cxx/ready
+	bash tools/test-clang-cross.sh
+
+clang: $(CLANG_IMG)
+CLANG_NATIVE := $(BUILD_DIR)/llvm-native/ready
+CLANG_SDK := $(addprefix $(BUILD_DIR)/clang-sdk/share/,start.o libc.a libc++.a libm.a libbuiltins.a \
+             linker.ld headers.pfs $(addsuffix -license.txt,llvm clang lld compiler-rt headers libcxx libm rust-builtins))
+
+$(CLANG_NATIVE): tools/build-clang.sh tools/configure-llvm.sh tools/llvm-overlay.py \
+        userspace/clang/native/include/__config_site | $(BUILD_DIR)/cxx/ready
 	bash tools/build-clang.sh
+	touch $@
 
-ifneq ($(filter test-clang,$(MAKECMDGOALS)),)
-WITH_CLANG := 1
-endif
-ifeq ($(WITH_CLANG),1)
-DEVTOOLS_ELFS += $(BUILD_DIR)/bin/clang-probe
-endif
+$(CLANG_SDK) &: $(CLANG_NATIVE) $(BUILD_DIR)/cxx/ready tools/build-clang-sdk.py tools/build-devtools.py \
+        tools/pack-rootfs.py userspace/linker.ld $(wildcard userspace/libc/sdk/*.c) \
+        userspace/devtools/compat.c userspace/devtools/gas-compat.c userspace/devtools/math.rs userspace/devtools/jump.S
+	CC="$(CC)" python3 tools/build-clang-sdk.py
 
-test-clang: $(FS_ISO)
-	python3 tools/test-toolchain.py $< --clang
+$(BUILD_DIR)/bin/clang: $(CLANG_NATIVE) $(CLANG_SDK) tools/link-clang.py userspace/clang/native/main.cpp
+	python3 tools/link-clang.py
+
+$(BUILD_DIR)/clang-port/launcher: userspace/clang/native/launcher.c tools/build-c-apps.py \
+        userspace/linker.ld userspace/runtime/bridge.rs userspace/runtime/platform.h \
+        $(wildcard userspace/src/*_abi.rs userspace/libc/*.[ch]) | $(BUILD_DIR)
+	CC="$(CC)" python3 tools/build-c-apps.py $@ $<
+
+test-clang: $(FS_ISO) $(CLANG_IMG) $(ISO)
+	python3 tools/test-toolchain.py $< --clang $(CLANG_IMG) $(ISO)
 
 $(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(CXX_APPS) $(BUILD_DIR)/bin/head $(DEVTOOLS_ELFS) $(SDK_FILES) $(VIDEO) force-rootfs | $(BUILD_DIR)
 	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(CXX_APPS) $(BUILD_DIR)/bin/head $(DEVTOOLS_ELFS) $(SDK_ARGS) \
@@ -213,9 +228,10 @@ ifneq ($(filter packages,$(MAKECMDGOALS)),)
 $(PACKAGES_IMG): force-packages
 endif
 
-$(PACKAGES_IMG): tools/build-packages.py $(BUILD_DIR)/bin/kilo $(DOOM_ELF) $(DOOM_ASSETS) \
-                  $(wildcard packages/* packages/*/* packages/*/share/*) | $(BUILD_DIR)
-	CC="$(CC)" python3 tools/build-packages.py packages "$@" "$(if $(DOOM_ELF),$(DOOM_SRC))"
+$(CLANG_IMG): $(BUILD_DIR)/bin/clang $(BUILD_DIR)/clang-port/launcher $(CLANG_SDK)
+$(BUILD_DIR)/packages.img $(CLANG_IMG): tools/build-packages.py $(BUILD_DIR)/bin/kilo $(DOOM_ELF) $(DOOM_ASSETS) \
+                  $(wildcard packages/* packages/*/* packages/*/share/* packages/*/bin/*) | $(BUILD_DIR)
+	CC="$(CC)" python3 tools/build-packages.py packages "$@" "$(if $(DOOM_ELF),$(DOOM_SRC))" $(if $(filter $(CLANG_IMG),$@),--clang)
 
 run: $(ISO) $(DATA_IMG) $(PACKAGES_IMG)
 	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cdrom $(ISO) -boot order=d -serial stdio -monitor none \
