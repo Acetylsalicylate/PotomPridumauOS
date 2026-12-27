@@ -1,4 +1,6 @@
 //! Permanent supervisor mappings shared by every CR3.
+//! Прямое отображение RAM в верхней половине адресного пространства (HHDM).
+//! Для выделенного фрейма виртуальный адрес равен DIRECT + физический адрес.
 use super::*;
 use crate::multiboot2::MemoryMapEntry;
 use core::arch::x86_64::__cpuid;
@@ -10,6 +12,8 @@ pub(super) fn dynamic_slot(index: usize) -> bool {
     SLOTS.contains(&index)
 }
 
+/// Бит NXE в EFER настраивается отдельно на каждом логическом процессоре.
+/// До его включения процессор считает бит NX в записи страницы зарезервированным.
 pub(crate) fn enable_nx() -> bool {
     if __cpuid(0x80000000).eax < 0x80000001 || __cpuid(0x80000001).edx & (1 << 20) == 0 {
         return false;
@@ -20,6 +24,8 @@ pub(crate) fn enable_nx() -> bool {
     true
 }
 
+/// Вызывающий код должен передать адрес доступной RAM. Прибавление
+/// смещения само по себе не создаёт отображение для пропусков в карте памяти.
 pub(crate) fn ram_address(frame: u64) -> u64 {
     debug_assert!(frame < mem::MAX_MANAGED_PHYSICAL_ADDRESS);
     DIRECT + frame
@@ -53,6 +59,8 @@ pub(super) fn install(
         for d in 0..ENTRY_COUNT {
             let base = (g << 30) + ((d as u64) << 21);
             let mut available = [false; ENTRY_COUNT];
+            // Сначала включаем целые страницы RAM. Затем исключаем каждую страницу,
+            // которую хотя бы частично перекрывает зарезервированный диапазон прошивки.
             for usable in [true, false] {
                 for e in entries.clone().filter(|e| (e.typ == 1) == usable) {
                     let start = e.base_addr.max(base);
@@ -68,6 +76,8 @@ pub(super) fn install(
                     }
                 }
             }
+            // Сплошной участок покрываем одной записью на 2 МиБ. На границах
+            // диапазонов нужна отдельная таблица, чтобы оставить пропуски недоступными.
             if available.iter().all(|&v| v) {
                 write_entry(pd, d, base | flags | HUGE_PAGE)?;
             } else if available.contains(&true) {

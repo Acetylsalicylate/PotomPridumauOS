@@ -221,6 +221,8 @@ fn lapic_write(offset: usize, value: u32) {
 // VmLock serializes requests. Zero is never a dynamic kernel address.
 static INVALIDATE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
+// Этот путь вызывается и из обработчика IPI, и при ожидании VmLock.
+// Здесь нельзя захватывать VmLock или выделять память.
 pub(crate) fn poll_tlb() {
     if online_count() < 2 {
         return;
@@ -231,6 +233,8 @@ pub(crate) fn poll_tlb() {
             unsafe {
                 asm!("invlpg [{}]",in(reg) page,options(nostack,preserves_flags));
             }
+            // Ноль служит подтверждением. Публикуем его только после INVLPG,
+            // поскольку отправитель сразу после подтверждения может освободить фрейм.
             INVALIDATE[cpu].store(0, Ordering::Release);
         }
     }
@@ -242,6 +246,8 @@ pub extern "C" fn tlb_handler_inner() {
     eoi_local();
 }
 
+/// Вызывается под VmLock. Пока все CPU не подтвердят сброс, следующий
+/// запрос не может перезаписать адрес в ячейке текущего запроса.
 pub(crate) fn shootdown(page: u64) {
     if online_count() < 2 {
         return;
@@ -572,6 +578,8 @@ fn physical_slice(address: u64, size: usize) -> Option<&'static [u8]> {
     let start = if end <= 1 << 30 {
         address
     } else {
+        // Несколько таблиц прошивки могут занимать одну страницу. Повторно
+        // используем отображение, только если физический адрес совпадает.
         const ACPI_BASE: u64 = 0xffff_8001_0000_0000;
         let page_size = vm::PAGE_SIZE as u64;
         for page in (address & !(page_size - 1)..end).step_by(vm::PAGE_SIZE) {

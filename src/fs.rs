@@ -13,6 +13,7 @@ const INVALID: i64 = -22;
 const TOO_MANY_FILES: i64 = -24;
 const NAME_TOO_LONG: i64 = -36;
 const RANGE: i64 = -34;
+// Дескрипторы 0, 1 и 2 зарезервированы для стандартных потоков.
 const FIRST_FD: u64 = 3;
 const ARCHIVE_HEADER: usize = 4;
 const ENTRY_HEADER: usize = 12;
@@ -465,6 +466,8 @@ pub(crate) fn with_input<T>(
     f(unsafe { slice::from_raw_parts(address as *const u8, length as usize) })
 }
 
+/// Ядро пишет в пользовательский буфер, поэтому проверяем право записи
+/// на каждой затронутой странице до создания изменяемого среза.
 pub(crate) fn with_output<T>(
     address: u64,
     length: u64,

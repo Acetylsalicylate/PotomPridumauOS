@@ -15,6 +15,8 @@ const FRAME_COUNT: usize = (MAX_MANAGED_PHYSICAL_ADDRESS as usize) / FRAME_SIZE;
 const MAX_BUDDY_ORDER: u8 = FRAME_COUNT.trailing_zeros() as u8;
 const LEVELS: usize = MAX_BUDDY_ORDER as usize + 1;
 const INTERRUPT_FLAG: usize = 1 << 9;
+// Для порядка k один бит описывает свободный блок из 2^k фреймов.
+// OFFSETS хранит начало каждого уровня в общем массиве 64-битных слов.
 const OFFSETS: [usize; LEVELS + 1] = {
     let mut offsets = [0; LEVELS + 1];
     let mut level = 0;
@@ -31,6 +33,8 @@ struct BuddyAllocator {
     bitmap: [u64; OFFSETS[LEVELS]],
     groups: [[u64; GROUPS]; LEVELS],
     roots: [[u64; GROUPS.div_ceil(64)]; LEVELS],
+    // Только первый фрейм выделенного блока хранит порядок плюс единицу.
+    // Ноль означает, что с этого адреса нельзя освобождать блок.
     allocated_order: [u8; FRAME_COUNT],
 }
 
@@ -189,6 +193,8 @@ fn allocate_below(order: u8, limit: u64) -> Result<FrameBlock, FrameAllocatorErr
         }
         state.update(found_order, block_index, false);
         let mut split_order = found_order;
+        // Оставляем левую половину для запроса, правую возвращаем в список
+        // свободных блоков меньшего порядка. Так сохраняется нижний адрес блока.
         while split_order > order {
             split_order -= 1;
             block_index *= 2;
@@ -306,6 +312,8 @@ pub fn free_block(block: FrameBlock) -> Result<(), FrameAllocatorError> {
     let mut order = block.order;
     let mut block_index = frame >> order;
     while order < MAX_BUDDY_ORDER {
+        // У двух половин одного родителя различается только младший бит индекса.
+        // Соседний по адресу блок из другой пары объединять с текущим нельзя.
         let buddy_index = block_index ^ 1;
         if !state.is_free_block(order, buddy_index) {
             break;
@@ -374,6 +382,8 @@ impl BuddyAllocator {
         }
     }
 
+    // Сводные битовые карты позволяют пропускать целые группы пустых слов.
+    // На каждом уровне выбираем младший установленный бит для поиска снизу вверх.
     fn first_free(&self, order: u8) -> Option<usize> {
         let level = order as usize;
         for (i, &root) in self.roots[level].iter().enumerate() {

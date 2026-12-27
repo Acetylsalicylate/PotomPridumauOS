@@ -149,6 +149,8 @@ struct SharedRegion {
     _pages: vm::SharedPages,
 }
 
+// Адрес буфера определяется слотом сеанса. После освобождения слота
+// новый процесс может получить тот же адрес с другими физическими страницами.
 fn shared_address(slot: usize) -> u64 {
     vm::SHARED_BASE + slot as u64 * vm::SHARED_STRIDE as u64
 }
@@ -417,11 +419,15 @@ pub(crate) fn terminate(pid: u64) -> i64 {
     })
 }
 
+// Здесь ещё активен CR3 завершающейся задачи. Освобождение её таблиц
+// отложено до возврата в планировщик через user_leave.
 pub(crate) fn exit(status: i64) -> ! {
     with_session(|session| session.current().state = State::Exited(status));
     unsafe { user_leave(0) }
 }
 
+// Стек обработчика будет использовать следующая задача. Сохраняем копии
+// регистров и состояния FPU, чтобы при возобновлении не читать этот стек.
 fn suspend(frame: &UserFrame, fpu: &FxState, state: State) -> ! {
     with_session(|session| {
         let task = session.current();
@@ -463,6 +469,8 @@ pub(crate) fn wait(frame: &mut UserFrame, fpu: &FxState) -> i64 {
             return -10;
         }
         if let State::Exited(status) = task.state {
+            // После выхода клиента буфер ещё доступен композитору. Сначала снимаем
+            // это отображение, затем разрешаем SharedPages вернуть фреймы аллокатору.
             if let Some(region) = &session.shared[slot] {
                 if session.tasks[0]
                     .as_ref()
@@ -593,6 +601,8 @@ pub(crate) fn shared_create(bytes: u64) -> i64 {
         if writer.map_shared(address, &pages, true).is_err() {
             return -12;
         }
+        // При отказе на втором шаге снимаем первое отображение до того,
+        // как локальная переменная pages выйдет из области видимости.
         if reader.map_shared(address, &pages, false).is_err() {
             writer
                 .unmap_shared(address, &pages)

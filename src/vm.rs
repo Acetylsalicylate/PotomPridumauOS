@@ -1,3 +1,8 @@
+//! Управление четырёхуровневыми таблицами страниц x86-64.
+//! У каждого процесса своя PML4. Ветки ядра общие, а пользовательское
+//! окно размером 1 ГиБ принадлежит конкретному процессу.
+//! Изменения общих таблиц сериализует VmLock. Пользовательские таблицы
+//! меняются на загрузочном процессоре (BSP) при отключённых прерываниях.
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::hint::spin_loop;
@@ -22,6 +27,8 @@ const CACHE_DISABLE: u64 = 1 << 4;
 const NO_EXECUTE: u64 = 1 << 63;
 const HUGE_PAGE: u64 = 1 << 7;
 const GLOBAL: u64 = 1 << 8;
+// Бит 9 доступен программному обеспечению. По нему деструктор отличает
+// страницы SharedPages от тех, которые нужно освобождать вместе с процессом.
 const SHARED_USER_FRAME: u64 = 1 << 9;
 const DIRECT: u64 = 0xffff_8800_0000_0000;
 static KERNEL_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -97,6 +104,8 @@ pub fn initialize(
 
     let root = read_cr3() & PAGE_TABLE_ADDRESS_MASK;
     ensure_directly_mapped_table(root)?;
+    // При включённом LA57 регистр CR3 указывает на таблицу пятого уровня.
+    // Обход по четырём индексам в таком режиме выбрал бы чужие записи.
     if cr4 & (1 << 12) != 0 {
         return Err(VirtualMemoryError::InvalidPageTable);
     }
@@ -220,6 +229,8 @@ fn kernel_child(entry: u64) -> Result<u64, VirtualMemoryError> {
     Ok(entry & PAGE_TABLE_ADDRESS_MASK)
 }
 
+// Системный вызов может выполняться с CR3 процесса. Изменения общих
+// отображений всегда начинаем с постоянного корня ядра.
 fn kernel_branch(address: u64) -> Result<(u64, [usize; 4]), VirtualMemoryError> {
     let indexes = page_table_indexes(address);
     if !direct::dynamic_slot(indexes[0]) {
@@ -229,6 +240,8 @@ fn kernel_branch(address: u64) -> Result<(u64, [usize; 4]), VirtualMemoryError> 
     Ok((kernel_child(read_entry(root, indexes[0])?)?, indexes))
 }
 
+/// Снимает отображение одной страницы ядра. Фрейм данных остаётся
+/// у вызывающего кода, который решает, можно ли его освободить.
 pub fn unmap_page(virtual_address: u64) -> Result<u64, VirtualMemoryError> {
     let _lock = VmLock::acquire();
     ensure_initialized()?;
@@ -254,6 +267,8 @@ pub fn unmap_page(virtual_address: u64) -> Result<u64, VirtualMemoryError> {
         write_entry(pdpt, p, 0)?;
     }
     invalidate_page(virtual_address);
+    // Сначала отсоединяем пустые таблицы, затем ждём сброса трансляций
+    // на остальных CPU. Только после подтверждения можно переиспользовать память.
     crate::smp::shootdown(virtual_address);
     if drop_table {
         mem::free_frame(table).expect("kernel leaf table");
@@ -309,6 +324,8 @@ fn translate_locked(virtual_address: u64) -> Result<u64, VirtualMemoryError> {
     Ok((page_entry & PAGE_TABLE_ADDRESS_MASK) | (virtual_address & PAGE_MASK))
 }
 
+// К записям таблиц обращаемся по физическому адресу как по указателю.
+// Поэтому сами таблицы должны помещаться в начальное тождественное отображение.
 fn allocate_table_frame() -> Result<u64, VirtualMemoryError> {
     let address = mem::allocate_frame_below(IDENTITY_MAP_LIMIT)
         .map_err(VirtualMemoryError::PhysicalMemory)?;
@@ -350,6 +367,8 @@ fn ensure_directly_mapped_table(address: u64) -> Result<(), VirtualMemoryError> 
     Ok(())
 }
 
+// Индексы идут от корня к листу: PML4 → PDPT → PD → PT.
+// Младшие 12 бит задают смещение внутри страницы размером 4 КиБ.
 fn page_table_indexes(address: u64) -> [usize; 4] {
     [
         ((address >> 39) & 0x1FF) as usize,
@@ -407,6 +426,8 @@ impl VmLock {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            // Прерывания выключены, поэтому ожидающий CPU сам проверяет запрос.
+            // Иначе владелец VmLock мог бы ждать подтверждения от этого же CPU.
             crate::smp::poll_tlb();
             spin_loop();
         }
@@ -435,6 +456,8 @@ pub(crate) const STACK_START: u64 = USER_END - (8 << 20);
 pub(crate) const SHARED_BASE: u64 = STACK_START - 4 * 1024 * 1024;
 pub(crate) const SHARED_STRIDE: usize = 256 * 1024;
 
+/// Владеет физическими фреймами буфера. Все отображения буфера
+/// нужно снять до уничтожения этого объекта.
 pub(crate) struct SharedPages {
     frames: Vec<u64>,
 }
@@ -573,6 +596,8 @@ impl UserSpace {
         Ok((table, index))
     }
 
+    // Две страницы перед стеком отведены под аргументы и защитный разрыв.
+    // Даже последний слот общего буфера не должен заходить в эту область.
     fn shared_range(address: u64, count: usize) -> Result<(), VirtualMemoryError> {
         if !(SHARED_BASE..STACK_START - 2 * PAGE_SIZE as u64).contains(&address)
             || (address - SHARED_BASE) % SHARED_STRIDE as u64 != 0
@@ -631,6 +656,8 @@ impl UserSpace {
         }
         let table = entry & PAGE_TABLE_ADDRESS_MASK;
         let required = PRESENT | USER | SHARED_USER_FRAME;
+        // Проверяем весь диапазон до первой записи. При повторном использовании
+        // слота одного признака SHARED_USER_FRAME недостаточно для проверки владельца.
         for (i, &frame) in frames.iter().enumerate() {
             if read_entry(table, t + i)? & (PAGE_TABLE_ADDRESS_MASK | required) != frame | required
             {
@@ -722,6 +749,8 @@ pub(crate) fn user_buffer(address: u64, length: u64, write: bool) -> bool {
             let Ok(entry) = read_entry(table, index) else {
                 return false;
             };
+            // Проверка буфера может стать первым обращением к странице. Разрешаем
+            // её здесь, пока известен тип доступа будущей операции ядра.
             if entry & PRESENT == 0 && resolve_user_page(page, write) {
                 break;
             }

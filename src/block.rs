@@ -23,6 +23,8 @@ pub(crate) enum Disk {
 }
 
 impl Disk {
+    // Размер логического сектора зависит от носителя. Смещения в read и write
+    // задаются в байтах, даже когда USB-накопитель использует крупные сектора.
     pub(crate) fn sector_size(&self) -> usize {
         match self {
             Self::Ide(_) => ata::SECTOR,
@@ -51,6 +53,8 @@ impl Disk {
         }
     }
 
+    /// Передаёт накопителю изменения из буфера драйвера. Для сброса
+    /// внутреннего кеша самого устройства вызывающий код использует sync.
     pub(crate) fn commit(&mut self) -> Result<(), Error> {
         match self {
             Self::Ide(disk) => Ok(disk.commit()?),

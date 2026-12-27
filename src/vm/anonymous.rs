@@ -7,6 +7,8 @@ use core::sync::atomic::AtomicPtr;
 static DIRECT: AtomicPtr<UserSpace> = AtomicPtr::new(core::ptr::null_mut());
 
 pub(crate) fn run_direct<T>(space: &UserSpace, run: impl FnOnce() -> T) -> T {
+    // Вложенный RUN временно меняет активное пространство. После выхода
+    // дочерней программы обработчик ошибок страниц снова обслуживает родителя.
     let previous = DIRECT.swap(core::ptr::from_ref(space).cast_mut(), Ordering::Relaxed);
     let result = run();
     DIRECT.store(previous, Ordering::Relaxed);
@@ -24,6 +26,8 @@ pub(crate) fn with_active_space<T>(f: impl FnOnce(&UserSpace) -> T) -> T {
 }
 
 #[derive(Clone, Copy)]
+// Полуоткрытые интервалы [start, end) отсортированы и не пересекаются.
+// Они описывают права доступа даже до выделения первого фрейма.
 pub(super) struct Region {
     start: u64,
     end: u64,
@@ -71,6 +75,8 @@ impl UserSpace {
         }
         let end = start + size;
         let index = ranges.partition_point(|r| r.end <= start);
+        // Заполнение промежутка может соединить сразу два региона. Проверяем
+        // это до применения лимита, поскольку объединение освобождает запись.
         let left = index > 0 && ranges[index - 1].end == start && ranges[index - 1].prot == prot;
         let right = ranges
             .get(index)
@@ -104,6 +110,8 @@ impl UserSpace {
         }
         let end = start + size;
         let mut ranges = self.regions.borrow_mut();
+        // Из пересекающихся регионов только крайние могут сохраниться частично.
+        // Если разрезаем один регион надвое, заранее резервируем место под вторую часть.
         let first = ranges.partition_point(|r| r.end <= start);
         let last = ranges.partition_point(|r| r.start < end);
         if first == last {
@@ -164,6 +172,7 @@ pub(crate) fn resolve_user_page(address: u64, write: bool) -> bool {
         return false;
     }
     with_active_space(|space| {
+        // При несовпадении CR3 новая страница попала бы в другое адресное пространство.
         if space.root() != read_cr3() & PAGE_TABLE_ADDRESS_MASK {
             return false;
         }

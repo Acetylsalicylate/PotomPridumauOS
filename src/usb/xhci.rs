@@ -245,6 +245,8 @@ impl Drop for Msix {
     }
 }
 
+// Контроллеру передаём физический адрес блока. Драйвер обращается
+// к тем же байтам через виртуальный адрес прямого отображения RAM.
 struct Dma {
     block: Option<FrameBlock>,
     address: u64,
@@ -352,6 +354,8 @@ impl Producer {
             addresses[number] = dma.physical() + offset as u64;
             Self::write(dma, offset, trb, self.cycle ^ (number == 0));
             self.index += 1;
+            // Последняя позиция занята Link TRB. При переходе к началу кольца
+            // меняем бит цикла, чтобы отличать новые дескрипторы от уже обработанных.
             if self.index == count - 1 {
                 let link = Trb::new(6, dma.physical() + base as u64, 0, 1 << 1);
                 Self::write(dma, base + self.index * 16, link, self.cycle);
@@ -762,6 +766,8 @@ impl Controller {
         }
         let offset = self.event_index * 16;
         let control = self.events.read32(offset + 12);
+        // Контроллер публикует событие сменой бита цикла. Остальные поля
+        // читаем только после проверки этого бита и барьера Acquire.
         if control & 1 != u32::from(self.event_cycle) {
             return Ok(None);
         }

@@ -153,6 +153,8 @@ fn run(image: Image) -> i64 {
     status
 }
 
+// Сразу нужна лишь верхняя страница стека. Остальные страницы в пределах
+// зарезервированного диапазона появятся при первом обращении.
 fn map_stack(space: &UserSpace) -> Result<(), VirtualMemoryError> {
     space.map(USER_END - PAGE, &[], true, false)
 }
@@ -530,6 +532,8 @@ fn load_elf(
         }
         for address in (start..end).step_by(PAGE_SIZE) {
             let relative = (address - start) as usize;
+            // Сегмент в памяти может быть длиннее данных в ELF. Передаём только
+            // байты из файла, а нулевой хвост страницы и секцию BSS обеспечивает UserSpace::map.
             let len = file_size.saturating_sub(relative).min(PAGE_SIZE);
             let page_contents = &mut page[..len];
             if len != 0 {
@@ -537,6 +541,8 @@ fn load_elf(
             }
             space.map(address, page_contents, writable, executable)?;
         }
+        // Точка входа должна указывать на загруженные из файла инструкции.
+        // Попадания в нулевой хвост исполняемого сегмента недостаточно.
         valid_entry |= executable && (start..start + file_size as u64).contains(&entry);
     }
     if !valid_entry {

@@ -169,6 +169,8 @@ fn allocate_from_free_list(
             continue;
         }
 
+        // Обрезки меньше FreeNode нельзя вернуть в список. Включаем их в размер
+        // выделенного блока, чтобы dealloc позднее восстановил весь диапазон.
         let prefix_size = header_start - region_start;
         let suffix_size = region_end - allocation_end;
         let allocation_start = if prefix_size < MIN_FREE_REGION_SIZE {
@@ -206,6 +208,8 @@ fn allocate_from_free_list(
     None
 }
 
+// Расширение кучи само вызывает менеджер страниц. На этом пути нельзя
+// выделять память через глобальную кучу, поскольку её блокировка уже захвачена.
 fn expand_heap(state: &mut HeapState) -> Result<(), HeapError> {
     if state.heap_end >= HEAP_END {
         return Err(HeapError::AddressSpaceExhausted);
@@ -227,6 +231,8 @@ fn expand_heap(state: &mut HeapState) -> Result<(), HeapError> {
     Ok(())
 }
 
+// Список упорядочен по адресу. После вставки достаточно проверить двух
+// соседей: новый участок может соединить их в один непрерывный блок.
 fn insert_free_region(state: &mut HeapState, start: usize, size: usize) {
     let mut previous = ptr::null_mut::<FreeNode>();
     let mut next = state.free_head;

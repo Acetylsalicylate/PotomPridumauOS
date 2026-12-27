@@ -264,11 +264,15 @@ pub(crate) fn timer_switch(cpu: usize, saved_stack: usize, fpu_saved: *const u8)
     }
     running.state = RUNNABLE;
     running.quantum_left = running.quantum_left.saturating_sub(1);
+    // Задача израсходовала весь квант. Переводим её на уровень с более
+    // низким приоритетом, пока не достигнем последней очереди.
     if running.quantum_left == 0 {
         running.level = (running.level as usize + 1).min(LEVELS - 1) as u8;
         running.quantum_left = QUANTA[running.level as usize];
     }
 
+    // Периодически повышаем приоритет готовых задач, чтобы поток новых
+    // задач не вытеснял их из расписания бесконечно.
     if state.ticks % AGING_TICKS == 0 {
         for task in &mut state.tasks {
             if task.state == RUNNABLE && task.level > 0 {
@@ -294,6 +298,8 @@ pub(crate) fn timer_switch(cpu: usize, saved_stack: usize, fpu_saved: *const u8)
         if overloaded && task.affinity != 1 << cpu {
             continue;
         }
+        // Кортежи сравниваются слева направо. При равном приоритете предпочитаем
+        // задачу, которая уже выполнялась на этом CPU, затем меньший остаток кванта.
         let score = (
             task.level,
             u8::from(task.last_cpu != cpu),

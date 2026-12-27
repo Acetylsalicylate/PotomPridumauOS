@@ -91,6 +91,8 @@ pub unsafe fn init() {
         IDT.0[33].set_handler(keyboard_isr_stub as *const () as usize);
         IDT.0[44].set_handler(mouse_isr_stub as *const () as usize);
         IDT.0[32].set_handler(timer_isr_stub as *const () as usize);
+        // У сброса TLB свой вектор: обработчик должен подтвердить запрос
+        // и вернуться в прерванный код без переключения задачи.
         IDT.0[65].set_handler(tlb_isr_stub as *const () as usize);
         IDT.0[64].set_handler(schedule_isr_stub as *const () as usize);
         IDT.0[usize::from(crate::usb::IRQ_VECTOR)].set_handler(xhci_isr_stub as *const () as usize);
@@ -117,6 +119,9 @@ pub extern "C" fn exception_handler_inner(
     unsafe { asm!("cli", options(nomem, nostack)) };
     let fault_address = if vector == 14 { read_cr2() } else { 0 };
     // Only non-present ring-3 data reads/writes are demand-paged.
+    // Коды 4 и 6 означают чтение и запись из пользовательского режима
+    // при отсутствии страницы. Нарушения прав и выборка инструкции
+    // не должны приводить к автоматическому выделению страницы.
     if vector == 14
         && code_segment & 3 == 3
         && matches!(error_code, 4 | 6)
