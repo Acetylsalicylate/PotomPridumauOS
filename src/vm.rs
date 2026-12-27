@@ -375,11 +375,8 @@ fn release_empty_table(
 }
 
 fn allocate_table_frame() -> Result<u64, VirtualMemoryError> {
-    let address = mem::allocate_frame().map_err(VirtualMemoryError::PhysicalMemory)?;
-    if address + PAGE_SIZE as u64 > IDENTITY_MAP_LIMIT {
-        mem::free_frame(address).map_err(VirtualMemoryError::PhysicalMemory)?;
-        return Err(VirtualMemoryError::PageTableNotDirectlyMapped);
-    }
+    let address = mem::allocate_frame_below(IDENTITY_MAP_LIMIT)
+        .map_err(VirtualMemoryError::PhysicalMemory)?;
 
     unsafe {
         core::ptr::write_bytes(address as *mut u8, 0, PAGE_SIZE);

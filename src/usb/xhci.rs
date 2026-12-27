@@ -248,7 +248,7 @@ impl Drop for Msix {
 }
 
 struct Dma {
-    block: FrameBlock,
+    block: Option<FrameBlock>,
     address: u64,
     mapped: usize,
 }
@@ -259,7 +259,7 @@ impl Dma {
         let physical = block.start_address();
         let size = block.frame_count() * PAGE;
         let mut dma = Self {
-            block,
+            block: Some(block),
             address: physical,
             mapped: 0,
         };
@@ -281,11 +281,11 @@ impl Dma {
     }
 
     fn physical(&self) -> u64 {
-        self.block.start_address()
+        self.block.as_ref().unwrap().start_address()
     }
 
     fn clear(&self) {
-        for offset in (0..self.block.frame_count() * PAGE).step_by(8) {
+        for offset in (0..self.block.as_ref().unwrap().frame_count() * PAGE).step_by(8) {
             self.write64(offset, 0);
         }
     }
@@ -308,7 +308,9 @@ impl Drop for Dma {
         for offset in (0..self.mapped).step_by(PAGE) {
             let _ = vm::unmap_page(self.address + offset as u64);
         }
-        let _ = mem::free_block(self.block);
+        if let Some(block) = self.block.take() {
+            let _ = mem::free_block(block);
+        }
     }
 }
 

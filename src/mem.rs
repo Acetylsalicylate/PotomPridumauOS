@@ -1,9 +1,10 @@
 #![allow(suspicious_runtime_symbol_definitions)]
 
 use core::arch::asm;
+use core::cell::UnsafeCell;
 use core::ffi::{c_int, c_void};
 use core::hint::spin_loop;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::multiboot2::MemoryMapEntry;
 
@@ -12,28 +13,40 @@ pub const MAX_MANAGED_PHYSICAL_ADDRESS: u64 = 4 * 1024 * 1024 * 1024;
 
 const FRAME_COUNT: usize = (MAX_MANAGED_PHYSICAL_ADDRESS as usize) / FRAME_SIZE;
 const MAX_BUDDY_ORDER: u8 = FRAME_COUNT.trailing_zeros() as u8;
-const BUDDY_BITMAP_WORD_COUNT: usize = buddy_bitmap_word_count();
+const LEVELS: usize = MAX_BUDDY_ORDER as usize + 1;
 const INTERRUPT_FLAG: usize = 1 << 9;
+const OFFSETS: [usize; LEVELS + 1] = {
+    let mut offsets = [0; LEVELS + 1];
+    let mut level = 0;
+    while level < LEVELS {
+        offsets[level + 1] = offsets[level] + (FRAME_COUNT >> level).div_ceil(64);
+        level += 1;
+    }
+    offsets
+};
 
-static FREE_BUDDY_BITMAP: [AtomicU64; BUDDY_BITMAP_WORD_COUNT] =
-    [const { AtomicU64::new(0) }; BUDDY_BITMAP_WORD_COUNT];
-static ALLOCATED_ORDER: [AtomicU8; FRAME_COUNT] = [const { AtomicU8::new(0) }; FRAME_COUNT];
+// Each bit indexes a nonempty word in the next layer.
+const GROUPS: usize = FRAME_COUNT.div_ceil(64 * 64);
+struct BuddyAllocator {
+    bitmap: [u64; OFFSETS[LEVELS]],
+    groups: [[u64; GROUPS]; LEVELS],
+    roots: [[u64; GROUPS.div_ceil(64)]; LEVELS],
+    allocated_order: [u8; FRAME_COUNT],
+}
+
+struct SharedAllocator(UnsafeCell<BuddyAllocator>);
+// SAFETY: only the exclusive AllocatorLock guard can access the cell.
+unsafe impl Sync for SharedAllocator {}
+static STATE: SharedAllocator = SharedAllocator(UnsafeCell::new(BuddyAllocator {
+    bitmap: [0; OFFSETS[LEVELS]],
+    groups: [[0; GROUPS]; LEVELS],
+    roots: [[0; GROUPS.div_ceil(64)]; LEVELS],
+    allocated_order: [0; FRAME_COUNT],
+}));
 pub(crate) static MANAGED_FRAMES: AtomicUsize = AtomicUsize::new(0);
 static FREE_FRAME_COUNT: AtomicUsize = AtomicUsize::new(0);
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static LOCKED: AtomicBool = AtomicBool::new(false);
-
-const fn buddy_bitmap_word_count() -> usize {
-    let mut blocks = FRAME_COUNT;
-    let mut words = 0;
-    loop {
-        words += (blocks + u64::BITS as usize - 1) / u64::BITS as usize;
-        if blocks == 1 {
-            return words;
-        }
-        blocks >>= 1;
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PhysicalMemoryRegion {
@@ -41,22 +54,22 @@ pub struct PhysicalMemoryRegion {
     pub end: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct FrameBlock {
     start_address: u64,
     order: u8,
 }
 
 impl FrameBlock {
-    pub const fn start_address(self) -> u64 {
+    pub const fn start_address(&self) -> u64 {
         self.start_address
     }
 
-    pub const fn order(self) -> u8 {
+    pub const fn order(&self) -> u8 {
         self.order
     }
 
-    pub const fn frame_count(self) -> usize {
+    pub const fn frame_count(&self) -> usize {
         1usize << self.order
     }
 }
@@ -82,18 +95,13 @@ pub fn init_physical_allocator(
     entries: impl Iterator<Item = &'static MemoryMapEntry> + Clone,
     reserved_regions: &[PhysicalMemoryRegion],
 ) -> Result<usize, FrameAllocatorError> {
-    let _lock = AllocatorLock::acquire();
+    let mut guard = AllocatorLock::acquire();
+    let state = guard.state();
     if INITIALIZED.load(Ordering::Relaxed) {
         return Err(FrameAllocatorError::AlreadyInitialized);
     }
 
-    for word in &FREE_BUDDY_BITMAP {
-        word.store(0, Ordering::Relaxed);
-    }
-    for order in &ALLOCATED_ORDER {
-        order.store(0, Ordering::Relaxed);
-    }
-
+    // A failed initialization can be retried. No allocations exist yet.
     let mut free_frames = 0;
     for entry in entries.clone() {
         if entry.typ != 1 {
@@ -110,7 +118,7 @@ pub fn init_physical_allocator(
 
         let first_frame = entry.base_addr.saturating_add(FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64;
         let end_frame = end / FRAME_SIZE as u64;
-        mark_available(first_frame as usize, end_frame as usize, &mut free_frames);
+        state.mark_available(first_frame as usize, end_frame as usize, &mut free_frames);
     }
 
     // Non-available firmware regions always override overlapping usable ranges.
@@ -118,7 +126,7 @@ pub fn init_physical_allocator(
         if entry.typ == 1 {
             continue;
         }
-        reserve_region(
+        state.reserve_region(
             PhysicalMemoryRegion {
                 start: entry.base_addr,
                 end: entry.base_addr.saturating_add(entry.length),
@@ -128,10 +136,10 @@ pub fn init_physical_allocator(
     }
 
     for region in reserved_regions {
-        reserve_region(*region, &mut free_frames);
+        state.reserve_region(*region, &mut free_frames);
     }
 
-    coalesce_free_blocks();
+    state.coalesce_free_blocks();
 
     if free_frames == 0 {
         return Err(FrameAllocatorError::NoUsableMemory);
@@ -147,12 +155,22 @@ pub fn init_physical_allocator(
 ///
 /// The returned memory is not zeroed. Map it before dereferencing the address.
 pub fn allocate_frame() -> Result<u64, FrameAllocatorError> {
-    allocate_block(0).map(FrameBlock::start_address)
+    allocate_frame_below(MAX_MANAGED_PHYSICAL_ADDRESS)
+}
+
+/// Only return frames entirely below the exclusive physical limit.
+pub(crate) fn allocate_frame_below(limit: u64) -> Result<u64, FrameAllocatorError> {
+    allocate_below(0, limit).map(|block| block.start_address())
 }
 
 /// Allocate a physically contiguous block containing `2^order` frames.
 pub fn allocate_block(order: u8) -> Result<FrameBlock, FrameAllocatorError> {
-    let _lock = AllocatorLock::acquire();
+    allocate_below(order, MAX_MANAGED_PHYSICAL_ADDRESS)
+}
+
+fn allocate_below(order: u8, limit: u64) -> Result<FrameBlock, FrameAllocatorError> {
+    let mut guard = AllocatorLock::acquire();
+    let state = guard.state();
     if !INITIALIZED.load(Ordering::Acquire) {
         return Err(FrameAllocatorError::NotInitialized);
     }
@@ -160,40 +178,33 @@ pub fn allocate_block(order: u8) -> Result<FrameBlock, FrameAllocatorError> {
         return Err(FrameAllocatorError::InvalidOrder);
     }
 
+    let end_frame = (limit.min(MAX_MANAGED_PHYSICAL_ADDRESS) / FRAME_SIZE as u64) as usize;
     for found_order in order..=MAX_BUDDY_ORDER {
-        let block_count = FRAME_COUNT >> found_order;
-        let first_word = level_word_offset(found_order);
-        let word_count = (block_count + u64::BITS as usize - 1) / u64::BITS as usize;
-
-        for word_offset in 0..word_count {
-            let mut available = FREE_BUDDY_BITMAP[first_word + word_offset].load(Ordering::Relaxed);
-            let remaining_blocks = block_count - word_offset * u64::BITS as usize;
-            if remaining_blocks < u64::BITS as usize {
-                available &= (1u64 << remaining_blocks) - 1;
-            }
-            if available == 0 {
-                continue;
-            }
-
-            let mut block_index =
-                word_offset * u64::BITS as usize + available.trailing_zeros() as usize;
-            clear_free_block(found_order, block_index);
-
-            let mut split_order = found_order;
-            while split_order > order {
-                split_order -= 1;
-                block_index *= 2;
-                set_free_block(split_order, block_index + 1);
-            }
-
-            let start_frame = block_index << order;
-            ALLOCATED_ORDER[start_frame].store(order + 1, Ordering::Relaxed);
-            FREE_FRAME_COUNT.fetch_sub(1usize << order, Ordering::Relaxed);
-            return Ok(FrameBlock {
-                start_address: (start_frame * FRAME_SIZE) as u64,
-                order,
-            });
+        let Some(mut block_index) = state.first_free(found_order) else {
+            continue;
+        };
+        // Even for a larger parent, only the leftmost requested child must fit.
+        if (block_index << found_order) + (1usize << order) > end_frame {
+            continue;
         }
+        state.update(found_order, block_index, false);
+        let mut split_order = found_order;
+        while split_order > order {
+            split_order -= 1;
+            block_index *= 2;
+            state.update(split_order, block_index + 1, true);
+        }
+
+        let start_frame = block_index << order;
+        state.allocated_order[start_frame] = order + 1;
+        FREE_FRAME_COUNT.store(
+            FREE_FRAME_COUNT.load(Ordering::Relaxed) - (1usize << order),
+            Ordering::Relaxed,
+        );
+        return Ok(FrameBlock {
+            start_address: (start_frame * FRAME_SIZE) as u64,
+            order,
+        });
     }
 
     Err(FrameAllocatorError::OutOfMemory)
@@ -216,13 +227,14 @@ pub fn is_frame_allocated(address: u64) -> Result<bool, FrameAllocatorError> {
         return Err(FrameAllocatorError::AddressOutOfRange);
     }
 
-    let _lock = AllocatorLock::acquire();
+    let mut guard = AllocatorLock::acquire();
+    let state = guard.state();
     if !INITIALIZED.load(Ordering::Acquire) {
         return Err(FrameAllocatorError::NotInitialized);
     }
 
     let frame = (address / FRAME_SIZE as u64) as usize;
-    Ok(ALLOCATED_ORDER[frame].load(Ordering::Relaxed) == 1)
+    Ok(state.allocated_order[frame] == 1)
 }
 
 pub(crate) fn block_is_free_or_coalesced(
@@ -245,13 +257,14 @@ pub(crate) fn block_is_free_or_coalesced(
         return Err(FrameAllocatorError::MisalignedBlockAddress);
     }
 
-    let _lock = AllocatorLock::acquire();
+    let mut guard = AllocatorLock::acquire();
+    let state = guard.state();
     if !INITIALIZED.load(Ordering::Acquire) {
         return Err(FrameAllocatorError::NotInitialized);
     }
 
     for candidate_order in order..=MAX_BUDDY_ORDER {
-        if is_free_block(candidate_order, frame >> candidate_order) {
+        if state.is_free_block(candidate_order, frame >> candidate_order) {
             return Ok(true);
         }
     }
@@ -271,7 +284,8 @@ pub fn free_block(block: FrameBlock) -> Result<(), FrameAllocatorError> {
         return Err(FrameAllocatorError::InvalidOrder);
     }
 
-    let _lock = AllocatorLock::acquire();
+    let mut guard = AllocatorLock::acquire();
+    let state = guard.state();
     if !INITIALIZED.load(Ordering::Acquire) {
         return Err(FrameAllocatorError::NotInitialized);
     }
@@ -284,106 +298,122 @@ pub fn free_block(block: FrameBlock) -> Result<(), FrameAllocatorError> {
     if frame + block_frames > FRAME_COUNT {
         return Err(FrameAllocatorError::AddressOutOfRange);
     }
-    if ALLOCATED_ORDER[frame].load(Ordering::Relaxed) != block.order + 1 {
+    if state.allocated_order[frame] != block.order + 1 {
         return Err(FrameAllocatorError::FrameNotAllocated);
     }
 
-    ALLOCATED_ORDER[frame].store(0, Ordering::Relaxed);
+    state.allocated_order[frame] = 0;
     let mut order = block.order;
     let mut block_index = frame >> order;
     while order < MAX_BUDDY_ORDER {
         let buddy_index = block_index ^ 1;
-        if !is_free_block(order, buddy_index) {
+        if !state.is_free_block(order, buddy_index) {
             break;
         }
-        clear_free_block(order, buddy_index);
+        state.update(order, buddy_index, false);
         block_index >>= 1;
         order += 1;
     }
-    set_free_block(order, block_index);
-    FREE_FRAME_COUNT.fetch_add(block_frames, Ordering::Relaxed);
+    state.update(order, block_index, true);
+    FREE_FRAME_COUNT.store(
+        FREE_FRAME_COUNT.load(Ordering::Relaxed) + block_frames,
+        Ordering::Relaxed,
+    );
     Ok(())
 }
 
 /// Return the current number of free frames.
 pub fn free_frame_count() -> Result<usize, FrameAllocatorError> {
-    let _lock = AllocatorLock::acquire();
     if !INITIALIZED.load(Ordering::Acquire) {
         return Err(FrameAllocatorError::NotInitialized);
     }
     Ok(FREE_FRAME_COUNT.load(Ordering::Relaxed))
 }
 
-fn mark_available(start_frame: usize, end_frame: usize, free_frames: &mut usize) {
-    let end_frame = end_frame.min(FRAME_COUNT);
-    for frame in start_frame.min(end_frame)..end_frame {
-        if !is_free_block(0, frame) {
-            set_free_block(0, frame);
-            *free_frames += 1;
-        }
-    }
-}
-
-fn reserve_region(region: PhysicalMemoryRegion, free_frames: &mut usize) {
-    if region.start >= region.end || region.start >= MAX_MANAGED_PHYSICAL_ADDRESS {
-        return;
-    }
-
-    let start_frame = (region.start / FRAME_SIZE as u64) as usize;
-    let end = region.end.min(MAX_MANAGED_PHYSICAL_ADDRESS);
-    let end_frame = (end.saturating_add(FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64) as usize;
-
-    for frame in start_frame..end_frame.min(FRAME_COUNT) {
-        if is_free_block(0, frame) {
-            clear_free_block(0, frame);
-            *free_frames -= 1;
-        }
-    }
-}
-
-fn coalesce_free_blocks() {
-    for order in 0..MAX_BUDDY_ORDER {
-        let parent_count = FRAME_COUNT >> (order + 1);
-        for parent in 0..parent_count {
-            let left_child = parent * 2;
-            if is_free_block(order, left_child) && is_free_block(order, left_child + 1) {
-                clear_free_block(order, left_child);
-                clear_free_block(order, left_child + 1);
-                set_free_block(order + 1, parent);
+impl BuddyAllocator {
+    fn mark_available(&mut self, start_frame: usize, end_frame: usize, free_frames: &mut usize) {
+        let end_frame = end_frame.min(FRAME_COUNT);
+        for frame in start_frame.min(end_frame)..end_frame {
+            if !self.is_free_block(0, frame) {
+                self.update(0, frame, true);
+                *free_frames += 1;
             }
         }
     }
-}
 
-fn level_word_offset(order: u8) -> usize {
-    let mut offset = 0;
-    let mut blocks = FRAME_COUNT;
-    for _ in 0..order {
-        offset += (blocks + u64::BITS as usize - 1) / u64::BITS as usize;
-        blocks >>= 1;
+    fn reserve_region(&mut self, region: PhysicalMemoryRegion, free_frames: &mut usize) {
+        if region.start >= region.end || region.start >= MAX_MANAGED_PHYSICAL_ADDRESS {
+            return;
+        }
+
+        let start_frame = (region.start / FRAME_SIZE as u64) as usize;
+        let end = region.end.min(MAX_MANAGED_PHYSICAL_ADDRESS);
+        let end_frame = (end.saturating_add(FRAME_SIZE as u64 - 1) / FRAME_SIZE as u64) as usize;
+
+        for frame in start_frame..end_frame.min(FRAME_COUNT) {
+            if self.is_free_block(0, frame) {
+                self.update(0, frame, false);
+                *free_frames -= 1;
+            }
+        }
     }
-    offset
-}
 
-fn buddy_bit_location(order: u8, block_index: usize) -> (usize, u64) {
-    let word_index = level_word_offset(order) + block_index / u64::BITS as usize;
-    let bit = 1u64 << (block_index % u64::BITS as usize);
-    (word_index, bit)
-}
+    fn coalesce_free_blocks(&mut self) {
+        for order in 0..MAX_BUDDY_ORDER {
+            let parent_count = FRAME_COUNT >> (order + 1);
+            for parent in 0..parent_count {
+                let left_child = parent * 2;
+                if self.is_free_block(order, left_child)
+                    && self.is_free_block(order, left_child + 1)
+                {
+                    self.update(order, left_child, false);
+                    self.update(order, left_child + 1, false);
+                    self.update(order + 1, parent, true);
+                }
+            }
+        }
+    }
 
-fn is_free_block(order: u8, block_index: usize) -> bool {
-    let (word_index, bit) = buddy_bit_location(order, block_index);
-    FREE_BUDDY_BITMAP[word_index].load(Ordering::Relaxed) & bit != 0
-}
-
-fn set_free_block(order: u8, block_index: usize) {
-    let (word_index, bit) = buddy_bit_location(order, block_index);
-    FREE_BUDDY_BITMAP[word_index].fetch_or(bit, Ordering::Relaxed);
-}
-
-fn clear_free_block(order: u8, block_index: usize) {
-    let (word_index, bit) = buddy_bit_location(order, block_index);
-    FREE_BUDDY_BITMAP[word_index].fetch_and(!bit, Ordering::Relaxed);
+    fn first_free(&self, order: u8) -> Option<usize> {
+        let level = order as usize;
+        for (i, &root) in self.roots[level].iter().enumerate() {
+            if root == 0 {
+                continue;
+            }
+            let group = i * 64 + root.trailing_zeros() as usize;
+            let word = group * 64 + self.groups[level][group].trailing_zeros() as usize;
+            return Some(word * 64 + self.bitmap[OFFSETS[level] + word].trailing_zeros() as usize);
+        }
+        None
+    }
+    fn is_free_block(&self, order: u8, index: usize) -> bool {
+        self.bitmap[OFFSETS[order as usize] + index / 64] & (1 << (index % 64)) != 0
+    }
+    fn update(&mut self, order: u8, index: usize, free: bool) {
+        let level = order as usize;
+        let word = index / 64;
+        let bits = &mut self.bitmap[OFFSETS[level] + word];
+        let before = *bits;
+        let bit = 1 << (index % 64);
+        if free {
+            *bits |= bit
+        } else {
+            *bits &= !bit
+        }
+        if (before == 0) == (*bits == 0) {
+            return;
+        }
+        let group = word / 64;
+        let summary = &mut self.groups[level][group];
+        *summary ^= 1 << (word % 64);
+        let root = &mut self.roots[level][group / 64];
+        let mask = 1 << (group % 64);
+        if *summary == 0 {
+            *root &= !mask
+        } else {
+            *root |= mask
+        }
+    }
 }
 
 struct AllocatorLock {
@@ -391,18 +421,28 @@ struct AllocatorLock {
 }
 
 impl AllocatorLock {
+    fn state(&mut self) -> &mut BuddyAllocator {
+        // SAFETY: the borrow cannot outlive this unique guard.
+        unsafe { &mut *STATE.0.get() }
+    }
     fn acquire() -> Self {
-        let flags: usize;
-        unsafe {
+        #[cfg(test)]
+        let flags = 0usize;
+        #[cfg(not(test))]
+        let flags = unsafe {
+            let flags: usize;
             asm!("pushfq", "pop {}", out(reg) flags, options(nomem));
             asm!("cli", options(nostack));
-        }
+            flags
+        };
 
         while LOCKED
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            spin_loop();
+            while LOCKED.load(Ordering::Relaxed) {
+                spin_loop();
+            }
         }
 
         Self {
@@ -420,43 +460,56 @@ impl Drop for AllocatorLock {
     }
 }
 
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn memcpy(dest: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
+    unsafe { copy_forward(dest, src, n) }
+}
+
+#[inline(always)]
+unsafe fn copy_forward(dest: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
+    unsafe {
+        asm!("cld", "rep movsb", inout("rdi") dest => _, inout("rsi") src => _,
+        inout("rcx") n => _, options(nostack))
+    };
+    dest
+}
+
+#[cfg_attr(not(test), unsafe(no_mangle))]
+pub unsafe extern "C" fn memmove(dest: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
     let d = dest as *mut u8;
     let s = src as *const u8;
-    for i in 0..n {
+    if d as usize == s as usize {
+        return dest;
+    }
+    if (d as usize).wrapping_sub(s as usize) >= n {
+        return unsafe { copy_forward(dest, src, n) };
+    }
+    // Backward overlap. Never set DF while interrupts may run.
+    let mut remaining = n;
+    while remaining >= 8 {
+        remaining -= 8;
+        unsafe {
+            d.add(remaining)
+                .cast::<u64>()
+                .write_unaligned(s.add(remaining).cast::<u64>().read_unaligned())
+        };
+    }
+    for i in (0..remaining).rev() {
         unsafe { d.add(i).write_volatile(s.add(i).read_volatile()) };
     }
     dest
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn memmove(dest: *mut c_void, src: *const c_void, n: usize) -> *mut c_void {
-    let d = dest as *mut u8;
-    let s = src as *const u8;
-    if (d as usize) <= (s as usize) {
-        for i in 0..n {
-            unsafe { d.add(i).write_volatile(s.add(i).read_volatile()) };
-        }
-    } else {
-        for i in (0..n).rev() {
-            unsafe { d.add(i).write_volatile(s.add(i).read_volatile()) };
-        }
-    }
-    dest
-}
-
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn memset(s: *mut c_void, c: c_int, n: usize) -> *mut c_void {
-    let dst = s as *mut u8;
-    let byte = c as u8;
-    for i in 0..n {
-        unsafe { dst.add(i).write_volatile(byte) };
-    }
+    unsafe {
+        asm!("cld", "rep stosb", inout("rdi") s => _, in("al") c as u8,
+        inout("rcx") n => _, options(nostack))
+    };
     s
 }
 
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn memcmp(s1: *const c_void, s2: *const c_void, n: usize) -> c_int {
     let p1 = s1 as *const u8;
     let p2 = s2 as *const u8;
@@ -469,7 +522,7 @@ pub unsafe extern "C" fn memcmp(s1: *const c_void, s2: *const c_void, n: usize) 
     0
 }
 
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn bcmp(s1: *const c_void, s2: *const c_void, n: usize) -> c_int {
     unsafe { memcmp(s1, s2, n) }
 }
