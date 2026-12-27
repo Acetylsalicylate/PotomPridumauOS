@@ -140,6 +140,7 @@ extern mouse_handler_inner
 extern timer_handler_inner
 extern schedule_handler_inner
 extern xhci_irq_handler
+extern tlb_handler_inner
 
 %macro irq_stub 2
 global %1
@@ -194,6 +195,7 @@ global %1
 irq_stub keyboard_isr_stub, keyboard_handler_inner
 irq_stub mouse_isr_stub, mouse_handler_inner
 irq_stub xhci_isr_stub, xhci_irq_handler
+irq_stub tlb_isr_stub, tlb_handler_inner
 
 %macro scheduling_irq_stub 2
 global %1

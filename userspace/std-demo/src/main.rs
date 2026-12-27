@@ -52,7 +52,8 @@ fn main() {
         assert_eq!(reused, first);
         System.dealloc(reused, layout);
     }
-    assert!(Vec::<u8>::new().try_reserve_exact(1024 * 1024).is_err());
+    // Request more than the entire 2 MiB std heap.
+    assert!(Vec::<u8>::new().try_reserve_exact(2 * 1024 * 1024 + 1).is_err());
 
     assert_eq!(thread::available_parallelism().unwrap().get(), 1);
     thread::sleep(Duration::ZERO);

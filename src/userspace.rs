@@ -1,4 +1,3 @@
-use core::arch::{asm, x86_64::__cpuid};
 use core::slice;
 use core::time::Duration;
 
@@ -31,21 +30,11 @@ unsafe extern "C" {
 }
 
 pub(crate) fn boot_examples(multiboot_info_addr: usize) {
-    if __cpuid(0x80000000).eax < 0x80000001 || __cpuid(0x80000001).edx & (1 << 20) == 0 {
+    if !vm::enable_nx() {
         debug::log(Level::Warn, format_args!("userspace examples require NX"));
         return;
     }
     unsafe {
-        // Enable EFER.NXE on the BSP, the only CPU that runs user programs.
-        asm!(
-            "rdmsr",
-            "or eax, 1 << 11",
-            "wrmsr",
-            in("ecx") 0xC0000080u32,
-            out("eax") _,
-            out("edx") _,
-            options(nostack),
-        );
         user_tss_init();
     }
     let info = unsafe { MultibootInfo::try_from_addr(multiboot_info_addr) }
@@ -78,11 +67,7 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
     };
     let free_frames = available();
     let check_example_frames = || {
-        assert_eq!(
-            available(),
-            free_frames,
-            "userspace frame cleanup"
-        );
+        assert_eq!(available(), free_frames, "userspace frame cleanup");
     };
     let builtin =
         unsafe { linked_bytes(&raw const builtin_user_start, &raw const builtin_user_end) };
@@ -96,7 +81,7 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
             stack: USER_END - 8,
             argc: 0,
             argv: 0,
-            path: [0;96],
+            path: [0; 96],
         }))
     })();
     report("built-in", builtin_status.map_err(ElfError::from));
@@ -304,9 +289,7 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
         process_abi::MMAP => {
             vm::with_active_space(|s| s.mmap(frame.rdi, frame.rsi, frame.rdx, frame.rcx)) as u64
         }
-        process_abi::MUNMAP => {
-            vm::with_active_space(|s| s.munmap(frame.rdi, frame.rsi)) as u64
-        }
+        process_abi::MUNMAP => vm::with_active_space(|s| s.munmap(frame.rdi, frame.rsi)) as u64,
         process_abi::SNAPSHOT if managed => user_tasks::snapshot(frame.rdi, frame.rsi) as u64,
         process_abi::PCI_LIST if managed => user_tasks::pci_list(frame.rdi, frame.rsi) as u64,
         process_abi::TERMINATE if managed => user_tasks::terminate(frame.rdi) as u64,
@@ -378,7 +361,7 @@ fn prepare_image<'a>(
         stack: USER_END - 8,
         argc,
         argv: ARGV_PAGE,
-        path: [0;96],
+        path: [0; 96],
     })
 }
 

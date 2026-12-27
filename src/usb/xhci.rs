@@ -8,7 +8,7 @@ use crate::mem::{self, FrameBlock};
 use crate::pci::{PciDevice, pci_read_u32};
 use crate::smp;
 use crate::timer;
-use crate::vm::{self, PageFlags};
+use crate::vm;
 
 use super::hid;
 
@@ -18,8 +18,6 @@ const PAGE: usize = mem::FRAME_SIZE;
 const MMIO_BASE: u64 = 0xffff_a000_0000_0000;
 const MSIX_BASE: u64 = 0xffff_a100_0000_0000;
 const MMIO_WINDOW: usize = 1024 * 1024;
-const DMA_BASE: u64 = 0xffff_b000_0000_0000;
-const IDENTITY_LIMIT: u64 = 1 << 30;
 
 const RUN: u32 = 1;
 const RESET: u32 = 1 << 1;
@@ -250,32 +248,16 @@ impl Drop for Msix {
 struct Dma {
     block: Option<FrameBlock>,
     address: u64,
-    mapped: usize,
 }
 
 impl Dma {
     fn new(order: u8) -> Result<Self, Error> {
         let block = mem::allocate_block(order).map_err(|_| Error::Dma)?;
         let physical = block.start_address();
-        let size = block.frame_count() * PAGE;
-        let mut dma = Self {
+        let dma = Self {
             block: Some(block),
-            address: physical,
-            mapped: 0,
+            address: vm::ram_address(physical),
         };
-        if physical + size as u64 > IDENTITY_LIMIT {
-            dma.address += DMA_BASE;
-            while dma.mapped < size {
-                let offset = dma.mapped as u64;
-                vm::map_page(
-                    dma.address + offset,
-                    physical + offset,
-                    PageFlags::KERNEL_READ_WRITE,
-                )
-                .map_err(|_| Error::Dma)?;
-                dma.mapped += PAGE;
-            }
-        }
         dma.clear();
         Ok(dma)
     }
@@ -305,9 +287,6 @@ impl Dma {
 
 impl Drop for Dma {
     fn drop(&mut self) {
-        for offset in (0..self.mapped).step_by(PAGE) {
-            let _ = vm::unmap_page(self.address + offset as u64);
-        }
         if let Some(block) = self.block.take() {
             let _ = mem::free_block(block);
         }

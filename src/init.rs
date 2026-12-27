@@ -80,11 +80,11 @@ pub fn multiboot2_info(
                     let allocator_entries =
                         tag_memory_map_entries(tag).ok_or(InitError::InvalidMemoryMap)?;
                     let initial_free_frames =
-                        mem::init_physical_allocator(allocator_entries, &physical_regions)
+                        mem::init_physical_allocator(allocator_entries.clone(), &physical_regions)
                             .map_err(InitError::PhysicalMemory)?;
                     check_physical_allocator(initial_free_frames)?;
                     let free_frames = mem::free_frame_count().map_err(InitError::PhysicalMemory)?;
-                    vm::initialize().map_err(InitError::VirtualMemory)?;
+                    vm::initialize(allocator_entries).map_err(InitError::VirtualMemory)?;
 
                     let vm_free_frames =
                         mem::free_frame_count().map_err(InitError::PhysicalMemory)?;
@@ -110,7 +110,11 @@ pub fn multiboot2_info(
                     let unmapped =
                         vm::unmap_page(probe_virtual_address).map_err(InitError::VirtualMemory)?;
                     mem::free_frame(probe_frame).map_err(InitError::PhysicalMemory)?;
-                    if translated != probe_frame
+                    if vm::translate(vm::ram_address(probe_frame)) != Ok(probe_frame)
+                        || vm::unmap_page(0x100000) != Err(VirtualMemoryError::InvalidFlags)
+                        || vm::unmap_page(vm::ram_address(probe_frame))
+                            != Err(VirtualMemoryError::InvalidFlags)
+                        || translated != probe_frame
                         || unmapped != probe_frame
                         || vm::translate(probe_virtual_address)
                             != Err(VirtualMemoryError::NotMapped)
@@ -124,6 +128,7 @@ pub fn multiboot2_info(
 
                     heap::initialize().map_err(InitError::Heap)?;
                     check_heap_allocator()?;
+                    vm::check_user_mappings().map_err(InitError::VirtualMemory)?;
 
                     let _ = writeln!(
                         vga,

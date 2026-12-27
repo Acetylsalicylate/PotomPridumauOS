@@ -161,6 +161,7 @@ pub fn eoi_local() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ap_main(apic_id: u32) -> ! {
+    vm::enable_nx();
     enable_local_apic(APIC_PHYSICAL_BASE.load(Ordering::Acquire));
     unsafe { crate::idt::load() };
     initialize_local_apic(false);
@@ -215,6 +216,58 @@ fn lapic_read(offset: usize) -> u32 {
 fn lapic_write(offset: usize, value: u32) {
     let base = APIC_BASE.load(Ordering::Acquire);
     unsafe { ptr::write_volatile((base + offset) as *mut u32, value) };
+}
+
+// VmLock serializes requests. Zero is never a dynamic kernel address.
+static INVALIDATE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+pub(crate) fn poll_tlb() {
+    if online_count() < 2 {
+        return;
+    }
+    if let Some(cpu) = current_cpu_index() {
+        let page = INVALIDATE[cpu].load(Ordering::Acquire);
+        if page != 0 {
+            unsafe {
+                asm!("invlpg [{}]",in(reg) page,options(nostack,preserves_flags));
+            }
+            INVALIDATE[cpu].store(0, Ordering::Release);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn tlb_handler_inner() {
+    poll_tlb();
+    eoi_local();
+}
+
+pub(crate) fn shootdown(page: u64) {
+    if online_count() < 2 {
+        return;
+    }
+    let here = current_cpu_index().expect("online processor");
+    for cpu in 0..MAX_CPUS {
+        if cpu == here || !AP_ONLINE[cpu].load(Ordering::Acquire) {
+            continue;
+        }
+        INVALIDATE[cpu].store(page, Ordering::Release);
+        assert!(
+            send_ipi(APIC_IDS[cpu].load(Ordering::Acquire), 65),
+            "TLB IPI delivery"
+        );
+        for _ in 0..AP_START_TIMEOUT {
+            if INVALIDATE[cpu].load(Ordering::Acquire) == 0 {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        assert_eq!(
+            INVALIDATE[cpu].load(Ordering::Acquire),
+            0,
+            "TLB IPI timeout"
+        );
+    }
 }
 
 fn send_ipi(apic_id: u32, vector: u32) -> bool {
@@ -511,10 +564,27 @@ fn parse_madt(address: usize) -> Option<ProcessorList> {
 
 fn physical_slice(address: u64, size: usize) -> Option<&'static [u8]> {
     let end = address.checked_add(size as u64)?;
-    if address == 0 || end > 1 << 30 {
+    if address == 0 || end > crate::mem::MAX_MANAGED_PHYSICAL_ADDRESS {
         return None;
     }
-    Some(unsafe { core::slice::from_raw_parts(address as *const u8, size) })
+    // ACPI tables can reside in firmware-reserved memory outside the
+    // identity map. Keep their read-only mappings alive for the static slices.
+    let start = if end <= 1 << 30 {
+        address
+    } else {
+        const ACPI_BASE: u64 = 0xffff_8001_0000_0000;
+        let page_size = vm::PAGE_SIZE as u64;
+        for page in (address & !(page_size - 1)..end).step_by(vm::PAGE_SIZE) {
+            let va = ACPI_BASE + page;
+            match vm::map_page(va, page, PageFlags::KERNEL_READ_ONLY) {
+                Ok(()) => {}
+                Err(vm::VirtualMemoryError::AlreadyMapped) if vm::translate(va) == Ok(page) => {}
+                _ => return None,
+            }
+        }
+        ACPI_BASE + address
+    };
+    Some(unsafe { core::slice::from_raw_parts(start as *const u8, size) })
 }
 
 fn checksum(bytes: &[u8]) -> u8 {

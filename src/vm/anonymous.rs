@@ -30,6 +30,9 @@ pub(super) struct Region {
     prot: u64,
 }
 
+// Bound metadata to 96 KiB of live regions per process.
+const MAX_REGIONS: usize = 4096;
+
 fn rounded(length: u64) -> Option<u64> {
     (length != 0).then_some(length.checked_add(PAGE_MASK)? & !PAGE_MASK)
 }
@@ -63,18 +66,29 @@ impl UserSpace {
                 start = r.end;
             }
         }
-        if start > SHARED_BASE - size || ranges.try_reserve(1).is_err() {
+        if start > SHARED_BASE - size {
             return -12;
         }
+        let end = start + size;
         let index = ranges.partition_point(|r| r.end <= start);
-        ranges.insert(
-            index,
-            Region {
-                start,
-                end: start + size,
-                prot,
-            },
-        );
+        let left = index > 0 && ranges[index - 1].end == start && ranges[index - 1].prot == prot;
+        let right = ranges
+            .get(index)
+            .is_some_and(|r| r.start == end && r.prot == prot);
+        match (left, right) {
+            (true, true) => {
+                let next = ranges.remove(index);
+                ranges[index - 1].end = next.end;
+            }
+            (true, false) => ranges[index - 1].end = end,
+            (false, true) => ranges[index].start = start,
+            (false, false) => {
+                if ranges.len() >= MAX_REGIONS || ranges.try_reserve(1).is_err() {
+                    return -12;
+                }
+                ranges.insert(index, Region { start, end, prot });
+            }
+        }
         start as i64
     }
 
@@ -90,26 +104,31 @@ impl UserSpace {
         }
         let end = start + size;
         let mut ranges = self.regions.borrow_mut();
-        let mut i = ranges.partition_point(|r| r.end <= start);
-        while i < ranges.len() && ranges[i].start < end {
-            let r = ranges[i];
-            if r.start < start && r.end > end {
-                // Reserve before modifying anything. Only the first region can split.
-                if ranges.try_reserve(1).is_err() {
-                    return -12;
-                }
-                ranges[i].end = start;
-                ranges.insert(i + 1, Region { start: end, ..r });
-                break;
-            } else if r.start < start {
-                ranges[i].end = start;
-                i += 1;
-            } else if r.end > end {
-                ranges[i].start = end;
-                break;
-            } else {
-                ranges.remove(i);
+        let first = ranges.partition_point(|r| r.end <= start);
+        let last = ranges.partition_point(|r| r.start < end);
+        if first == last {
+            return 0;
+        }
+        let left = ranges[first];
+        let right = ranges[last - 1];
+        if last == first + 1 && left.start < start && left.end > end {
+            if ranges.len() >= MAX_REGIONS || ranges.try_reserve(1).is_err() {
+                return -12;
             }
+            ranges[first].end = start;
+            ranges.insert(last, Region { start: end, ..left });
+        } else {
+            let mut from = first;
+            let mut to = last;
+            if left.start < start {
+                ranges[first].end = start;
+                from += 1;
+            }
+            if right.end > end {
+                ranges[last - 1].start = end;
+                to -= 1;
+            }
+            ranges.drain(from..to);
         }
         // Walk only populated leaf tables. Each directory covers 2 MiB.
         for d in page_table_indexes(start)[2]..=page_table_indexes(end - 1)[2] {

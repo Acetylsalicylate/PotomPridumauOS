@@ -144,6 +144,16 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
         }
     };
 
+    if cpu_count > 1 {
+        // Exercise remote invalidation before starting scheduled work.
+        let probe = 0xffff_8000_0000_0000;
+        let frame = crate::mem::allocate_frame().expect("SMP VM probe");
+        crate::vm::map_page(probe, frame, crate::vm::PageFlags::KERNEL_READ_WRITE)
+            .expect("map SMP probe");
+        assert_eq!(crate::vm::unmap_page(probe), Ok(frame));
+        crate::mem::free_frame(frame).expect("free SMP probe");
+        debug::log(Level::Info, format_args!("TLB shootdown self-test passed"));
+    }
     vga.set_color(Color::LightGreen, Color::Black);
     let _ = writeln!(vga, "IDT loaded. PIC remapped. Keyboard enabled.");
     let _ = writeln!(vga, "MLFQ scheduler online on {} CPU(s).", cpu_count);

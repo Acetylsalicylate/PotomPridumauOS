@@ -463,14 +463,19 @@ pub(crate) fn wait(frame: &mut UserFrame, fpu: &FxState) -> i64 {
             return -10;
         }
         if let State::Exited(status) = task.state {
-            if let Some(region) = session.shared[slot].take() {
-                session.tasks[0]
+            if let Some(region) = &session.shared[slot] {
+                if session.tasks[0]
                     .as_ref()
                     .unwrap()
                     .space
                     .as_ref()
                     .unwrap()
-                    .unmap_shared(shared_address(slot), region.bytes.div_ceil(vm::PAGE_SIZE));
+                    .unmap_shared(shared_address(slot), &region._pages)
+                    .is_err()
+                {
+                    return -14;
+                }
+                session.shared[slot] = None;
             }
             session.tasks[slot] = None;
             return if status == i64::MIN {
@@ -589,7 +594,9 @@ pub(crate) fn shared_create(bytes: u64) -> i64 {
             return -12;
         }
         if reader.map_shared(address, &pages, false).is_err() {
-            writer.unmap_shared(address, bytes.div_ceil(vm::PAGE_SIZE));
+            writer
+                .unmap_shared(address, &pages)
+                .expect("rollback shared writer");
             return -12;
         }
         session.shared[slot] = Some(SharedRegion {
