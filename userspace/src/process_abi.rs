@@ -22,3 +22,16 @@ pub const SNAPSHOT: u64 = 48;
 pub const PCI_LIST: u64 = 49;
 pub const MMAP: u64 = 50;
 pub const MUNMAP: u64 = 51;
+
+// TID обозначает поток внутри процесса. THREAD_SLOT возвращает временный
+// индекс для TLS, который нельзя сохранять в качестве идентификатора для join.
+pub const THREAD_START: u64 = 64;
+pub const THREAD_END: u64 = 65;
+pub const THREAD_JOIN: u64 = 66;
+pub const THREAD_RELEASE: u64 = 67;
+pub const THREAD_ID: u64 = 68;
+pub const THREAD_YIELD: u64 = 69;
+pub const WAIT_WORD: u64 = 70;
+pub const SIGNAL_WORD: u64 = 71;
+pub const THREAD_SLOT: u64 = 72;
+pub const THREAD_LIMIT: usize = 8;

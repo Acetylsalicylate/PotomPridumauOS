@@ -23,7 +23,30 @@ unsafe extern "C" {
 
 struct Bitmap(UnsafeCell<[u64; BLOCK_COUNT / 64]>);
 
-// Each address space has exactly one user thread and no user signal handlers.
+use core::sync::atomic::{AtomicBool, Ordering};
+static BUSY: AtomicBool = AtomicBool::new(false);
+struct HeapGuard;
+impl HeapGuard {
+    fn acquire() -> Self {
+        while BUSY
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            #[cfg(target_os = "potompridumau")]
+            super::abi::syscall(super::process_abi::THREAD_YIELD, 0, 0);
+            #[cfg(not(target_os = "potompridumau"))]
+            core::hint::spin_loop();
+        }
+        Self
+    }
+}
+impl Drop for HeapGuard {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+// Потоки делят одну кучу. HeapGuard защищает битовую карту на всё время
+// поиска и пометки блоков, включая досрочный выход из функции.
 unsafe impl Sync for Bitmap {}
 
 static USED: Bitmap = Bitmap(UnsafeCell::new([0; BLOCK_COUNT / 64]));
@@ -35,6 +58,7 @@ pub unsafe fn alloc(layout: Layout) -> *mut u8 {
     }
     let base = (&raw mut __heap_start).expose_provenance();
     let alignment = layout.align().max(BLOCK_SIZE);
+    let _guard = HeapGuard::acquire();
     let used = unsafe { &mut *USED.0.get() };
     let mut block = 0;
     while block <= BLOCK_COUNT - count {
@@ -64,6 +88,7 @@ pub unsafe fn dealloc(pointer: *mut u8, layout: Layout) {
     let base = (&raw mut __heap_start).expose_provenance();
     let start = (pointer.addr() - base) / BLOCK_SIZE;
     let count = layout.size().max(1).div_ceil(BLOCK_SIZE);
+    let _guard = HeapGuard::acquire();
     let used = unsafe { &mut *USED.0.get() };
     for index in start..start + count {
         used[index / 64] &= !(1 << (index % 64));

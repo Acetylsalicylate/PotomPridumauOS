@@ -94,6 +94,21 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
         .skip_while(|&word| word != "--")
         .skip(1);
     let desktop = arguments.clone().any(|word| word == "--desktop");
+    // Запускаем тест через тот же планировщик, что и рабочий стол.
+    // В синхронном режиме RUN нет очереди пользовательских потоков.
+    if arguments.clone().any(|word| word == "--thread-test") {
+        check_example_frames();
+        let path = b"/bin/thread-test";
+        match load_image(path, core::iter::once(path.as_slice())) {
+            Ok(image) => report("thread-test", Ok(user_tasks::run(image))),
+            Err(error) => debug::log(
+                Level::Error,
+                format_args!("thread-test failed to load ({error})"),
+            ),
+        }
+        check_example_frames();
+        return;
+    }
     if desktop && framebuffer::available() {
         // The desktop services hotplug, so kernel DMA allocations can change
         // during the session independently of userspace frame ownership.
@@ -292,6 +307,9 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
             vm::with_active_space(|s| s.mmap(frame.rdi, frame.rsi, frame.rdx, frame.rcx)) as u64
         }
         process_abi::MUNMAP => vm::with_active_space(|s| s.munmap(frame.rdi, frame.rsi)) as u64,
+        process_abi::THREAD_START..=process_abi::THREAD_SLOT if managed => {
+            user_tasks::thread_call(frame, fpu) as u64
+        }
         process_abi::SNAPSHOT if managed => user_tasks::snapshot(frame.rdi, frame.rsi) as u64,
         process_abi::PCI_LIST if managed => user_tasks::pci_list(frame.rdi, frame.rsi) as u64,
         process_abi::TERMINATE if managed => user_tasks::terminate(frame.rdi) as u64,

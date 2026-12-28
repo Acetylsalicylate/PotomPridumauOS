@@ -68,10 +68,7 @@ def configure_std(library):
     }''')
     add_branch(std / "thread/mod.rs", '''    target_os = "potompridumau" => {
         mod potompridumau;
-        pub use potompridumau::{available_parallelism, sleep};
-        #[expect(dead_code)]
-        mod unsupported;
-        pub use unsupported::{Thread, current_os_id, set_name, yield_now, DEFAULT_MIN_STACK_SIZE};
+        pub use potompridumau::*;
     }''')
     env = std / "env/mod.rs"
     source = env.read_text()
@@ -112,12 +109,24 @@ def configure_std(library):
         raise SystemExit(f"unsupported Rust random source layout in {random}")
     random.write_text(upstream.replace(marker, f'{marker}\n    target_os = "potompridumau",'))
 
+    # Без нативного ELF TLS стандартная библиотека хранит данные по ключам.
+    # Деструкторы вызывает сам поток перед THREAD_END.
     tls = std / "thread_local/mod.rs"
-    source = tls.read_text()
-    marker = '        target_os = "vexos",'
-    if source.count(marker) != 2:
-        raise SystemExit(f"unsupported Rust TLS source layout in {tls}")
-    tls.write_text(source.replace(marker, f'{marker}\n        target_os = "potompridumau",'))
+    add_branch(tls, '''        target_os = "potompridumau" => {
+            mod potompridumau;
+            pub(super) use potompridumau::{LazyKey, Key, get, set};
+            pub(crate) use potompridumau::cleanup;
+        }''', "pub(crate) mod key {\n    cfg_select! {")
+    add_branch(tls, '        target_os = "potompridumau" => { pub(crate) fn enable() {} }',
+               "mod guard {\n    cfg_select! {")
+    add_branch(std / "sync/futex/mod.rs", '''    target_os = "potompridumau" => {
+        mod potompridumau;
+        pub use potompridumau::*;
+    }''')
+    # Все примитивы std используют один механизм ожидания через WAIT_WORD.
+    for primitive in ("mutex", "condvar", "once", "rwlock", "thread_parking"):
+        path = std / f"sync/{primitive}/mod.rs"
+        add_branch(path, '        target_os = "potompridumau",', '        target_os = "hermit",')
 
     pal = std / "pal/potompridumau"
     pal.mkdir()
@@ -125,6 +134,8 @@ def configure_std(library):
         (PORT / "alloc.rs", std / "alloc/potompridumau.rs"),
         (PORT / "stdio.rs", std / "stdio/potompridumau.rs"),
         (PORT / "time.rs", std / "time/potompridumau.rs"),
+        (PORT / "tls.rs", std / "thread_local/key/potompridumau.rs"),
+        (PORT / "word.rs", std / "sync/futex/potompridumau.rs"),
         (PORT / "thread.rs", std / "thread/potompridumau.rs"),
         (PORT / "env.rs", std / "env/potompridumau.rs"),
         (PORT / "args.rs", std / "args/potompridumau.rs"),

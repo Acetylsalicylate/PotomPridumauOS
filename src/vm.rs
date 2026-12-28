@@ -720,6 +720,18 @@ pub(crate) fn check_user_mappings() -> Result<(), VirtualMemoryError> {
     assert_eq!(space.munmap(MMAP_BASE, 3 * page), 0);
     assert!(space.regions.borrow().is_empty());
 
+    // Соседние стеки освобождаются независимо. Проверяем, что пользователь
+    // не может снять ни часть стека, ни оба стека одним вызовом munmap.
+    let (base, size) = space.reserve_stack(page).expect("worker stack");
+    assert_eq!(size, 2 * page);
+    let second = space.reserve_stack(page).expect("second worker stack");
+    assert_eq!(space.munmap(base + page, page), -16);
+    assert_eq!(space.munmap(base, 2 * size), -16);
+    space.release_stack(base, size);
+    assert_eq!(space.regions.borrow().len(), 1);
+    space.release_stack(second.0, second.1);
+    assert!(space.regions.borrow().is_empty());
+
     let pages = SharedPages::new(2 * PAGE_SIZE)?;
     let other = SharedPages::new(PAGE_SIZE)?;
     assert!(space.map_shared(SHARED_BASE - 1, &pages, true).is_err());
@@ -732,6 +744,16 @@ pub(crate) fn check_user_mappings() -> Result<(), VirtualMemoryError> {
 
 /// Check effective permissions on every page of a buffer in the active user image.
 pub(crate) fn user_buffer(address: u64, length: u64, write: bool) -> bool {
+    user_access(address, length, write, false)
+}
+
+// Точка входа должна уже находиться на исполняемой странице. При проверке
+// не выделяем отсутствующие страницы стека или анонимной памяти.
+pub(crate) fn user_entry(address: u64) -> bool {
+    user_access(address, 1, false, true)
+}
+
+fn user_access(address: u64, length: u64, write: bool, execute: bool) -> bool {
     let required = PRESENT | USER | if write { WRITABLE } else { 0 };
     let Some(end) = address.checked_add(length) else {
         return false;
@@ -751,10 +773,13 @@ pub(crate) fn user_buffer(address: u64, length: u64, write: bool) -> bool {
             };
             // Проверка буфера может стать первым обращением к странице. Разрешаем
             // её здесь, пока известен тип доступа будущей операции ядра.
-            if entry & PRESENT == 0 && resolve_user_page(page, write) {
+            if !execute && entry & PRESENT == 0 && resolve_user_page(page, write) {
                 break;
             }
-            if entry & required != required || level < 3 && entry & HUGE_PAGE != 0 {
+            if execute && entry & NO_EXECUTE != 0
+                || entry & required != required
+                || level < 3 && entry & HUGE_PAGE != 0
+            {
                 return false;
             }
             table = entry & PAGE_TABLE_ADDRESS_MASK;

@@ -13,6 +13,6 @@
   "panic-strategy": "abort",
   "max-atomic-width": 64,
   "has-thread-local": false,
-  "singlethread": true,
+  "singlethread": false,
   "stack-probes": { "kind": "inline" }
 }

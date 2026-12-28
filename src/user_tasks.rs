@@ -1,5 +1,6 @@
-//! BSP scheduler for a desktop session. Every switch returns through the
-//! kernel's boot stack, so ring-3 tasks can reuse one interrupt stack.
+//! Планировщик пользовательской сессии на загрузочном процессоре (BSP).
+//! При переключении ядро возвращается на загрузочный стек. Поэтому следующий
+//! поток может безопасно использовать тот же стек прерываний.
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
@@ -11,6 +12,9 @@ use crate::vm::{self, UserSpace};
 use crate::{audio, fs, timer, tty};
 
 pub(crate) const MAX_TASKS: usize = 8;
+use crate::process_abi::{self as abi, THREAD_LIMIT};
+mod threads;
+pub(crate) use threads::thread_call;
 const MAILBOX_CAPACITY: usize = 32;
 
 // Register order matches the interrupt and syscall stubs in boot.asm.
@@ -58,7 +62,9 @@ enum State {
     Sleep(u64),
     Wait(u32),
     Receive,
-    Exited(i64),
+    Join(u64),
+    Word(u64, u64),
+    Done(i64),
 }
 
 struct Message {
@@ -90,7 +96,9 @@ struct Inbox {
     len: usize,
 }
 
-struct Task {
+// Адресное пространство и почтовый ящик общие для всех потоков процесса.
+// status хранит результат всего процесса, даже если потоков уже не осталось.
+struct Process {
     path: [u8; 96],
     started: u64,
     cycles: u64,
@@ -98,14 +106,35 @@ struct Task {
     parent: Option<u32>,
     terminal: Option<u32>,
     space: Option<UserSpace>,
-    frame: UserFrame,
-    fpu: FxState,
-    state: State,
+    status: Option<i64>,
+    threads: [Option<Thread>; THREAD_LIMIT],
+    selected: usize,
+    next_tid: u64,
     inbox: Inbox,
 }
 
-impl Task {
+// TID сохраняет смысл после выхода до получения результата через join.
+// Индекс в массиве threads можно повторно выдать другому потоку.
+struct Thread {
+    tid: u64,
+    stack: Option<(u64, u64)>,
+    detached: bool,
+    frame: UserFrame,
+    fpu: FxState,
+    state: State,
+}
+
+impl Process {
     fn new(pid: u32, parent: Option<u32>, image: Image) -> Self {
+        let mut threads = [const { None }; THREAD_LIMIT];
+        threads[0] = Some(Thread::new(
+            1,
+            image.entry,
+            image.stack,
+            image.argc as u64,
+            image.argv,
+            None,
+        ));
         Self {
             pid,
             parent,
@@ -114,22 +143,10 @@ impl Task {
             cycles: 0,
             terminal: None,
             space: Some(image.space),
-            frame: UserFrame {
-                r15_through_rbp: [0; 9],
-                rdi: image.argc as u64,
-                rsi: image.argv,
-                rdx: 0,
-                rcx: 0,
-                rbx: 0,
-                rax: 0,
-                rip: image.entry,
-                cs: 0x1b,
-                flags: 0x202,
-                rsp: image.stack,
-                ss: 0x23,
-            },
-            fpu: FxState::initial(),
-            state: State::Ready,
+            status: None,
+            threads,
+            selected: THREAD_LIMIT - 1,
+            next_tid: 2,
             inbox: Inbox::default(),
         }
     }
@@ -157,7 +174,7 @@ fn shared_address(slot: usize) -> u64 {
 
 struct Session {
     shared: [Option<SharedRegion>; MAX_TASKS],
-    tasks: [Option<Task>; MAX_TASKS],
+    tasks: [Option<Process>; MAX_TASKS],
     current: Option<usize>,
     next_pid: u32,
     foreground: Option<u32>,
@@ -175,17 +192,17 @@ impl Session {
         let pid = self.next_pid;
         self.next_pid = pid.checked_add(1).ok_or(-11i64)?;
         fs::prepare_task(index);
-        self.tasks[index] = Some(Task::new(pid, parent, image));
+        self.tasks[index] = Some(Process::new(pid, parent, image));
         Ok(pid)
     }
 
-    fn current(&mut self) -> &mut Task {
+    fn current(&mut self) -> &mut Process {
         self.tasks[self.current.unwrap()].as_mut().unwrap()
     }
 
     fn complete_switch(&mut self, slot: usize) {
         self.current = None;
-        let State::Exited(status) = self.tasks[slot].as_ref().unwrap().state else {
+        let Some(status) = self.tasks[slot].as_ref().unwrap().status else {
             return;
         };
         self.finish(slot, status);
@@ -195,7 +212,8 @@ impl Session {
         let task = self.tasks[slot].as_mut().unwrap();
         let (pid, parent) = (task.pid, task.parent);
         // The exited task's address space is no longer active.
-        task.state = State::Exited(status);
+        task.status = Some(status);
+        task.threads.fill_with(|| None);
         task.space = None;
         fs::reset_task(slot);
         audio::reset_process(pid);
@@ -223,9 +241,7 @@ impl Session {
         }
         if let Some(parent_slot) = parent.and_then(|pid| self.index(pid)) {
             let parent = self.tasks[parent_slot].as_mut().unwrap();
-            if matches!(parent.state, State::Wait(waiting) if waiting == pid) {
-                parent.state = State::Ready;
-            }
+            parent.wake(|s| matches!(s,State::Wait(id) if id==pid), usize::MAX);
         } else if slot != 0 {
             self.tasks[slot] = None;
         }
@@ -233,7 +249,7 @@ impl Session {
             if let Some(task) = child
                 && task.parent == Some(pid)
             {
-                if matches!(task.state, State::Exited(_)) {
+                if task.status.is_some() {
                     *child = None;
                 } else {
                     task.parent = None;
@@ -245,7 +261,8 @@ impl Session {
 
 struct SessionCell(UnsafeCell<Session>);
 
-// Only the BSP accesses the session, with local interrupts disabled.
+// Доступ к Session получает только BSP с отключёнными прерываниями.
+// Перед запуском сессии на нескольких CPU потребуется межъядерная синхронизация.
 unsafe impl Sync for SessionCell {}
 
 static SESSION: SessionCell = SessionCell(UnsafeCell::new(Session {
@@ -270,7 +287,7 @@ pub(crate) fn run(image: Image) -> i64 {
     let status = loop {
         crate::usb::poll();
         let step = with_session(|session| {
-            if let State::Exited(status) = session.tasks[0].as_ref().unwrap().state {
+            if let Some(status) = session.tasks[0].as_ref().unwrap().status {
                 return Err(status);
             }
             let now = timer::ticks();
@@ -279,15 +296,15 @@ pub(crate) fn run(image: Image) -> i64 {
                 let Some(task) = &mut session.tasks[slot] else {
                     continue;
                 };
-                if matches!(task.state, State::Sleep(deadline) if now >= deadline) {
-                    task.state = State::Ready;
-                }
-                if matches!(task.state, State::Ready) {
+                // За один проход процесс получает один квант независимо от числа
+                // готовых потоков. Внутри процесса своя очередь по кругу.
+                if let Some(index) = task.schedule(now) {
+                    let thread = task.threads[index].as_ref().unwrap();
                     session.current = Some(slot);
                     return Ok(Some((
                         slot,
-                        &raw const task.frame,
-                        &raw const task.fpu,
+                        &raw const thread.frame,
+                        &raw const thread.fpu,
                         task.space.as_ref().unwrap().root(),
                     )));
                 }
@@ -303,7 +320,7 @@ pub(crate) fn run(image: Image) -> i64 {
         };
         next = (slot + 1) % MAX_TASKS;
         fs::select_task(slot);
-        // All desktop tasks run on the BSP. Charge short slices too, including syscalls.
+        // Время всех потоков, включая системные вызовы, суммируем по процессу.
         let start = unsafe { core::arch::x86_64::_rdtsc() };
         unsafe { user_resume(frame, fpu, root) };
         let elapsed = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start);
@@ -422,7 +439,7 @@ pub(crate) fn terminate(pid: u64) -> i64 {
 // Здесь ещё активен CR3 завершающейся задачи. Освобождение её таблиц
 // отложено до возврата в планировщик через user_leave.
 pub(crate) fn exit(status: i64) -> ! {
-    with_session(|session| session.current().state = State::Exited(status));
+    with_session(|session| session.current().status = Some(status));
     unsafe { user_leave(0) }
 }
 
@@ -431,6 +448,7 @@ pub(crate) fn exit(status: i64) -> ! {
 fn suspend(frame: &UserFrame, fpu: &FxState, state: State) -> ! {
     with_session(|session| {
         let task = session.current();
+        let task = task.threads[task.selected].as_mut().unwrap();
         task.frame = *frame;
         task.fpu = *fpu;
         task.state = state;
@@ -468,7 +486,7 @@ pub(crate) fn wait(frame: &mut UserFrame, fpu: &FxState) -> i64 {
         if task.parent != Some(parent) {
             return -10;
         }
-        if let State::Exited(status) = task.state {
+        if let Some(status) = task.status {
             // После выхода клиента буфер ещё доступен композитору. Сначала снимаем
             // это отображение, затем разрешаем SharedPages вернуть фреймы аллокатору.
             if let Some(region) = &session.shared[slot] {
@@ -513,7 +531,7 @@ pub(crate) fn send(pid: u64, address: u64, length: u64) -> i64 {
             let sender = session.current().pid;
             let index = session.index(pid).ok_or(-3i64)?;
             let receiver = session.tasks[index].as_mut().unwrap();
-            if matches!(receiver.state, State::Exited(_)) {
+            if receiver.status.is_some() {
                 return Err(-3);
             }
             let inbox = &mut receiver.inbox;
@@ -526,9 +544,7 @@ pub(crate) fn send(pid: u64, address: u64, length: u64) -> i64 {
             message.length = bytes.len();
             message.bytes[..bytes.len()].copy_from_slice(bytes);
             inbox.len += 1;
-            if matches!(receiver.state, State::Receive) {
-                receiver.state = State::Ready;
-            }
+            receiver.wake(|s| matches!(s, State::Receive), 1);
             Ok(0)
         })
     })
@@ -690,13 +706,19 @@ pub(crate) fn snapshot(address: u64, length: u64) -> i64 {
                     shared_pages: session.shared[slot]
                         .as_ref()
                         .map_or(0, |s| s.bytes.div_ceil(vm::PAGE_SIZE) as u32),
-                    state: match task.state {
-                        State::Ready => 1,
-                        State::Sleep(_) => 2,
-                        State::Wait(_) => 3,
-                        State::Receive => 4,
-                        State::Exited(_) => continue,
-                    },
+                    state: task
+                        .threads
+                        .iter()
+                        .flatten()
+                        .map(|t| match t.state {
+                            State::Ready => 1,
+                            State::Sleep(_) => 2,
+                            State::Wait(_) | State::Join(_) | State::Word(..) => 3,
+                            State::Receive => 4,
+                            State::Done(_) => u32::MAX,
+                        })
+                        .min()
+                        .unwrap_or(0),
                     path: task.path,
                 };
             }

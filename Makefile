@@ -13,7 +13,7 @@ BUILD_DIR := build
 ISO_DIR   := $(BUILD_DIR)/isodir
 USER_ELF  := $(BUILD_DIR)/hello.elf
 STD_ELF   := $(BUILD_DIR)/std-demo.elf
-UTILITY_ELFS := $(addprefix $(BUILD_DIR)/bin/,postman ld echo pwd wc tail grep sort uniq stat gui-demo desktop desktop-counter desktop-clock std-demo bad-apple)
+UTILITY_ELFS := $(addprefix $(BUILD_DIR)/bin/,postman ld echo pwd wc tail grep sort uniq stat gui-demo desktop desktop-counter desktop-clock thread-test std-demo bad-apple)
 C_APP_ELFS := $(addprefix $(BUILD_DIR)/bin/,head kilo)
 DEVTOOLS_SRC ?= $(BUILD_DIR)/devtools-src
 SLIMCC_SDK := $(addprefix $(BUILD_DIR)/sdk/,lib/start.o lib/libc.o lib/slimcc.LICENSE) \
@@ -190,7 +190,7 @@ $(BUILD_DIR)/boot.o: boot.asm $(USER_ELF) $(STD_ELF) $(ROOTFS_IMG) | $(BUILD_DIR
 
 rust: $(RUST_LIB)
 
-$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml $(wildcard userspace/src/*_abi.rs src/*.rs src/vm/*.rs src/usb/*.rs src/usb/xhci/*.rs) \
+$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml $(wildcard userspace/src/*_abi.rs src/*.rs src/user_tasks/*.rs src/vm/*.rs src/usb/*.rs src/usb/xhci/*.rs) \
              $(wildcard userspace/vendor/*/Cargo.toml userspace/vendor/*/src/*.rs userspace/vendor/*/src/*/*.rs)
 	$(CARGO) build --release --locked --offline
 

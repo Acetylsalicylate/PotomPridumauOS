@@ -41,6 +41,9 @@ fn rounded(length: u64) -> Option<u64> {
     (length != 0).then_some(length.checked_add(PAGE_MASK)? & !PAGE_MASK)
 }
 
+// Внутренняя метка ядра. Нижняя страница стека остаётся недоступной,
+// чтобы обращение к ней при переполнении вызвало страничное исключение.
+const THREAD_STACK: u64 = 7;
 impl UserSpace {
     pub(crate) fn mmap(&self, hint: u64, length: u64, prot: u64, flags: u64) -> i64 {
         let Some(size) = rounded(length) else {
@@ -53,6 +56,23 @@ impl UserSpace {
         if size > SHARED_BASE - MMAP_BASE {
             return -12;
         }
+        self.reserve(hint, size, prot)
+    }
+
+    pub(crate) fn reserve_stack(&self, bytes: u64) -> Result<(u64, u64), i64> {
+        let size = rounded(bytes)
+            .and_then(|n| n.checked_add(PAGE_SIZE as u64))
+            .filter(|&n| n <= SHARED_BASE - MMAP_BASE)
+            .ok_or(-22i64)?;
+        let base = self.reserve(0, size, THREAD_STACK);
+        if base < 0 {
+            Err(base)
+        } else {
+            Ok((base as u64, size))
+        }
+    }
+
+    fn reserve(&self, hint: u64, size: u64, prot: u64) -> i64 {
         let mut ranges = self.regions.borrow_mut();
         let hint = hint & !PAGE_MASK;
         let mut start = MMAP_BASE;
@@ -77,10 +97,16 @@ impl UserSpace {
         let index = ranges.partition_point(|r| r.end <= start);
         // Заполнение промежутка может соединить сразу два региона. Проверяем
         // это до применения лимита, поскольку объединение освобождает запись.
-        let left = index > 0 && ranges[index - 1].end == start && ranges[index - 1].prot == prot;
-        let right = ranges
-            .get(index)
-            .is_some_and(|r| r.start == end && r.prot == prot);
+        // У каждого стека своя защитная страница и свой срок жизни.
+        // Слияние соседних стеков уничтожило бы границу между ними.
+        let left = prot != THREAD_STACK
+            && index > 0
+            && ranges[index - 1].end == start
+            && ranges[index - 1].prot == prot;
+        let right = prot != THREAD_STACK
+            && ranges
+                .get(index)
+                .is_some_and(|r| r.start == end && r.prot == prot);
         match (left, right) {
             (true, true) => {
                 let next = ranges.remove(index);
@@ -99,6 +125,12 @@ impl UserSpace {
     }
 
     pub(crate) fn munmap(&self, start: u64, length: u64) -> i64 {
+        self.unmap_region(start, length, false)
+    }
+    pub(crate) fn release_stack(&self, base: u64, size: u64) {
+        assert_eq!(self.unmap_region(base, size, true), 0);
+    }
+    fn unmap_region(&self, start: u64, length: u64, stack: bool) -> i64 {
         let Some(size) = rounded(length) else {
             return -22;
         };
@@ -114,6 +146,9 @@ impl UserSpace {
         // Если разрезаем один регион надвое, заранее резервируем место под вторую часть.
         let first = ranges.partition_point(|r| r.end <= start);
         let last = ranges.partition_point(|r| r.start < end);
+        if !stack && ranges[first..last].iter().any(|r| r.prot == THREAD_STACK) {
+            return -16;
+        }
         if first == last {
             return 0;
         }
@@ -182,7 +217,7 @@ pub(crate) fn resolve_user_page(address: u64, write: bool) -> bool {
             let ranges = space.regions.borrow();
             let i = ranges.partition_point(|r| r.end <= page);
             let Some(r) = ranges.get(i) else { return false };
-            if page < r.start || r.prot == 0 {
+            if page < r.start || r.prot == 0 || (r.prot == THREAD_STACK && page == r.start) {
                 return false;
             }
             r.prot & 2 != 0
