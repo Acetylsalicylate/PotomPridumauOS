@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::mem::{self, FrameAllocatorError};
 use crate::vm::{self, PageFlags, VirtualMemoryError};
 
-pub const HEAP_CAPACITY: usize = 16 * 1024 * 1024;
+pub const HEAP_CAPACITY: usize = 128 * 1024 * 1024;
 
 const HEAP_START: u64 = 0xFFFF_9000_0000_0000;
 const HEAP_END: u64 = HEAP_START + HEAP_CAPACITY as u64;

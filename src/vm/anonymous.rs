@@ -1,20 +1,23 @@
-//! Private mappings are mutated only by the CPU owning this process.
+//! The per-process kernel gate serializes mapping changes and demand faults.
 use super::*;
 use core::sync::atomic::AtomicPtr;
 
-// Synchronous RUN can nest. Desktop tasks instead own their space in Session.
+// Synchronous RUN can nest. Desktop threads can share a space across CPUs.
+static ACTIVE: [AtomicPtr<UserSpace>; crate::scheduler::MAX_CPUS] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; crate::scheduler::MAX_CPUS];
+pub(crate) fn active_on(cpu: usize, space: &UserSpace) -> bool {
+    core::ptr::eq(ACTIVE[cpu].load(Ordering::SeqCst), space)
+}
 fn active() -> &'static AtomicPtr<UserSpace> {
-    static ACTIVE: [AtomicPtr<UserSpace>; crate::scheduler::MAX_CPUS] =
-        [const { AtomicPtr::new(core::ptr::null_mut()) }; crate::scheduler::MAX_CPUS];
     &ACTIVE[crate::smp::current_cpu_index().unwrap_or(0)]
 }
 
 pub(crate) fn run_direct<T>(space: &UserSpace, run: impl FnOnce() -> T) -> T {
     // Вложенный RUN временно меняет активное пространство. После выхода
     // дочерней программы обработчик ошибок страниц снова обслуживает родителя.
-    let previous = active().swap(core::ptr::from_ref(space).cast_mut(), Ordering::Relaxed);
+    let previous = active().swap(core::ptr::from_ref(space).cast_mut(), Ordering::SeqCst);
     let result = run();
-    active().store(previous, Ordering::Relaxed);
+    active().store(previous, Ordering::SeqCst);
     result
 }
 
@@ -188,12 +191,15 @@ impl UserSpace {
                     debug_assert_eq!(pte & SHARED_USER_FRAME, 0);
                     write_entry(table, i, 0).unwrap();
                     invalidate_page(page);
+                    crate::smp::shootdown_user(page, self);
                     mem::free_frame(pte & PAGE_TABLE_ADDRESS_MASK).expect("anonymous page");
                     self.private_pages.fetch_sub(1, Ordering::Relaxed);
                 }
             }
             if (0..ENTRY_COUNT).all(|i| read_entry(table, i).unwrap() == 0) {
                 write_entry(self.tables[2], d, 0).unwrap();
+                invalidate_page(base);
+                crate::smp::shootdown_user(base, self);
                 mem::free_frame(table).expect("empty leaf table");
             }
         }

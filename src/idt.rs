@@ -122,12 +122,18 @@ pub extern "C" fn exception_handler_inner(
     // Коды 4 и 6 означают чтение и запись из пользовательского режима
     // при отсутствии страницы. Нарушения прав и выборка инструкции
     // не должны приводить к автоматическому выделению страницы.
-    if vector == 14
-        && code_segment & 3 == 3
-        && matches!(error_code, 4 | 6)
-        && crate::vm::resolve_user_page(fault_address, error_code == 6)
-    {
-        return;
+    if vector == 14 && code_segment & 3 == 3 && matches!(error_code, 4 | 6) {
+        let managed = crate::user_tasks::active();
+        if managed {
+            crate::user_tasks::enter_kernel();
+        }
+        let resolved = crate::vm::user_buffer(fault_address, 1, error_code == 6);
+        if managed {
+            crate::user_tasks::leave_kernel();
+        }
+        if resolved {
+            return;
+        }
     }
     debug::log(
         Level::Exception,

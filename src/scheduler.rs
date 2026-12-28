@@ -3,8 +3,25 @@ use core::cell::UnsafeCell;
 use core::hint::spin_loop;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub const MAX_CPUS: usize = 8;
-const MAX_TASKS: usize = 32;
+use alloc::{boxed::Box, vec::Vec};
+// xAPIC has an eight-bit destination field.
+pub const MAX_CPUS: usize = 256;
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct CpuMask([u64; MAX_CPUS / 64]);
+impl CpuMask {
+    pub const EMPTY: Self = Self([0; MAX_CPUS / 64]);
+    pub fn single(cpu: usize) -> Self {
+        let mut mask = Self::EMPTY;
+        mask.insert(cpu);
+        mask
+    }
+    pub fn insert(&mut self, cpu: usize) {
+        self.0[cpu / 64] |= 1 << (cpu % 64);
+    }
+    pub fn contains(self, cpu: usize) -> bool {
+        self.0[cpu / 64] & (1 << (cpu % 64)) != 0
+    }
+}
 const STACK_WORDS: usize = 1024;
 const LEVELS: usize = 4;
 const QUANTA: [u8; LEVELS] = [1, 2, 4, 8];
@@ -59,7 +76,7 @@ struct Task {
     level: u8,
     quantum_left: u8,
     last_cpu: usize,
-    affinity: u64,
+    affinity: CpuMask,
     saved_stack: usize,
     stack: [u64; STACK_WORDS],
     fpu_state: FpuState,
@@ -72,7 +89,7 @@ impl Task {
             level: (LEVELS - 1) as u8,
             quantum_left: 0,
             last_cpu: NO_TASK,
-            affinity: 0,
+            affinity: CpuMask::EMPTY,
             saved_stack: 0,
             stack: [0; STACK_WORDS],
             fpu_state: FpuState::new(),
@@ -119,8 +136,9 @@ impl Cpu {
 struct SchedulerState {
     initialized: bool,
     ticks: u64,
-    online_mask: u64,
-    tasks: [Task; MAX_TASKS],
+    online_mask: CpuMask,
+    // SwitchContext contains raw pointers into a Task across vector growth.
+    tasks: Vec<Box<Task>>,
     cpus: [Cpu; MAX_CPUS],
 }
 
@@ -129,8 +147,8 @@ impl SchedulerState {
         Self {
             initialized: false,
             ticks: 0,
-            online_mask: 0,
-            tasks: [Task::new(); MAX_TASKS],
+            online_mask: CpuMask::EMPTY,
+            tasks: Vec::new(),
             cpus: [Cpu::new(); MAX_CPUS],
         }
     }
@@ -157,6 +175,7 @@ impl SchedulerLock {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            crate::smp::poll_tlb();
             spin_loop();
         }
         Self {
@@ -191,35 +210,52 @@ pub(crate) fn register_cpu(cpu: usize) -> Result<(), SchedulerError> {
     }
 
     state.initialized = true;
-    state.online_mask |= 1 << cpu;
-    let boot_task = &mut state.tasks[cpu];
+    state
+        .tasks
+        .try_reserve(1)
+        .map_err(|_| SchedulerError::CapacityReached)?;
+    let index = state.tasks.len();
+    state.tasks.push(Box::new(Task::new()));
+    state.online_mask.insert(cpu);
+    let boot_task = &mut state.tasks[index];
     boot_task.state = RUNNING;
     boot_task.level = (LEVELS - 1) as u8;
     boot_task.quantum_left = QUANTA[LEVELS - 1];
-    boot_task.affinity = 1 << cpu;
+    boot_task.affinity = CpuMask::single(cpu);
     boot_task.last_cpu = cpu;
     state.cpus[cpu] = Cpu {
         online: true,
-        current: cpu,
+        current: index,
     };
     Ok(())
 }
 
 /// Add a kernel task; each affinity bit selects a logical CPU.
-pub fn spawn(entry: TaskEntry, affinity: u64) -> Result<TaskId, SchedulerError> {
+pub fn spawn(entry: TaskEntry, affinity: CpuMask) -> Result<TaskId, SchedulerError> {
     let _lock = SchedulerLock::acquire();
     let state = state_mut();
     if !state.initialized {
         return Err(SchedulerError::NotInitialized);
     }
-    let affinity = affinity & state.online_mask;
-    if affinity == 0 {
+    let affinity = CpuMask(core::array::from_fn(|i| {
+        affinity.0[i] & state.online_mask.0[i]
+    }));
+    if affinity == CpuMask::EMPTY {
         return Err(SchedulerError::InvalidAffinity);
     }
 
-    let index = (MAX_CPUS..MAX_TASKS)
-        .find(|&index| state.tasks[index].state == UNUSED)
-        .ok_or(SchedulerError::CapacityReached)?;
+    let index = state
+        .tasks
+        .iter()
+        .position(|t| t.state == UNUSED)
+        .unwrap_or(state.tasks.len());
+    if index == state.tasks.len() {
+        state
+            .tasks
+            .try_reserve(1)
+            .map_err(|_| SchedulerError::CapacityReached)?;
+        state.tasks.push(Box::new(Task::new()));
+    }
     let task = &mut state.tasks[index];
     task.affinity = affinity;
     task.last_cpu = NO_TASK;
@@ -233,7 +269,7 @@ pub(crate) fn reclaim_boot_probe(id: TaskId) {
     let state = state_mut();
     let task = &mut state.tasks[id.index()];
     assert!(crate::smp::current_cpu_index().unwrap_or(0) == 0);
-    assert!(id.index() >= MAX_CPUS && task.affinity == 1 && task.state == RUNNABLE);
+    assert!(task.affinity == CpuMask::single(0) && task.state == RUNNABLE);
     task.state = UNUSED;
 }
 
@@ -250,7 +286,7 @@ pub(crate) fn timer_switch(cpu: usize, saved_stack: usize, fpu_saved: *const u8)
 
     state.ticks = state.ticks.wrapping_add(1);
     let current = state.cpus[cpu].current;
-    if current >= MAX_TASKS {
+    if current >= state.tasks.len() {
         return SwitchContext {
             stack: saved_stack,
             fpu_state: fpu_saved as usize,
@@ -292,10 +328,10 @@ pub(crate) fn timer_switch(cpu: usize, saved_stack: usize, fpu_saved: *const u8)
     let mut best: Option<(usize, (u8, u8, usize))> = None;
 
     for (index, task) in state.tasks.iter().enumerate() {
-        if task.state != RUNNABLE || task.affinity & (1 << cpu) == 0 {
+        if task.state != RUNNABLE || !task.affinity.contains(cpu) {
             continue;
         }
-        if overloaded && task.affinity != 1 << cpu {
+        if overloaded && task.affinity != CpuMask::single(cpu) {
             continue;
         }
         // Кортежи сравниваются слева направо. При равном приоритете предпочитаем
@@ -340,7 +376,7 @@ fn core_loads(state: &SchedulerState) -> [usize; MAX_CPUS] {
 }
 
 /// Return a bit mask of CPUs currently registered with the scheduler.
-pub fn online_cpu_mask() -> u64 {
+pub fn online_cpu_mask() -> CpuMask {
     let _lock = SchedulerLock::acquire();
     state_mut().online_mask
 }

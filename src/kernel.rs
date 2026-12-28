@@ -221,8 +221,8 @@ fn probe_b() -> ! {
 }
 
 fn check_scheduler() {
-    let a = scheduler::spawn(probe_a, 1).expect("spawn scheduler probe A");
-    let b = scheduler::spawn(probe_b, 1).expect("spawn scheduler probe B");
+    let a = scheduler::spawn(probe_a, scheduler::CpuMask::single(0)).expect("spawn scheduler probe A");
+    let b = scheduler::spawn(probe_b, scheduler::CpuMask::single(0)).expect("spawn scheduler probe B");
     let deadline = timer::ticks() + 100;
     loop {
         let a_runs = PROBE_A.load(Ordering::Relaxed);

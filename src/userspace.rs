@@ -24,7 +24,7 @@ unsafe extern "C" {
     static user_elf_end: u8;
     static std_elf_start: u8;
     static std_elf_end: u8;
-    pub(crate) fn user_tss_init(cpu: usize);
+    pub(crate) fn user_tss_init(cpu: usize, irq_top: usize);
     fn user_enter(entry: u64, stack: u64, root: u64, argc: usize, argv: u64) -> i64;
     fn user_leave(status: i64) -> !;
 }
@@ -35,7 +35,7 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
         return;
     }
     unsafe {
-        user_tss_init(0);
+        user_tss_init(0, 0);
     }
     let info = unsafe { MultibootInfo::try_from_addr(multiboot_info_addr) }
         .expect("boot information has already been validated");
@@ -102,15 +102,18 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
         let path = b"/bin/thread-test";
         match load_image(path, core::iter::once(path.as_slice())) {
             Ok(image) if smp_test => {
-                let peers = (1..user_tasks::MAX_TASKS)
+                let peers = (1..12)
                     .map(|_| {
                         load_image(path, core::iter::once(path.as_slice()))
                             .unwrap_or_else(|_| panic!("SMP test ELF"))
                     })
                     .collect();
-                report("smp-test", Ok(user_tasks::run_session(image, peers)));
+                report("smp-test", Ok(user_tasks::run_session(image, peers, true)));
             }
-            Ok(image) => report("thread-test", Ok(user_tasks::run(image))),
+            Ok(image) => report(
+                "thread-test",
+                Ok(user_tasks::run_session(image, alloc::vec::Vec::new(), true)),
+            ),
             Err(error) => debug::log(
                 Level::Error,
                 format_args!("thread-test failed to load ({error})"),
@@ -243,6 +246,9 @@ pub(crate) fn abort() -> ! {
 #[unsafe(no_mangle)]
 extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
     let managed = user_tasks::active();
+    if managed {
+        user_tasks::enter_kernel();
+    }
     let terminal = managed && user_tasks::attached_to_terminal();
     frame.rax = match frame.rax {
         0 if terminal => tty::write(frame.rdi, frame.rsi) as u64,
@@ -317,6 +323,7 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
             vm::with_active_space(|s| s.mmap(frame.rdi, frame.rsi, frame.rdx, frame.rcx)) as u64
         }
         process_abi::MUNMAP => vm::with_active_space(|s| s.munmap(frame.rdi, frame.rsi)) as u64,
+        process_abi::CPU_COUNT => crate::smp::online_count().max(1) as u64,
         process_abi::THREAD_START..=process_abi::THREAD_SLOT if managed => {
             user_tasks::thread_call(frame, fpu) as u64
         }
@@ -332,6 +339,9 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
         process_abi::IPC_RECEIVE if managed => user_tasks::receive(frame, fpu) as u64,
         _ => (-38i64) as u64,
     };
+    if managed {
+        user_tasks::leave_kernel();
+    }
 }
 
 fn run_child(path: u64, path_len: u64, args: u64, args_len: u64) -> i64 {

@@ -55,7 +55,7 @@ gdt64:
     dq 0x00AFFA000000FFFF         ; ring 3 code, selector 0x1B
     dq 0x00CFF2000000FFFF         ; ring 3 data, selector 0x23
 .tss:
-    times 8 dq 0, 0 ; one TSS per logical CPU
+    times 256 dq 0, 0 ; one TSS per logical CPU
 .pointer:
     dw $ - gdt64 - 1
     dq gdt64
@@ -422,6 +422,16 @@ ap_long_mode:
     mov fs, ax
     mov gs, ax
     mov ss, ax
+    ; The heap-backed AP stack can already have NX set by the BSP.
+    mov eax, 0x80000001
+    cpuid
+    bt edx, 20
+    jnc .stack_ready
+    mov ecx, 0xc0000080
+    rdmsr
+    bts eax, 11
+    wrmsr
+.stack_ready:
     mov rsp, [abs 0x8000 + ap_trampoline_stack - ap_trampoline_start]
     fninit
     mov edi, [abs 0x8000 + ap_trampoline_apic_id - ap_trampoline_start]
@@ -457,7 +467,7 @@ ap_trampoline_end:
 bits 64
 section .bss
 alignb 16
-user_tss: resb 8 * 128
+user_tss: resb 256 * 128
 alignb 16
 user_interrupt_stack: resb 131072
 user_interrupt_stack_top:
@@ -466,7 +476,7 @@ child_interrupt_stack_top:
 grandchild_interrupt_stack: resb 131072
 grandchild_interrupt_stack_top:
 great_grandchild_interrupt_stack: resb 131072
-ap_irq_stacks: resb 7 * 131072
+
 
 section .rodata
 align 16
@@ -522,10 +532,7 @@ user_tss_init:
     lea rax, [rel user_interrupt_stack_top]
     test edi, edi
     jz .stack
-    mov eax, edi
-    shl eax, 17
-    lea r11, [rel ap_irq_stacks]
-    add rax, r11
+    mov rax, rsi ; per-AP interrupt stack top
 .stack:
     lea r11, [rel gdt64.tss]
     shl edi, 4

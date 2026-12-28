@@ -17,7 +17,7 @@ avoid indefinite starvation. This is a compact MLFQ policy, not a complete
 implementation of Windows scheduling: it has no user/kernel priority classes,
 priority boosts, wait queues, or blocking/yield system calls.
 
-The scheduler currently scans a fixed task table rather than maintaining
+The scheduler currently scans a growable task table rather than maintaining
 separate queue data structures. At each scheduling interrupt it selects the
 best eligible runnable task.
 
@@ -42,10 +42,15 @@ The affinity argument is a bit mask: bit `n` permits execution on logical CPU
 mask with no online CPU is rejected. The returned `TaskId` exposes its table
 index through `index()`.
 
-There are eight CPU context slots and 32 task slots total. The first eight task
-slots are reserved for per-CPU boot/idle contexts, leaving at most 24 spawned
-tasks. Each spawned task has an 8 KiB stack and a saved 512-byte FPU/SSE
-context. Tasks are kernel-mode only and have no independent page tables.
+The kernel allocates a boot context for each CPU during registration.
+Spawned tasks have an 8 KiB stack and 512 bytes of saved FPU/SSE state.
+Each context has a stable heap address so table growth preserves stack and
+FPU pointers. Use `CpuMask::single(n)` to pin a task to logical CPU n.
+
+User processes and threads have separate growable tables. The session
+scheduler assigns individual ready threads to CPUs, including multiple
+threads from a single address space. Syscalls and page faults serialize
+within each process. Exit defers cleanup until all CPUs leave that process.
 
 ## SMP and load distribution
 
@@ -53,8 +58,9 @@ The SMP boot path in `src/smp.rs` reads the Multiboot2 ACPI RSDP, locates the
 MADT, enables the local APIC, and starts available application processors.
 Scheduling interrupts on the bootstrap processor send fixed IPIs to online
 APs; each CPU then makes its own scheduling decision. The implementation is
-limited to eight logical CPUs and legacy xAPIC IDs representable in the
-destination field.
+limited by physical xAPIC addressing. IDs 0 through 254 are usable and
+0xff is the broadcast destination. Each AP receives a kernel stack and an
+interrupt stack at startup.
 
 When a task is eligible on multiple CPUs, the scheduler prefers the CPU on
 which it last ran to retain cache locality. It counts assigned tasks per CPU

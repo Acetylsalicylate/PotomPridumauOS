@@ -1,7 +1,3 @@
-//! SMP scheduling with one CPU owner per address space.
-//! При переключении ядро возвращается на загрузочный стек. Поэтому следующий
-//! поток может безопасно использовать тот же стек прерываний.
-
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
@@ -11,8 +7,8 @@ use crate::process_abi::{MAX_MESSAGE_BYTES, RUN_FAULT, WAIT_PENDING};
 use crate::vm::{self, UserSpace};
 use crate::{audio, fs, timer, tty};
 
-pub(crate) const MAX_TASKS: usize = 8;
-use crate::process_abi::{self as abi, THREAD_LIMIT};
+use crate::process_abi as abi;
+use alloc::vec::Vec;
 mod threads;
 pub(crate) use threads::thread_call;
 const MAILBOX_CAPACITY: usize = 32;
@@ -73,32 +69,15 @@ struct Message {
     bytes: [u8; MAX_MESSAGE_BYTES],
 }
 
-impl Message {
-    const EMPTY: Self = Self {
-        sender: 0,
-        length: 0,
-        bytes: [0; MAX_MESSAGE_BYTES],
-    };
-}
-
-struct Mailboxes(UnsafeCell<[[Message; MAILBOX_CAPACITY]; MAX_TASKS]>);
-
-// Access only while holding the session lock.
-unsafe impl Sync for Mailboxes {}
-
-static MESSAGES: Mailboxes = Mailboxes(UnsafeCell::new(
-    [const { [const { Message::EMPTY }; MAILBOX_CAPACITY] }; MAX_TASKS],
-));
-
 #[derive(Default)]
 struct Inbox {
-    head: usize,
-    len: usize,
+    queue: alloc::collections::VecDeque<Message>,
 }
 
 // Адресное пространство и почтовый ящик общие для всех потоков процесса.
 // status хранит результат всего процесса, даже если потоков уже не осталось.
 struct Process {
+    shared: Option<SharedRegion>,
     path: [u8; 96],
     started: u64,
     cycles: u64,
@@ -107,8 +86,9 @@ struct Process {
     terminal: Option<u32>,
     space: Option<alloc::sync::Arc<UserSpace>>,
     status: Option<i64>,
-    threads: [Option<Thread>; THREAD_LIMIT],
+    threads: Vec<Option<Thread>>,
     selected: usize,
+    kernel_owner: Option<usize>,
     next_tid: u64,
     inbox: Inbox,
 }
@@ -116,6 +96,7 @@ struct Process {
 // TID сохраняет смысл после выхода до получения результата через join.
 // Индекс в массиве threads можно повторно выдать другому потоку.
 struct Thread {
+    owner: Option<usize>,
     tid: u64,
     stack: Option<(u64, u64)>,
     detached: bool,
@@ -126,7 +107,7 @@ struct Thread {
 
 impl Process {
     fn new(pid: u32, parent: Option<u32>, image: Image) -> Self {
-        let mut threads = [const { None }; THREAD_LIMIT];
+        let mut threads = alloc::vec![None::<Thread>];
         threads[0] = Some(Thread::new(
             1,
             image.entry,
@@ -136,6 +117,8 @@ impl Process {
             None,
         ));
         Self {
+            shared: None,
+            kernel_owner: None,
             pid,
             parent,
             path: image.path,
@@ -145,7 +128,7 @@ impl Process {
             space: Some(alloc::sync::Arc::new(image.space)),
             status: None,
             threads,
-            selected: THREAD_LIMIT - 1,
+            selected: 0,
             next_tid: 2,
             inbox: Inbox::default(),
         }
@@ -174,14 +157,14 @@ fn shared_address(slot: usize) -> u64 {
 }
 
 struct Session {
-    shared: [Option<SharedRegion>; MAX_TASKS],
-    tasks: [Option<Process>; MAX_TASKS],
+    tasks: Vec<Option<Process>>,
     current: [Option<usize>; MAX_CPUS],
     next: usize,
     test_remaining: usize,
     test_failed: bool,
-    test_cpus: u64,
+    test_cpus: crate::scheduler::CpuMask,
     test_peak: usize,
+    thread_peak: usize,
     next_pid: u32,
     foreground: Option<u32>,
 }
@@ -194,10 +177,18 @@ impl Session {
     }
 
     fn add(&mut self, parent: Option<u32>, image: Image) -> Result<u32, i64> {
-        let index = self.tasks.iter().position(Option::is_none).ok_or(-11i64)?;
+        let index = self
+            .tasks
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(self.tasks.len());
+        if index == self.tasks.len() {
+            self.tasks.try_reserve(1).map_err(|_| -12i64)?;
+            self.tasks.push(None);
+        }
         let pid = self.next_pid;
         self.next_pid = pid.checked_add(1).ok_or(-11i64)?;
-        fs::prepare_task(index);
+        fs::prepare_task(index)?;
         self.tasks[index] = Some(Process::new(pid, parent, image));
         Ok(pid)
     }
@@ -207,6 +198,17 @@ impl Session {
     }
 
     fn complete_switch(&mut self, slot: usize) {
+        let id = cpu();
+        let task = self.tasks[slot].as_mut().unwrap();
+        if task.kernel_owner == Some(id) {
+            task.kernel_owner = None;
+        }
+        for thread in task.threads.iter_mut().flatten() {
+            if thread.owner == Some(id) {
+                thread.owner = None;
+                break;
+            }
+        }
         self.current[cpu()] = None;
         let Some(status) = self.tasks[slot].as_ref().unwrap().status else {
             return;
@@ -223,7 +225,8 @@ impl Session {
         let (pid, parent) = (task.pid, task.parent);
         // The exited task's address space is no longer active.
         task.status = Some(status);
-        task.threads.fill_with(|| None);
+        task.threads = Vec::new();
+        task.inbox = Inbox::default();
         task.space = None;
         fs::reset_task(slot);
         audio::reset_process(pid);
@@ -232,7 +235,7 @@ impl Session {
         }
         if tty::shell() == Some(pid) {
             tty::close();
-            for child in 0..MAX_TASKS {
+            for child in 0..self.tasks.len() {
                 if self.tasks[child]
                     .as_ref()
                     .is_some_and(|task| task.terminal == Some(pid) && task.space.is_some())
@@ -284,14 +287,14 @@ fn cpu() -> usize {
 unsafe impl Sync for SessionCell {}
 
 static SESSION: SessionCell = SessionCell(UnsafeCell::new(Session {
-    shared: [const { None }; MAX_TASKS],
-    tasks: [const { None }; MAX_TASKS],
+    tasks: Vec::new(),
     current: [None; MAX_CPUS],
     next: 0,
     test_remaining: 0,
     test_failed: false,
-    test_cpus: 0,
+    test_cpus: crate::scheduler::CpuMask::EMPTY,
     test_peak: 0,
+    thread_peak: 0,
     next_pid: 1,
     foreground: None,
 }));
@@ -302,19 +305,20 @@ fn with_session<T>(operation: impl FnOnce(&mut Session) -> T) -> T {
 }
 
 pub(crate) fn run(image: Image) -> i64 {
-    run_session(image, alloc::vec::Vec::new())
+    run_session(image, Vec::new(), false)
 }
 
-pub(crate) fn run_session(image: Image, peers: alloc::vec::Vec<Image>) -> i64 {
+pub(crate) fn run_session(image: Image, peers: Vec<Image>, test: bool) -> i64 {
     unsafe { asm!("cli", options(nomem, nostack)) };
     with_session(|session| {
         assert!(session.tasks.iter().all(Option::is_none));
         session.next = 0;
+        session.thread_peak = 0;
+        session.test_failed = false;
         session.add(None, image).expect("initial task");
         if !peers.is_empty() {
             session.test_remaining = peers.len() + 1;
-            session.test_failed = false;
-            session.test_cpus = 0;
+            session.test_cpus = crate::scheduler::CpuMask::EMPTY;
             session.test_peak = 0;
             for peer in peers {
                 session.add(None, peer).expect("SMP test process");
@@ -328,16 +332,31 @@ pub(crate) fn run_session(image: Image, peers: alloc::vec::Vec<Image>) -> i64 {
         unsafe { asm!("sti; hlt; cli", options(nostack)) };
     }
     let status = with_session(|s| {
-        if s.test_cpus != 0 {
+        if test {
+            debug::log(
+                Level::Info,
+                format_args!("Peak CPUs in one process: {}", s.thread_peak),
+            );
+            if s.test_cpus == crate::scheduler::CpuMask::EMPTY
+                && crate::smp::online_count() > 1
+                && s.thread_peak < 2
+            {
+                s.test_failed = true;
+            }
+        }
+        if s.test_cpus != crate::scheduler::CpuMask::EMPTY {
             let mask = s.test_cpus;
             debug::log(
                 Level::Info,
-                format_args!("SMP userspace CPU mask {mask:#x}, peak {}", s.test_peak),
+                format_args!("SMP userspace CPU mask {mask:x?}, peak {}", s.test_peak),
             );
-            s.test_cpus = 0;
+            s.test_cpus = crate::scheduler::CpuMask::EMPTY;
             if s.test_failed || (crate::smp::online_count() > 1 && s.test_peak < 2) {
                 return 1;
             }
+        }
+        if test && s.test_failed {
+            return 1;
         }
         s.tasks[0].as_ref().unwrap().status.unwrap()
     });
@@ -349,7 +368,7 @@ pub(crate) fn run_session(image: Image, peers: alloc::vec::Vec<Image>) -> i64 {
             *task = None;
             fs::reset_task(slot);
         }
-        session.shared = [const { None }; MAX_TASKS];
+        session.tasks.clear();
         session.foreground = None;
     });
     tty::close();
@@ -367,12 +386,9 @@ pub(crate) fn dispatch(id: usize) {
                 return None;
             }
             let now = timer::ticks();
-            for offset in 0..MAX_TASKS {
-                let slot = (s.next + offset) % MAX_TASKS;
-                // Only the current owner may touch the process page tables.
-                if s.current.contains(&Some(slot)) {
-                    continue;
-                }
+            let count = s.tasks.len();
+            for offset in 0..s.tasks.len() {
+                let slot = (s.next + offset) % count;
                 let Some(task) = &mut s.tasks[slot] else {
                     continue;
                 };
@@ -382,7 +398,10 @@ pub(crate) fn dispatch(id: usize) {
                 if let Some(index) = task.schedule(now) {
                     let thread = task.threads[index].as_ref().unwrap();
                     s.current[id] = Some(slot);
-                    s.next = (slot + 1) % MAX_TASKS;
+                    s.thread_peak = s
+                        .thread_peak
+                        .max(s.current.iter().filter(|x| **x == Some(slot)).count());
+                    s.next = (slot + 1) % count;
                     return Some((
                         slot,
                         thread.frame,
@@ -411,9 +430,11 @@ pub(crate) fn dispatch(id: usize) {
             let task = s.tasks[slot].as_mut().unwrap();
             task.cycles = task.cycles.wrapping_add(elapsed);
             if s.test_remaining != 0 {
-                s.test_cpus |= 1 << id;
+                s.test_cpus.insert(id);
                 s.test_peak = s.test_peak.max(s.current.iter().flatten().count());
-                if let Some(status) = task.status {
+                if let Some(status) = task.status
+                    && s.current.iter().filter(|x| **x == Some(slot)).count() == 1
+                {
                     s.test_failed |= status != 0;
                     s.test_remaining -= 1;
                     if s.test_remaining == 0 {
@@ -428,6 +449,26 @@ pub(crate) fn dispatch(id: usize) {
     }
 }
 
+// The owner keeps validation and use of user addresses in one critical
+// section. A blocking syscall bypasses leave_kernel via user_leave, so
+// complete_switch also releases ownership once the kernel CR3 is restored.
+pub(crate) fn enter_kernel() {
+    let id = cpu();
+    while !with_session(|s| {
+        let task = s.current();
+        if task.kernel_owner.is_some() {
+            return false;
+        }
+        task.kernel_owner = Some(id);
+        true
+    }) {
+        crate::smp::poll_tlb();
+        core::hint::spin_loop();
+    }
+}
+pub(crate) fn leave_kernel() {
+    with_session(|s| s.current().kernel_owner = None);
+}
 pub(crate) fn active() -> bool {
     with_session(|session| session.current[cpu()].is_some())
 }
@@ -517,7 +558,9 @@ pub(crate) fn terminate(pid: u64) -> i64 {
 // Здесь ещё активен CR3 завершающейся задачи. Освобождение её таблиц
 // отложено до возврата в планировщик через user_leave.
 pub(crate) fn exit(status: i64) -> ! {
-    with_session(|session| session.current().status = Some(status));
+    with_session(|session| {
+        session.current().status.get_or_insert(status);
+    });
     unsafe { user_leave(0) }
 }
 
@@ -527,7 +570,7 @@ fn suspend(frame: &UserFrame, fpu: &FxState, state: State) -> ! {
     with_session(|session| {
         // Recheck under the same lock as the transition to sleep.
         let state = match state {
-            State::Receive if session.current().inbox.len != 0 => State::Ready,
+            State::Receive if !session.current().inbox.queue.is_empty() => State::Ready,
             State::Wait(pid)
                 if session
                     .index(pid)
@@ -538,7 +581,7 @@ fn suspend(frame: &UserFrame, fpu: &FxState, state: State) -> ! {
             other => other,
         };
         let task = session.current();
-        let task = task.threads[task.selected].as_mut().unwrap();
+        let task = task.running_mut();
         task.frame = *frame;
         task.fpu = *fpu;
         task.state = state;
@@ -579,7 +622,7 @@ pub(crate) fn wait(frame: &mut UserFrame, fpu: &FxState) -> i64 {
         if let Some(status) = task.status.filter(|_| task.space.is_none()) {
             // После выхода клиента буфер ещё доступен композитору. Сначала снимаем
             // это отображение, затем разрешаем SharedPages вернуть фреймы аллокатору.
-            if let Some(region) = &session.shared[slot] {
+            if let Some(region) = &session.tasks[slot].as_ref().unwrap().shared {
                 if region.mapped
                     && session.tasks[0]
                         .as_ref()
@@ -592,7 +635,6 @@ pub(crate) fn wait(frame: &mut UserFrame, fpu: &FxState) -> i64 {
                 {
                     return -14;
                 }
-                session.shared[slot] = None;
             }
             session.tasks[slot] = None;
             return if status == i64::MIN {
@@ -626,15 +668,17 @@ pub(crate) fn send(pid: u64, address: u64, length: u64) -> i64 {
                 return Err(-3);
             }
             let inbox = &mut receiver.inbox;
-            if inbox.len == MAILBOX_CAPACITY {
+            if inbox.queue.len() == MAILBOX_CAPACITY {
                 return Err(-11);
             }
-            let queue_slot = (inbox.head + inbox.len) % MAILBOX_CAPACITY;
-            let message = unsafe { &mut (*MESSAGES.0.get())[index][queue_slot] };
-            message.sender = sender;
-            message.length = bytes.len();
+            inbox.queue.try_reserve(1).map_err(|_| -12i64)?;
+            let mut message = Message {
+                sender,
+                length: bytes.len(),
+                bytes: [0; MAX_MESSAGE_BYTES],
+            };
             message.bytes[..bytes.len()].copy_from_slice(bytes);
-            inbox.len += 1;
+            inbox.queue.push_back(message);
             receiver.wake(|s| matches!(s, State::Receive), 1);
             Ok(0)
         })
@@ -651,12 +695,11 @@ pub(crate) fn receive(frame: &mut UserFrame, fpu: &FxState) -> i64 {
         return -14;
     }
     let result = with_session(|session| {
-        let slot = session.current[cpu()].unwrap();
         let inbox = &mut session.current().inbox;
-        if inbox.len == 0 {
+        if inbox.queue.is_empty() {
             return 0;
         }
-        let message = unsafe { &(*MESSAGES.0.get())[slot][inbox.head] };
+        let message = inbox.queue.front().unwrap();
         let length = message.length;
         if length as u64 > capacity {
             return -90;
@@ -665,8 +708,7 @@ pub(crate) fn receive(frame: &mut UserFrame, fpu: &FxState) -> i64 {
             core::ptr::copy_nonoverlapping(message.bytes.as_ptr(), address as *mut u8, length);
             (sender as *mut u32).write_unaligned(message.sender);
         }
-        inbox.head = (inbox.head + 1) % MAILBOX_CAPACITY;
-        inbox.len -= 1;
+        inbox.queue.pop_front();
         length as i64
     });
     if result == 0 && blocking != 0 {
@@ -690,7 +732,7 @@ pub(crate) fn shared_create(bytes: u64) -> i64 {
         if task.parent != Some(compositor.pid) || session.foreground == Some(task.pid) {
             return -13;
         }
-        if let Some(region) = &session.shared[slot] {
+        if let Some(region) = &session.tasks[slot].as_ref().unwrap().shared {
             return if region.bytes == bytes {
                 shared_address(slot) as i64
             } else {
@@ -709,7 +751,7 @@ pub(crate) fn shared_create(bytes: u64) -> i64 {
             return -12;
         }
         // Install the reader alias on its owning CPU during lookup.
-        session.shared[slot] = Some(SharedRegion {
+        session.tasks[slot].as_mut().unwrap().shared = Some(SharedRegion {
             bytes,
             mapped: false,
             _pages: pages,
@@ -729,11 +771,17 @@ pub(crate) fn shared_lookup(pid: u64, bytes: u64) -> i64 {
         let Some(slot) = session.index(pid) else {
             return -3;
         };
-        match &mut session.shared[slot] {
+        let reader = session.tasks[0]
+            .as_ref()
+            .unwrap()
+            .space
+            .as_ref()
+            .unwrap()
+            .clone();
+        match &mut session.tasks[slot].as_mut().unwrap().shared {
             Some(region) if region.bytes as u64 == bytes => {
                 let address = shared_address(slot);
                 if !region.mapped {
-                    let reader = session.tasks[0].as_ref().unwrap().space.as_ref().unwrap();
                     if reader.map_shared(address, &region._pages, false).is_err() {
                         return -12;
                     }
@@ -762,6 +810,7 @@ struct ProcessInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Snapshot {
     tsc: u64,
     uptime_ns: u64,
@@ -770,11 +819,14 @@ struct Snapshot {
     free: u32,
     cpus: u32,
     usb: u32,
-    tasks: [ProcessInfo; MAX_TASKS],
+    tasks: [ProcessInfo; 8],
 }
 
 pub(crate) fn snapshot(address: u64, length: u64) -> i64 {
-    if length != size_of::<Snapshot>() as u64 {
+    // One record preserves the original ABI. Larger buffers receive an
+    // array of records and the number needed for a complete sample.
+    let stride = size_of::<Snapshot>();
+    if length == 0 || !length.is_multiple_of(stride as u64) {
         return -22;
     }
     fs::with_output(address, length, |out| {
@@ -785,41 +837,55 @@ pub(crate) fn snapshot(address: u64, length: u64) -> i64 {
         data.disks = fs::mounted_bytes();
         data.frames = crate::mem::MANAGED_FRAMES.load(core::sync::atomic::Ordering::Relaxed) as u32;
         data.free = crate::mem::free_frame_count().map_err(|_| -5i64)? as u32;
-        data.cpus = crate::smp::online_count() as u32;
+        data.cpus = crate::smp::online_count().max(1) as u32;
         data.usb = crate::usb::device_count() as u32;
         with_session(|session| {
-            for (slot, task) in session.tasks.iter().enumerate() {
-                let Some(task) = task else { continue };
-                let Some(space) = &task.space else { continue };
-                data.tasks[slot] = ProcessInfo {
-                    cycles: task.cycles,
-                    started_ns: task.started,
-                    pid: task.pid,
-                    parent: task.parent.unwrap_or(0),
-                    private_pages: space.private_pages.load(Ordering::Relaxed),
-                    descriptors: fs::descriptor_count(slot),
-                    shared_pages: session.shared[slot]
-                        .as_ref()
-                        .map_or(0, |s| s.bytes.div_ceil(vm::PAGE_SIZE) as u32),
-                    state: task
-                        .threads
-                        .iter()
-                        .flatten()
-                        .map(|t| match t.state {
-                            State::Ready => 1,
-                            State::Sleep(_) => 2,
-                            State::Wait(_) | State::Join(_) | State::Word(..) => 3,
-                            State::Receive => 4,
-                            State::Done(_) => u32::MAX,
-                        })
-                        .min()
-                        .unwrap_or(0),
-                    path: task.path,
-                };
+            let width = data.tasks.len();
+            let needed = session.tasks.len().div_ceil(width);
+            for (batch, buffer) in out.chunks_exact_mut(stride).take(needed).enumerate() {
+                data.tasks = unsafe { core::mem::zeroed() };
+                let first = batch * width;
+                for (i, task) in session.tasks[first..].iter().take(width).enumerate() {
+                    let slot = first + i;
+                    let Some(task) = task else { continue };
+                    let Some(space) = &task.space else { continue };
+                    data.tasks[i] = ProcessInfo {
+                        cycles: task.cycles,
+                        started_ns: task.started,
+                        pid: task.pid,
+                        parent: task.parent.unwrap_or(0),
+                        private_pages: space.private_pages.load(Ordering::Relaxed),
+                        descriptors: fs::descriptor_count(slot),
+                        shared_pages: task
+                            .shared
+                            .as_ref()
+                            .map_or(0, |s| s.bytes.div_ceil(vm::PAGE_SIZE) as u32),
+                        state: task
+                            .threads
+                            .iter()
+                            .flatten()
+                            .map(|t| match t.state {
+                                State::Ready => 1,
+                                State::Sleep(_) => 2,
+                                State::Wait(_) | State::Join(_) | State::Word(..) => 3,
+                                State::Receive => 4,
+                                State::Done(_) => u32::MAX,
+                            })
+                            .min()
+                            .unwrap_or(0),
+                        path: task.path,
+                    };
+                }
+                unsafe {
+                    buffer.as_mut_ptr().cast::<Snapshot>().write_unaligned(data);
+                }
             }
-        });
-        unsafe { out.as_mut_ptr().cast::<Snapshot>().write_unaligned(data) };
-        Ok(0)
+            Ok(if out.len() == stride {
+                0
+            } else {
+                needed as i64
+            })
+        })
     })
     .unwrap_or_else(|e| e)
 }

@@ -34,4 +34,4 @@ pub const THREAD_YIELD: u64 = 69;
 pub const WAIT_WORD: u64 = 70;
 pub const SIGNAL_WORD: u64 = 71;
 pub const THREAD_SLOT: u64 = 72;
-pub const THREAD_LIMIT: usize = 8;
+pub const CPU_COUNT: u64 = 73;

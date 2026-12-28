@@ -43,7 +43,8 @@ const APIC_LVT_LINT0: usize = 0x350;
 const APIC_LVT_LINT1: usize = 0x360;
 const APIC_ENABLE: u64 = 1 << 11;
 const X2APIC_ENABLE: u64 = 1 << 10;
-const MAX_APIC_ID: u32 = u8::MAX as u32;
+// Destination 0xff is broadcast in physical xAPIC mode.
+const MAX_APIC_ID: u32 = u8::MAX as u32 - 1;
 const AP_STACK_WORDS: usize = 16384;
 const TRAMPOLINE_ADDRESS: usize = 0x8000;
 const TRAMPOLINE_PAGE_SIZE: usize = 4096;
@@ -57,7 +58,8 @@ static APIC_PHYSICAL_BASE: AtomicU64 = AtomicU64::new(0);
 static APIC_COUNT: AtomicUsize = AtomicUsize::new(0);
 static APIC_IDS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(u32::MAX) }; MAX_CPUS];
 static AP_ONLINE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
-static mut AP_STACKS: [[u64; AP_STACK_WORDS]; MAX_CPUS] = [[0; AP_STACK_WORDS]; MAX_CPUS];
+// Reserve both stacks before sending INIT. APs remain online until shutdown.
+static IRQ_TOP: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
 
 unsafe extern "C" {
     static ap_trampoline_start: u8;
@@ -157,7 +159,7 @@ pub fn broadcast_schedule_ipi() {
     if APIC_BASE.load(Ordering::Acquire) == 0 {
         return;
     }
-    for cpu in 1..MAX_CPUS {
+    for cpu in 1..online_count() {
         if AP_ONLINE[cpu].load(Ordering::Acquire) {
             let apic_id = APIC_IDS[cpu].load(Ordering::Acquire);
             let _ = send_ipi(apic_id, SCHEDULE_VECTOR);
@@ -202,7 +204,7 @@ pub extern "C" fn ap_main(apic_id: u32) -> ! {
     if scheduler::register_cpu(cpu).is_err() {
         ap_halt();
     }
-    unsafe { crate::userspace::user_tss_init(cpu) };
+    unsafe { crate::userspace::user_tss_init(cpu, IRQ_TOP[cpu].load(Ordering::Acquire)) };
     AP_ONLINE[cpu].store(true, Ordering::Release);
     APIC_COUNT.fetch_add(1, Ordering::AcqRel);
     loop {
@@ -278,12 +280,23 @@ pub extern "C" fn tlb_handler_inner() {
 /// Вызывается под VmLock. Пока все CPU не подтвердят сброс, следующий
 /// запрос не может перезаписать адрес в ячейке текущего запроса.
 pub(crate) fn shootdown(page: u64) {
+    invalidate(page, None)
+}
+pub(crate) fn shootdown_user(page: u64, space: &vm::UserSpace) {
+    invalidate(page, Some(space))
+}
+fn invalidate(page: u64, space: Option<&vm::UserSpace>) {
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    let _guard = lock(&BUSY);
     if online_count() < 2 {
         return;
     }
     let here = current_cpu_index().expect("online processor");
-    for cpu in 0..MAX_CPUS {
+    for cpu in 0..online_count() {
         if cpu == here || !AP_ONLINE[cpu].load(Ordering::Acquire) {
+            continue;
+        }
+        if space.is_some_and(|s| !vm::active_on(cpu, s)) {
             continue;
         }
         INVALIDATE[cpu].store(page, Ordering::Release);
@@ -317,10 +330,14 @@ fn send_ipi(apic_id: u32, vector: u32) -> bool {
 fn start_processor(cpu: usize, apic_id: u32) -> Result<bool, SmpError> {
     copy_trampoline()?;
     let cr3 = u32::try_from(read_cr3()).map_err(|_| SmpError::InvalidTrampoline)?;
-    let stack = unsafe {
-        let stacks = core::ptr::addr_of_mut!(AP_STACKS);
-        (*stacks)[cpu].as_mut_ptr().add(AP_STACK_WORDS) as usize
-    } & !0xF;
+    let mut stacks = alloc::vec::Vec::<u64>::new();
+    stacks
+        .try_reserve_exact(2 * AP_STACK_WORDS + 2)
+        .map_err(|_| SmpError::ApStartupFailed)?;
+    let base = stacks.as_mut_ptr() as usize;
+    core::mem::forget(stacks);
+    let stack = (base + AP_STACK_WORDS * 8) & !15;
+    IRQ_TOP[cpu].store(stack + AP_STACK_WORDS * 8, Ordering::Release);
     unsafe {
         patch_trampoline(&raw mut ap_trampoline_cr3, cr3);
         patch_trampoline(&raw mut ap_trampoline_stack, stack as u64);

@@ -4,8 +4,7 @@ use crate::sys::pal::abi;
 use crate::time::Duration;
 
 pub fn available_parallelism() -> io::Result<NonZeroUsize> {
-    // В пределах одного процесса одновременно выполняется один поток.
-    Ok(NonZeroUsize::MIN)
+    Ok(NonZeroUsize::new(abi::syscall(CPU_COUNT, 0, 0) as usize).unwrap_or(NonZeroUsize::MIN))
 }
 
 pub fn sleep(duration: Duration) {

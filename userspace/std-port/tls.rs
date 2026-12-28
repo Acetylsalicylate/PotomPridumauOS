@@ -1,22 +1,54 @@
 //! Каждый поток ведёт список использованных ключей TLS. Ссылки на следующие
 //! ключи хранятся в самих записях, поэтому списку не нужна отдельная память.
-use crate::sys::pal::{
-    abi,
-    process_abi::{THREAD_LIMIT, THREAD_SLOT},
-};
+use crate::sys::pal::{abi, process_abi::THREAD_SLOT};
 use core::cell::Cell;
 use core::ptr::null_mut;
 
 pub type Key = &'static LazyKey;
 type Destructor = unsafe extern "C" fn(*mut u8);
-struct Column<T>([Cell<T>; THREAD_LIMIT]);
-// Только владелец слота обращается к своей ячейке. Ядро передаёт слот
-// следующему потоку только после завершения предыдущего.
+use core::sync::atomic::{AtomicPtr, Ordering};
+const CHUNK: usize = 16;
+// Pages live as long as the static key. Slots remain exclusive through cleanup.
+struct Column<T> {
+    cells: [T; CHUNK],
+    next: AtomicPtr<Column<T>>,
+}
 unsafe impl<T: Send> Sync for Column<T> {}
-static HEAD: Column<Option<Key>> = Column([const { Cell::new(None) }; THREAD_LIMIT]);
+impl<T> Column<T> {
+    fn at(&self, i: usize, new: fn() -> Self) -> &T {
+        let mut page = self;
+        for _ in 0..i / CHUNK {
+            let mut p = page.next.load(Ordering::Acquire);
+            if p.is_null() {
+                let candidate = Box::into_raw(Box::new(new()));
+                p = match page.next.compare_exchange(
+                    null_mut(),
+                    candidate,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => candidate,
+                    Err(other) => {
+                        unsafe { drop(Box::from_raw(candidate)) };
+                        other
+                    }
+                };
+            }
+            page = unsafe { &*p };
+        }
+        &page.cells[i % CHUNK]
+    }
+}
+const fn heads() -> Column<Cell<Option<Key>>> {
+    Column {
+        cells: [const { Cell::new(None) }; CHUNK],
+        next: AtomicPtr::new(null_mut()),
+    }
+}
+static HEAD: Column<Cell<Option<Key>>> = heads();
 pub struct LazyKey {
     dtor: Option<Destructor>,
-    entries: [Entry; THREAD_LIMIT],
+    entries: Column<Entry>,
 }
 struct Entry {
     value: Cell<*mut u8>,
@@ -26,20 +58,25 @@ struct Entry {
 unsafe impl Sync for LazyKey {}
 fn slot() -> usize {
     let i = abi::syscall(THREAD_SLOT, 0, 0) as usize;
-    // В синхронном режиме RUN единственный поток использует нулевой слот.
-    if i < THREAD_LIMIT { i } else { 0 }
+    if i == (-38isize) as usize { 0 } else { i }
+}
+const fn entries() -> Column<Entry> {
+    Column {
+        cells: [const {
+            Entry {
+                value: Cell::new(null_mut()),
+                next: Cell::new(None),
+                linked: Cell::new(false),
+            }
+        }; CHUNK],
+        next: AtomicPtr::new(null_mut()),
+    }
 }
 impl LazyKey {
     pub const fn new(dtor: Option<Destructor>) -> Self {
         Self {
             dtor,
-            entries: [const {
-                Entry {
-                    value: Cell::new(null_mut()),
-                    next: Cell::new(None),
-                    linked: Cell::new(false),
-                }
-            }; THREAD_LIMIT],
+            entries: entries(),
         }
     }
     pub fn force(&'static self) -> Key {
@@ -47,13 +84,13 @@ impl LazyKey {
     }
 }
 pub unsafe fn get(key: Key) -> *mut u8 {
-    key.entries[slot()].value.get()
+    key.entries.at(slot(), entries).value.get()
 }
 pub unsafe fn set(key: Key, value: *mut u8) {
     let i = slot();
-    let e = &key.entries[i];
+    let e = key.entries.at(i, entries);
     if !e.linked.replace(true) {
-        e.next.set(HEAD.0[i].replace(Some(key)));
+        e.next.set(HEAD.at(i, heads).replace(Some(key)));
     }
     e.value.set(value);
 }
@@ -62,10 +99,10 @@ pub(crate) fn cleanup() {
     // Деструктор может инициализировать другой ключ, который мы уже прошли.
     // Повторяем обход, пока за полный проход не вызовем ни одного деструктора.
     loop {
-        let mut cursor = HEAD.0[i].get();
+        let mut cursor = HEAD.at(i, heads).get();
         let mut ran = false;
         while let Some(key) = cursor {
-            let e = &key.entries[i];
+            let e = key.entries.at(i, entries);
             cursor = e.next.get();
             if let Some(dtor) = key.dtor {
                 let value = e.value.replace(null_mut());
@@ -80,10 +117,10 @@ pub(crate) fn cleanup() {
         }
     }
     crate::rt::thread_cleanup();
-    while let Some(key) = HEAD.0[i].take() {
-        let e = &key.entries[i];
+    while let Some(key) = HEAD.at(i, heads).take() {
+        let e = key.entries.at(i, entries);
         e.value.set(null_mut());
         e.linked.set(false);
-        HEAD.0[i].set(e.next.take());
+        HEAD.at(i, heads).set(e.next.take());
     }
 }

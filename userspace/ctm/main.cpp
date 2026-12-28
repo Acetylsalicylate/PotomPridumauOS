@@ -34,6 +34,7 @@ struct Row : ProcessInfo {
 
 struct Monitor {
     PotomSnapshot data{};
+    vector<PotomSnapshot> previous;
     PotomPci pci[64]{};
     int devices = 0, page = 0, column = 1, selected = 0, scroll = 0;
     bool tree = false, descending = false, confirm = false, typing = false;
@@ -86,13 +87,24 @@ struct Monitor {
     }
     bool refresh() {
         erase_if(children, [](unsigned pid) { return potom_reap(pid) != 0x100000001L; });
-        PotomSnapshot sample{};
-        if (potom_snapshot(&sample, sizeof sample) < 0)
-            return false;
+        vector<PotomSnapshot> batches(max(size_t(2), previous.size()));
+        for (;;) {
+            long needed = potom_snapshot(batches.data(), batches.size() * sizeof(PotomSnapshot));
+            if (needed <= 0)
+                return false;
+            bool fits = size_t(needed) <= batches.size();
+            batches.resize(needed);
+            if (fits)
+                break;
+        }
+        const auto &sample = batches.front();
         rows.clear();
         double busy = 0;
-        for (auto &t : sample.tasks)
-            if (t.pid) {
+        for (size_t b = 0; b < batches.size(); ++b) {
+            for (size_t i = 0; i < std::size(batches[b].tasks); ++i) {
+                const auto &t = batches[b].tasks[i];
+                if (!t.pid)
+                    continue;
                 Row row{};
                 row.pid = t.pid;
                 row.ppid = t.parent;
@@ -104,15 +116,21 @@ struct Monitor {
                 row.private_bytes = t.private_pages * 4096UL;
                 row.working_set = row.private_bytes + t.shared_pages * 4096UL;
                 row.state = t.state;
-                for (auto &old : data.tasks)
-                    if (old.pid == t.pid && sample.tsc > data.tsc) {
-                        row.cpu_percent = min(100., 100. * (t.cycles - old.cycles) / (sample.tsc - data.tsc));
+                // A live process keeps its slot. A different PID means the slot was reused.
+                if (b < previous.size() && sample.tsc > data.tsc) {
+                    const auto &old = previous[b].tasks[i];
+                    if (old.pid == t.pid) {
+                        const double elapsed = double(sample.tsc - data.tsc) * max(1u, sample.cpus);
+                        row.cpu_percent = min(100., 100. * (t.cycles - old.cycles) / elapsed);
                         row.has_cpu_percent = true;
                         busy += row.cpu_percent;
                     }
+                }
                 rows.push_back(std::move(row));
             }
+        }
         data = sample;
+        previous = std::move(batches);
         rotate(cpu.begin(), cpu.begin() + 1, cpu.end());
         rotate(ram.begin(), ram.begin() + 1, ram.end());
         cpu.back() = min(100u, unsigned(busy + .5));
@@ -217,7 +235,7 @@ struct Monitor {
             descending = c == column ? !descending : c == 3 || c == 4;
             column = c;
         } else if (y < 151) {
-            size_t i = (y - 55) / 12;
+            size_t i = scroll + (y - 55) / 12;
             selected = i < visible.size() ? visible[i].pid : 0;
         } else if (y >= 171) {
             if (typing && x >= 247)
@@ -238,7 +256,9 @@ struct Monitor {
                         column == i ? teal : muted);
         string detail = "Click a process for details";
         int y = 55;
-        for (auto &r : visible) {
+        scroll = min(scroll, max(0, int(visible.size()) - 8));
+        for (int i = scroll; i < min(scroll + 8, int(visible.size())); ++i) {
+            auto &r = visible[i];
             bool active = r.pid == selected;
             if (active) {
                 canvas.fill(3, y, 314, 12, 0x285670);
@@ -272,7 +292,7 @@ struct Monitor {
         canvas.progress(x, 109, 147, 4, values.back(), color);
     }
     void hardware() {
-        canvas.text(8, 31, "BSP tasks  " + number(cpu.back()) + "%", teal);
+        canvas.text(8, 31, "All CPUs  " + number(cpu.back()) + "%", teal);
         canvas.text(165, 31, "RAM pool  " + number(ram.back()) + "%", blue);
         graph(8, cpu, teal);
         graph(165, ram, blue);
@@ -352,8 +372,9 @@ int main() {
                     dirty = true;
                 }
                 pressed = left;
-                if (packet[6] && app.page == 2) {
-                    app.scroll = clamp(app.scroll - int(int8_t(packet[6])), 0, max(0, app.devices - 11));
+                if (packet[6] && app.page != 1) {
+                    int limit = app.page == 2 ? app.devices - 11 : int(app.visible.size()) - 8;
+                    app.scroll = clamp(app.scroll - int(int8_t(packet[6])), 0, max(0, limit));
                     dirty = true;
                 }
             }

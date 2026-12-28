@@ -1,5 +1,3 @@
-//! На каждом кванте процесса выбираем следующий готовый поток по кругу.
-//! The session lock protects transitions. Only one thread per process runs at a time.
 use super::*;
 
 impl Thread {
@@ -12,6 +10,7 @@ impl Thread {
         stack: Option<(u64, u64)>,
     ) -> Self {
         Self {
+            owner: None,
             tid,
             stack,
             detached: false,
@@ -37,12 +36,27 @@ impl Thread {
 
 impl Process {
     fn running(&self) -> &Thread {
-        self.threads[self.selected].as_ref().unwrap()
+        self.threads[self.slot()].as_ref().unwrap()
+    }
+    pub(super) fn running_mut(&mut self) -> &mut Thread {
+        let id = cpu();
+        self.threads
+            .iter_mut()
+            .flatten()
+            .find(|t| t.owner == Some(id))
+            .unwrap()
+    }
+    fn slot(&self) -> usize {
+        let id = cpu();
+        self.threads
+            .iter()
+            .position(|t| t.as_ref().is_some_and(|t| t.owner == Some(id)))
+            .unwrap()
     }
 
     pub(super) fn schedule(&mut self, now: u64) -> Option<usize> {
-        for step in 1..=THREAD_LIMIT {
-            let i = (self.selected + step) % THREAD_LIMIT;
+        for step in 1..=self.threads.len() {
+            let i = (self.selected + step) % self.threads.len();
             let Some(t) = &mut self.threads[i] else {
                 continue;
             };
@@ -55,6 +69,10 @@ impl Process {
                 _ => {}
             }
             if matches!(t.state, State::Ready) {
+                if t.owner.is_some() {
+                    continue;
+                }
+                t.owner = Some(cpu());
                 self.selected = i;
                 return Some(i);
             }
@@ -81,7 +99,11 @@ impl Process {
             .threads
             .iter()
             .position(Option::is_none)
-            .ok_or(-11i64)?;
+            .unwrap_or(self.threads.len());
+        if slot == self.threads.len() {
+            self.threads.try_reserve(1).map_err(|_| -12i64)?;
+            self.threads.push(None);
+        }
         let tid = self.next_tid;
         if tid > i64::MAX as u64 {
             return Err(-11);
@@ -104,8 +126,9 @@ impl Process {
     fn end(&mut self, status: i64) {
         // Мы уже на стеке ядра. Пользовательский стек можно освободить сразу,
         // даже если другой поток заберёт результат значительно позже.
-        let index = self.selected;
+        let index = self.slot();
         let mut t = self.threads[index].take().unwrap();
+        t.owner = None;
         if let Some((base, size)) = t.stack.take() {
             self.space.as_ref().unwrap().release_stack(base, size);
         }
@@ -128,7 +151,7 @@ impl Process {
             .flatten()
             .all(|w| matches!(w.state, State::Done(_)))
         {
-            self.status = Some(status);
+            self.status.get_or_insert(status);
         }
     }
 
@@ -191,7 +214,7 @@ pub(crate) fn thread_call(frame: &mut UserFrame, fpu: &FxState) -> i64 {
             suspend(frame, fpu, State::Join(a))
         }
         abi::THREAD_ID => with_session(|s| s.current().running().tid as i64),
-        abi::THREAD_SLOT => with_session(|s| s.current().selected as i64),
+        abi::THREAD_SLOT => with_session(|s| s.current().slot() as i64),
         abi::THREAD_YIELD => {
             frame.rax = 0;
             suspend(frame, fpu, State::Ready)

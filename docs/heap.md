@@ -14,9 +14,9 @@ tables through the VMM, then calls `heap::initialize()`. Before initialization,
 allocation returns null. A second initialization is reported as
 `HeapError::AlreadyInitialized`.
 
-The heap reserves a 16 MiB virtual range beginning at `0xFFFF_9000_0000_0000`.
+The heap reserves a 128 MiB virtual range beginning at `0xFFFF_9000_0000_0000`.
 The reservation is grown on demand, one 4 KiB frame at a time; it does not
-consume 16 MiB of physical memory at boot. Each growth allocates a frame from
+consume 128 MiB of physical memory at boot. Each growth allocates a frame from
 the PMM and maps it at the next heap virtual address with kernel read/write
 permissions. If mapping fails, the allocator tries to return the frame to the
 PMM and reports a cleanup failure if that return also fails. Exhausting the

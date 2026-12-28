@@ -321,7 +321,7 @@ const FIRST_TASK_SLOT: usize = 4;
 struct Filesystem {
     repo: Option<diskfs::MountedDisk>,
     disk: Option<diskfs::MountedDisk>,
-    processes: [Process; FIRST_TASK_SLOT + crate::user_tasks::MAX_TASKS],
+    processes: alloc::vec::Vec<Process>,
     active: usize,
     selected: [usize; crate::scheduler::MAX_CPUS],
 }
@@ -334,7 +334,7 @@ static PROCESS: ProcessStorage = ProcessStorage {
     state: UnsafeCell::new(Filesystem {
         repo: None,
         disk: None,
-        processes: [const { Process::new() }; FIRST_TASK_SLOT + crate::user_tasks::MAX_TASKS],
+        processes: alloc::vec::Vec::new(),
         active: 0,
         selected: [0; crate::scheduler::MAX_CPUS],
     }),
@@ -344,6 +344,9 @@ fn with_fs<T>(f: impl FnOnce(&mut Filesystem) -> T) -> T {
     let _guard = crate::smp::lock(&PROCESS.busy);
     let cpu = crate::smp::current_cpu_index().unwrap_or(0);
     let fs = unsafe { &mut *PROCESS.state.get() };
+    if fs.processes.is_empty() {
+        fs.processes.resize_with(FIRST_TASK_SLOT, Process::new);
+    }
     fs.active = fs.selected[cpu];
     let result = f(fs);
     fs.selected[cpu] = fs.active;
@@ -364,10 +367,15 @@ fn reset(process: &mut Process) {
     }
 }
 
-pub(crate) fn prepare_task(slot: usize) {
+pub(crate) fn prepare_task(slot: usize) -> Result<(), i64> {
     with_fs(|fs| {
+        if FIRST_TASK_SLOT + slot == fs.processes.len() {
+            fs.processes.try_reserve(1).map_err(|_| -12i64)?;
+            fs.processes.push(Process::new());
+        }
         fs.processes[FIRST_TASK_SLOT + slot].cwd = fs.processes[fs.active].cwd.clone();
-    });
+        Ok(())
+    })
 }
 
 pub(crate) fn select_task(slot: usize) {

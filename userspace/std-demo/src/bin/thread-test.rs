@@ -16,7 +16,10 @@ impl Drop for Local {
 thread_local! {static LOCAL: Local = Local(Cell::new(0));}
 
 fn main() {
-    println!("threads: start");
+    println!(
+        "threads: start, CPUs {}",
+        thread::available_parallelism().unwrap()
+    );
     static STARTED: AtomicBool = AtomicBool::new(false);
     static STOP: AtomicBool = AtomicBool::new(false);
     // Оба потока крутятся без yield. На одном CPU обмен флагами завершится
@@ -36,7 +39,7 @@ fn main() {
 
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let mut handles = Vec::new();
-    for id in 1..=7 {
+    for id in 1..=18 {
         let gate = gate.clone();
         handles.push(thread::spawn(move || {
             LOCAL.with(|v| assert_eq!(v.0.replace(id), 0));
@@ -50,22 +53,21 @@ fn main() {
             LOCAL.with(|v| v.0.get())
         }));
     }
-    assert!(thread::Builder::new().spawn(|| ()).is_err());
     thread::yield_now();
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
     for (i, h) in handles.into_iter().enumerate() {
         assert_eq!(h.join().unwrap(), i + 1);
     }
-    assert_eq!(DROPS.load(SeqCst), 7);
+    assert_eq!(DROPS.load(SeqCst), 18);
     for _ in 0..16 {
         thread::spawn(|| LOCAL.with(|v| assert_eq!(v.0.get(), 0)))
             .join()
             .unwrap();
     }
-    assert_eq!(DROPS.load(SeqCst), 23);
+    assert_eq!(DROPS.load(SeqCst), 34);
     drop(thread::spawn(|| LOCAL.with(|v| v.0.set(42))));
-    while DROPS.load(SeqCst) != 24 {
+    while DROPS.load(SeqCst) != 35 {
         thread::yield_now();
     }
     let (_guard, result) = gate

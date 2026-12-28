@@ -486,7 +486,7 @@ impl Drop for SharedPages {
 }
 
 mod anonymous;
-pub(crate) use anonymous::{resolve_user_page, run_direct, with_active_space};
+pub(crate) use anonymous::{active_on, resolve_user_page, run_direct, with_active_space};
 
 pub(crate) struct UserSpace {
     regions: core::cell::RefCell<Vec<anonymous::Region>>,
@@ -668,11 +668,17 @@ impl UserSpace {
         for i in 0..frames.len() {
             write_entry(table, t + i, 0)?;
             if active {
-                invalidate_page(address + (i * PAGE_SIZE) as u64);
+                let page = address + (i * PAGE_SIZE) as u64;
+                invalidate_page(page);
+                crate::smp::shootdown_user(page, self);
             }
         }
         if (0..ENTRY_COUNT).all(|i| read_entry(table, i) == Ok(0)) {
             write_entry(self.tables[2], d, 0)?;
+            if active {
+                invalidate_page(address);
+                crate::smp::shootdown_user(address, self);
+            }
             mem::free_frame(table).expect("empty shared table");
         }
         Ok(())
