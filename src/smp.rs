@@ -191,6 +191,9 @@ pub fn eoi_local() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn ap_main(apic_id: u32) -> ! {
+    if !crate::fpu::init_secondary() {
+        ap_halt();
+    }
     vm::enable_nx();
     enable_local_apic(APIC_PHYSICAL_BASE.load(Ordering::Acquire));
     unsafe { crate::idt::load() };

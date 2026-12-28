@@ -135,6 +135,42 @@ long_mode_start:
     hlt
     jmp .hang
 
+extern USE_XSAVE
+%define SIMD_SIZE 832
+%define SIMD_OFFSET 64
+
+; Standard format, XCR0=7. Scratch registers EAX, EDX.
+%macro SAVE_SIMD 1
+    cmp byte [rel USE_XSAVE], 0
+    je %%legacy
+    ; XSAVE merges XSTATE_BV and leaves reserved header bytes untouched.
+    xor eax, eax
+%assign header 512
+%rep 8
+    mov [%1 + header], rax
+%assign header header+8
+%endrep
+    mov eax, 7
+    xor edx, edx
+    xsave64 [%1]
+    jmp %%done
+%%legacy:
+    fxsave64 [%1]
+%%done:
+%endmacro
+
+%macro RESTORE_SIMD 1
+    cmp byte [rel USE_XSAVE], 0
+    je %%legacy
+    mov eax, 7
+    xor edx, edx
+    xrstor64 [%1]
+    jmp %%done
+%%legacy:
+    fxrstor64 [%1]
+%%done:
+%endmacro
+
 extern keyboard_handler_inner
 extern mouse_handler_inner
 extern timer_handler_inner
@@ -163,13 +199,13 @@ global %1
 
     ; Align the temporary call stack without losing the interrupted stack pointer.
     mov rax, rsp
-    and rsp, -16
-    sub rsp, 528
+    and rsp, -64
+    sub rsp, SIMD_OFFSET + SIMD_SIZE
     mov [rsp], rax
-    fxsave64 [rsp + 16]
+    SAVE_SIMD rsp + SIMD_OFFSET
     cld
     call %2
-    fxrstor64 [rsp + 16]
+    RESTORE_SIMD rsp + SIMD_OFFSET
     mov rsp, [rsp]
 
     pop r15
@@ -217,17 +253,16 @@ global %1
     push r15
 
     mov rdi, rsp
-    and rsp, -16
-    sub rsp, 528
-    fxsave64 [rsp + 16]
-    lea rsi, [rsp + 16]
+    and rsp, -64
+    sub rsp, SIMD_OFFSET + SIMD_SIZE
+    SAVE_SIMD rsp + SIMD_OFFSET
+    lea rsi, [rsp + SIMD_OFFSET]
     mov rdx, rsp
     cld
     call %2
-    mov rax, [rsp]
-    mov rdx, [rsp + 8]
-    fxrstor64 [rdx]
-    mov rsp, rax
+    mov rcx, [rsp + 8]
+    RESTORE_SIMD rcx
+    mov rsp, [rsp]
 
     pop r15
     pop r14
@@ -287,14 +322,14 @@ extern exception_handler_inner
 %macro CALL_EXCEPTION_HANDLER 0
     ; Pass an aligned stack to Rust while preserving the original exception frame.
     mov rax, rsp
-    and rsp, -16
-    sub rsp, 528
+    and rsp, -64
+    sub rsp, SIMD_OFFSET + SIMD_SIZE
     mov [rsp], rax
-    fxsave64 [rsp + 16]
+    SAVE_SIMD rsp + SIMD_OFFSET
     cld
     call exception_handler_inner
     ; Only a resolved user page fault returns. Skip the CPU error word.
-    fxrstor64 [rsp + 16]
+    RESTORE_SIMD rsp + SIMD_OFFSET
     mov rsp, [rsp]
     jmp restore_fault_frame
 %endmacro
@@ -479,12 +514,12 @@ great_grandchild_interrupt_stack: resb 131072
 
 
 section .rodata
-align 16
+align 64
 initial_user_fpu:
     dw 0x037F
     times 22 db 0
     dd 0x1F80
-    times 484 db 0
+    times SIMD_SIZE - 28 db 0
 
 global builtin_user_start, builtin_user_end
 builtin_user_start:
@@ -574,14 +609,18 @@ user_tss_init:
     push r15
     ; Keep the return context on the caller's stack. A child takes interrupts
     ; on its own stack while the parent's syscall frame is suspended.
-    sub rsp, 544
-    fxsave64 [rsp]
+    mov r11, rdx                 ; user CR3
+    mov rax, rsp
+    and rsp, -64
+    sub rsp, SIMD_SIZE + 64
+    mov [rsp + SIMD_SIZE + 24], rax
+    SAVE_SIMD rsp
     mov rax, cr3
-    mov [rsp + 512], rax
+    mov [rsp + SIMD_SIZE], rax
     mov rax, [r10 + 112]
-    mov [rsp + 520], rax
+    mov [rsp + SIMD_SIZE + 8], rax
     mov r9, [r10 + 4]
-    mov [rsp + 528], r9
+    mov [rsp + SIMD_SIZE + 16], r9
     test rax, rax
     jz %%enter
     ; RUN permits three nested children, each with its own 128 KiB stack.
@@ -594,8 +633,8 @@ user_tss_init:
 global user_enter
 user_enter:                         ; entry, user RSP, user CR3, argc, argv
     SAVE_USER_RETURN
-    fxrstor64 [rel initial_user_fpu]
-    mov cr3, rdx
+    RESTORE_SIMD rel initial_user_fpu
+    mov cr3, r11
     push 0x23
     push rsi
     push 0x202
@@ -619,10 +658,10 @@ user_enter:                         ; entry, user RSP, user CR3, argc, argv
     iretq
 
 global user_resume
-user_resume:                        ; saved frame, FXSAVE state, user CR3
+user_resume:                        ; saved frame, SIMD state, user CR3
     SAVE_USER_RETURN
-    fxrstor64 [rsi]
-    mov cr3, rdx
+    RESTORE_SIMD rsi
+    mov cr3, r11
     mov rsp, rdi
     jmp restore_user_frame
 
@@ -631,14 +670,14 @@ user_leave:                         ; return status to the caller of user_enter
     cli
     LOCAL_TSS
     mov rsp, [r10 + 112]
-    mov rax, [rsp + 512]
+    mov rax, [rsp + SIMD_SIZE]
     mov cr3, rax
-    mov rax, [rsp + 520]
+    mov rax, [rsp + SIMD_SIZE + 8]
     mov [r10 + 112], rax
-    mov rax, [rsp + 528]
+    mov rax, [rsp + SIMD_SIZE + 16]
     mov [r10 + 4], rax
-    fxrstor64 [rsp]
-    add rsp, 544
+    RESTORE_SIMD rsp
+    mov rsp, [rsp + SIMD_SIZE + 24]
     mov rax, rdi
     pop r15
     pop r14
@@ -654,14 +693,14 @@ global user_syscall_stub
 user_syscall_stub:
     PUSH_EXCEPTION_REGISTERS
     mov rdi, rsp
-    and rsp, -16
-    sub rsp, 528
+    and rsp, -64
+    sub rsp, SIMD_OFFSET + SIMD_SIZE
     mov [rsp], rdi
-    fxsave64 [rsp + 16]
-    lea rsi, [rsp + 16]
+    SAVE_SIMD rsp + SIMD_OFFSET
+    lea rsi, [rsp + SIMD_OFFSET]
     cld
     call user_syscall
-    fxrstor64 [rsp + 16]
+    RESTORE_SIMD rsp + SIMD_OFFSET
     mov rsp, [rsp]
 %macro POP_USER_REGISTERS 0
     pop r15

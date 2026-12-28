@@ -1,4 +1,5 @@
 QEMU_RAM ?= 1G
+QEMU_CPU ?= max
 AS      := nasm
 LD      := ld
 CARGO   := cargo
@@ -234,7 +235,7 @@ $(BUILD_DIR)/packages.img $(CLANG_IMG): tools/build-packages.py $(BUILD_DIR)/bin
 	CC="$(CC)" python3 tools/build-packages.py packages "$@" "$(if $(DOOM_ELF),$(DOOM_SRC))" $(if $(filter $(CLANG_IMG),$@),--clang)
 
 run: $(ISO) $(DATA_IMG) $(PACKAGES_IMG)
-	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cdrom $(ISO) -boot order=d -serial stdio -monitor none \
+	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cpu $(QEMU_CPU) -cdrom $(ISO) -boot order=d -serial stdio -monitor none \
 		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" $(PACKAGES_DRIVE) \
 		-audiodev $(AUDIO_BACKEND),id=audio,out.frequency=48000 -device AC97,audiodev=audio
 
@@ -247,11 +248,11 @@ $(DATA_IMG):
 		truncate -s 256M "$$temp"; mkfs.fat -F 32 -n POTOMDATA "$$temp"; ln "$$temp" "$@"
 
 run-fs: $(FS_ISO) $(DATA_IMG) $(PACKAGES_IMG)
-	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cdrom $(FS_ISO) -boot order=d \
+	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cpu $(QEMU_CPU) -cdrom $(FS_ISO) -boot order=d \
 		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" $(PACKAGES_DRIVE) -display none -serial stdio -monitor none
 
 run-usb: $(USB_ISO) $(DATA_IMG) $(PACKAGES_IMG)
-	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cdrom $(USB_ISO) -boot order=d \
+	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cpu $(QEMU_CPU) -cdrom $(USB_ISO) -boot order=d \
 		-device qemu-xhci,id=xhci -drive "file=$(DATA_IMG),format=raw,if=none,id=usbdata" \
 		-device usb-storage,bus=xhci.0,drive=usbdata $(PACKAGES_DRIVE) -display none -serial stdio -monitor none
 
@@ -259,7 +260,7 @@ run-usb-host: $(USB_ISO)
 	python3 tools/run-usb-host.py "$(USB_DISK)" "$(USB_ISO)"
 
 run-gui: $(GUI_ISO)
-	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cdrom $(GUI_ISO) -serial stdio -monitor none
+	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cpu $(QEMU_CPU) -cdrom $(GUI_ISO) -serial stdio -monitor none
 
 run-desktop: run
 

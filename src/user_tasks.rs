@@ -1,6 +1,6 @@
 use core::arch::asm;
 use core::cell::UnsafeCell;
-use core::mem::MaybeUninit;
+pub(crate) use crate::fpu::FxState;
 
 use crate::debug::{self, Level};
 use crate::process_abi::{MAX_MESSAGE_BYTES, RUN_FAULT, WAIT_PENDING};
@@ -31,21 +31,6 @@ pub(crate) struct UserFrame {
     ss: u64,
 }
 
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-pub(crate) struct FxState([MaybeUninit<u8>; 512]);
-
-impl FxState {
-    fn initial() -> Self {
-        // FXSAVE can leave reserved bytes uninitialized when saving a task.
-        let mut bytes = [MaybeUninit::new(0); 512];
-        bytes[0].write(0x7f);
-        bytes[1].write(0x03);
-        bytes[24].write(0x80);
-        bytes[25].write(0x1f);
-        Self(bytes)
-    }
-}
 
 unsafe extern "C" {
     fn user_resume(frame: *const UserFrame, fpu: *const FxState, root: u64);

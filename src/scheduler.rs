@@ -33,20 +33,7 @@ const NO_TASK: usize = usize::MAX;
 
 pub type TaskEntry = fn() -> !;
 
-#[repr(C, align(16))]
-#[derive(Clone, Copy)]
-struct FpuState([u8; 512]);
-
-impl FpuState {
-    const fn new() -> Self {
-        let mut bytes = [0; 512];
-        bytes[0] = 0x7F;
-        bytes[1] = 0x03;
-        bytes[24] = 0x80;
-        bytes[25] = 0x1F;
-        Self(bytes)
-    }
-}
+use crate::fpu::FxState as FpuState;
 
 #[repr(C)]
 pub(crate) struct SwitchContext {
@@ -92,7 +79,7 @@ impl Task {
             affinity: CpuMask::EMPTY,
             saved_stack: 0,
             stack: [0; STACK_WORDS],
-            fpu_state: FpuState::new(),
+            fpu_state: FpuState::initial(),
         }
     }
 
@@ -296,7 +283,7 @@ pub(crate) fn timer_switch(cpu: usize, saved_stack: usize, fpu_saved: *const u8)
     let running = &mut state.tasks[current];
     running.saved_stack = saved_stack;
     unsafe {
-        core::ptr::copy_nonoverlapping(fpu_saved, running.fpu_state.0.as_mut_ptr(), 512);
+        running.fpu_state = *fpu_saved.cast::<FpuState>();
     }
     running.state = RUNNABLE;
     running.quantum_left = running.quantum_left.saturating_sub(1);
@@ -351,7 +338,7 @@ pub(crate) fn timer_switch(cpu: usize, saved_stack: usize, fpu_saved: *const u8)
         task.state = RUNNING;
         return SwitchContext {
             stack: saved_stack,
-            fpu_state: task.fpu_state.0.as_ptr() as usize,
+            fpu_state: core::ptr::addr_of!(task.fpu_state) as usize,
         };
     };
     let task = &mut state.tasks[next];
@@ -361,7 +348,7 @@ pub(crate) fn timer_switch(cpu: usize, saved_stack: usize, fpu_saved: *const u8)
     state.cpus[cpu].current = next;
     SwitchContext {
         stack: task.saved_stack,
-        fpu_state: task.fpu_state.0.as_ptr() as usize,
+        fpu_state: core::ptr::addr_of!(task.fpu_state) as usize,
     }
 }
 

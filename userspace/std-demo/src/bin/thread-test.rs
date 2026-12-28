@@ -15,6 +15,61 @@ impl Drop for Local {
 }
 thread_local! {static LOCAL: Local = Local(Cell::new(0));}
 
+#[allow(dead_code)]
+#[path = "../../../src/process_abi.rs"]
+mod process_abi;
+
+fn check_simd(id: usize) {
+    use std::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
+    let features = __cpuid(1).ecx;
+    let avx = features & (3 << 27) == 3 << 27 && unsafe { _xgetbv(0) } & 6 == 6;
+    let avx2 = avx && __cpuid_count(7, 0).ebx & (1 << 5) != 0;
+    if id == 1 {
+        let mode = if avx2 {
+            "AVX2"
+        } else if avx {
+            "AVX"
+        } else {
+            "SSE"
+        };
+        println!("threads: SIMD context {mode}");
+    }
+    for pass in 0..32 {
+        let input = [id, pass, !id, !pass];
+        let mut output = [0usize; 4];
+        // Keep the register live across THREAD_YIELD without a C ABI call.
+        unsafe {
+            if avx2 {
+                std::arch::asm!(
+                    "vmovdqu ymm15, [{src}]", "int 0x80", "vpaddq ymm15, ymm15, ymm15",
+                    "vmovdqu [{dst}], ymm15",
+                    src = in(reg) input.as_ptr(), dst = in(reg) output.as_mut_ptr(),
+                    inout("rax") process_abi::THREAD_YIELD => _, out("xmm15") _,
+                );
+            } else if avx {
+                std::arch::asm!(
+                    "vmovdqu ymm15, [{src}]", "int 0x80", "vmovdqu [{dst}], ymm15",
+                    src = in(reg) input.as_ptr(), dst = in(reg) output.as_mut_ptr(),
+                    inout("rax") process_abi::THREAD_YIELD => _, out("xmm15") _,
+                );
+            } else {
+                std::arch::asm!(
+                    "movdqu xmm15, [{src}]", "int 0x80", "movdqu [{dst}], xmm15",
+                    src = in(reg) input.as_ptr(), dst = in(reg) output.as_mut_ptr(),
+                    inout("rax") process_abi::THREAD_YIELD => _, out("xmm15") _,
+                );
+            }
+        }
+        let count = if avx { 4 } else { 2 };
+        let expected = if avx2 {
+            input.map(|x| x.wrapping_mul(2))
+        } else {
+            input
+        };
+        assert_eq!(expected[..count], output[..count]);
+    }
+}
+
 fn main() {
     println!(
         "threads: start, CPUs {}",
@@ -49,6 +104,7 @@ fn main() {
                 go = ready.wait(go).unwrap();
             }
             drop(go);
+            check_simd(id);
             thread::yield_now();
             LOCAL.with(|v| v.0.get())
         }));
@@ -60,6 +116,7 @@ fn main() {
         assert_eq!(h.join().unwrap(), i + 1);
     }
     assert_eq!(DROPS.load(SeqCst), 18);
+    println!("threads: SIMD context ok");
     for _ in 0..16 {
         thread::spawn(|| LOCAL.with(|v| assert_eq!(v.0.get(), 0)))
             .join()

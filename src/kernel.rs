@@ -17,6 +17,7 @@ use crate::{init, is_ok};
 pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) -> ! {
     unsafe { asm!("cli", options(nomem, nostack)) };
     debug::initialize();
+    crate::fpu::init_boot_cpu();
     debug::log(
         Level::Info,
         format_args!(

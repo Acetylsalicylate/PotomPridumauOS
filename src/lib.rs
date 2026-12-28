@@ -13,6 +13,7 @@ mod debug;
 mod diskfs;
 mod framebuffer;
 mod fs;
+mod fpu;
 #[path = "../userspace/src/fs_abi.rs"]
 mod fs_abi;
 #[path = "../userspace/src/gui_abi.rs"]
