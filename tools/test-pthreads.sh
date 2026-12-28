@@ -2,8 +2,25 @@
 # Boot the managed thread diagnostic with the C SDK test in its private rootfs.
 set -euo pipefail
 dir=build/pthreads
+cpus_to_test=(1 4)
+if [[ ${1:-} == ffmpeg ]]; then
+    dir=build/ffmpeg
+    # The SMP thread diagnostic requires parallel execution within one process.
+    cpus_to_test=(1)
+fi
 mkdir -p "$dir"/{build,iso/boot/grub,root}
-bash tools/potom-clang -std=c17 -O2 -fno-builtin -pthread tests/pthreads.c -lm -o "$dir/thread-test"
+if [[ $dir == build/ffmpeg ]]; then
+    tools/potom-clang -O2 tests/ffmpeg.c -I"$dir/include" -L"$dir/lib" \
+        -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -o "$dir/thread-test"
+    python3 - "$dir/root/sample.wav" <<'PY'
+import sys, wave
+with wave.open(sys.argv[1], 'wb') as wav:
+    wav.setparams((1, 2, 8000, 0, 'NONE', 'NONE'))
+    wav.writeframes(bytes.fromhex('004000c0') * 128)
+PY
+else
+    bash tools/potom-clang -std=c17 -O2 -fno-builtin -pthread tests/pthreads.c -lm -o "$dir/thread-test"
+fi
 python3 tools/pack-rootfs.py "$dir/root" "$dir/build/rootfs.img" "$dir/thread-test"
 cp build/{hello,std-demo}.elf "$dir/build/"
 (cd "$dir" && nasm -f elf64 ../../boot.asm -o boot.o)
@@ -18,7 +35,7 @@ menuentry test {
 }
 EOF
 grub-mkrescue -o "$dir/test.iso" "$dir/iso" >"$dir/grub.log" 2>&1
-for cpus in 1 4; do
+for cpus in "${cpus_to_test[@]}"; do
     log="$dir/cpu$cpus.log"
     : > "$log"
     qemu-system-x86_64 -cpu "${QEMU_CPU:-max}" -smp "$cpus" -m 1G -display none \
@@ -33,7 +50,11 @@ for cpus in 1 4; do
     wait "$vm" || true
     trap - EXIT
     tail -n 10 "$log"
-    grep -q 'math: PASS' "$log"
-    grep -q 'pthreads: PASS' "$log"
+    if [[ $dir == build/ffmpeg ]]; then
+        grep -q 'ffmpeg: PASS' "$log"
+    else
+        grep -q 'math: PASS' "$log"
+        grep -q 'pthreads: PASS' "$log"
+    fi
     grep -q 'thread-test userspace exited with status 0' "$log"
 done

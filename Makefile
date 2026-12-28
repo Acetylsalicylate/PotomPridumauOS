@@ -143,6 +143,14 @@ test-pthreads: $(BUILD_DIR)/cxx/ready $(USER_ELF) $(STD_ELF) $(RUST_LIB)
 	bash tools/test-pthreads.sh
 
 clang: $(CLANG_IMG)
+.PHONY: ffmpeg test-ffmpeg
+ffmpeg test-ffmpeg: private export POTOM_C_SDK := $(abspath $(BUILD_DIR)/clang-sdk/share)
+ffmpeg: $(BUILD_DIR)/clang-sdk/share/libc.a
+	bash tools/build-ffmpeg.sh
+
+test-ffmpeg: ffmpeg $(USER_ELF) $(STD_ELF) $(RUST_LIB)
+	bash tools/test-pthreads.sh ffmpeg
+
 CLANG_NATIVE := $(BUILD_DIR)/llvm-native/ready
 CLANG_SDK := $(addprefix $(BUILD_DIR)/clang-sdk/share/,start.o libc.a libc++.a libm.a libbuiltins.a \
              linker.ld headers.pfs $(addsuffix -license.txt,llvm clang lld compiler-rt headers libcxx libm rust-builtins))

@@ -27,8 +27,13 @@ fi
 flags+=(-isystem "$("$clang" -print-resource-dir)/include"
         -isystem "$lib/libc/include/x86_64-linux-musl" -isystem "$lib/libc/include/generic-musl")
 if [[ $link == yes ]]; then
+    libs=("$rt"/{libc.o,bridge.o,libpthread.a,libc++.a,libgui.a,libm.a})
+    if [[ -n ${POTOM_C_SDK:-} && $cxx == no ]]; then
+        rt=$POTOM_C_SDK
+        libs=("$rt"/{libc.a,libbuiltins.a,libm.a})
+    fi
     set -- "$@" -nostdlib -fuse-ld=lld -static -Wl,-T,"$root/userspace/linker.ld" \
         -Wl,--defsym=__heap_size=1048576,--build-id=none,-z,max-page-size=0x1000,-z,noexecstack,--gc-sections \
-        -L"$rt" "$rt/start.o" -Wl,--start-group "$rt"/{libc.o,bridge.o,libpthread.a,libc++.a,libgui.a,libm.a} -Wl,--end-group
+        -L"$rt" "$rt/start.o" -Wl,--start-group "${libs[@]}" -Wl,--end-group
 fi
 exec "$clang" "${flags[@]}" "$@"
