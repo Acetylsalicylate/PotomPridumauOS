@@ -13,10 +13,13 @@ if [[ ! -x $zig/zig ]]; then
     python3 -m zipfile -e "$archive" build/llvm
     chmod +x "$zig/zig"
 fi
-for unit in start libc; do
+for unit in start libc sdk/threads sdk/sync sdk/system; do
     "${CC:-cc}" -std=gnu11 -O2 -ffreestanding -fno-pie -fno-stack-protector -mno-red-zone -mcmodel=large \
-      -ffunction-sections -fdata-sections -DPOTOM_CXX -Iuserspace/runtime -c userspace/libc/$unit.c -o "$dir/$unit.o"
+      -ffunction-sections -fdata-sections -DPOTOM_CXX -Iuserspace/runtime -c userspace/libc/$unit.c -o "$dir/${unit##*/}.o"
 done
+ar rcs "$dir/libpthread.a" "$dir"/{threads,sync,system}.o
+python3 tools/build-devtools.py --math "$dir"
+cp "$dir/libmath.a" "$dir/libm.a"
 rust=(rustc --edition=2024 --target=x86_64-unknown-none -C panic=abort -C opt-level=2 -C relocation-model=static -C code-model=large -C no-redzone=yes)
 "${rust[@]}" --crate-type=lib --emit=obj userspace/runtime/bridge.rs -o "$dir/bridge.o"
 for unit in algorithm hash string charconv filesystem/path error_category system_error ryu/d2fixed ryu/d2s ryu/f2s; do

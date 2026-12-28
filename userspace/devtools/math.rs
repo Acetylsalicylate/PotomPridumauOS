@@ -25,9 +25,8 @@ unary!(f64 =>
     expm1, fabs, floor, lgamma, log, log1p, log10, log2, rint, round, sin, sinh, sqrt,
     tan, tanh, tgamma, trunc
 );
-// ceilf also has a local implementation in the small C++ runtime.
 unary!(f32 =>
-    acosf, acoshf, asinf, asinhf, atanf, atanhf, cbrtf, cosf, coshf, erff, erfcf, expf,
+    acosf, acoshf, asinf, asinhf, atanf, atanhf, cbrtf, ceilf, cosf, coshf, erff, erfcf, expf,
     exp2f, expm1f, fabsf, floorf, lgammaf, logf, log1pf, log10f, log2f, rintf, roundf,
     sinf, sinhf, sqrtf, tanf, tanhf, tgammaf, truncf
 );
@@ -78,6 +77,99 @@ macro_rules! math_abi {
 
 math_abi!(f64, fma, ilogb, scalbn, ldexp, frexp, modf, sincos);
 math_abi!(f32, fmaf, ilogbf, scalbnf, ldexpf, frexpf, modff, sincosf);
+
+// LP64: both long and long long are signed 64-bit. CVTSD2SI honors
+// the caller's MXCSR rounding mode, unlike Rust's truncating float casts.
+fn rounded_integer(x: f64) -> i64 {
+    let result: i64;
+    unsafe {
+        core::arch::asm!("cvtsd2si {dst}, {src}", dst = out(reg) result,
+                         src = in(xmm_reg) x, options(nostack, nomem));
+    }
+    result
+}
+
+// nearbyint follows MXCSR like lrint, but must not set the inexact flag.
+// Large finite doubles are already integral. Preserve the sign of zero.
+// Keep this private. LLVM can fold (float)nearbyint((double)x) into a
+// recursive call to the public nearbyintf symbol.
+fn nearby_integer(x: f64) -> f64 {
+    if !x.is_finite() || x.abs() >= (1u64 << 52) as f64 {
+        return x;
+    }
+    let mut saved = 0u32;
+    let integer: i64;
+    unsafe {
+        core::arch::asm!("stmxcsr [{p}]", p = in(reg) &mut saved, options(nostack));
+        let masked = saved | (1 << 12);
+        core::arch::asm!(
+            "ldmxcsr [{masked}]",
+            "cvtsd2si {dst}, {src}",
+            "ldmxcsr [{saved}]",
+            masked = in(reg) &masked, saved = in(reg) &saved,
+            dst = out(reg) integer, src = in(xmm_reg) x, options(nostack)
+        );
+    }
+    libm::copysign(integer as f64, x)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nearbyint(x: f64) -> f64 {
+    nearby_integer(x)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn nearbyintf(x: f32) -> f32 {
+    nearby_integer(x as f64) as f32
+}
+
+macro_rules! math_extra {
+    ($ty:ty, $lr:ident, $llr:ident, $lo:ident, $llo:ident, $round:ident,
+     $scale:ident, $scalbln:ident, $remquo:ident, $logb:ident, $ilogb:ident) => {
+        #[unsafe(no_mangle)]
+        extern "C" fn $lr(x: $ty) -> i64 {
+            rounded_integer(x as f64)
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn $llr(x: $ty) -> i64 {
+            $lr(x)
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn $lo(x: $ty) -> i64 {
+            rounded_integer(libm::$round(x) as f64)
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn $llo(x: $ty) -> i64 {
+            $lo(x)
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn $scalbln(x: $ty, n: i64) -> $ty {
+            libm::$scale(x, n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn $remquo(x: $ty, y: $ty, quotient: &mut i32) -> $ty {
+            let (r, q) = libm::$remquo(x, y);
+            *quotient = q;
+            r
+        }
+        #[unsafe(no_mangle)]
+        extern "C" fn $logb(x: $ty) -> $ty {
+            if x == 0.0 {
+                return <$ty>::NEG_INFINITY;
+            }
+            if !x.is_finite() {
+                return x.abs();
+            }
+            libm::$ilogb(x) as $ty
+        }
+    };
+}
+math_extra!(
+    f64, lrint, llrint, lround, llround, round, scalbn, scalbln, remquo, logb, ilogb
+);
+math_extra!(
+    f32, lrintf, llrintf, lroundf, llroundf, roundf, scalbnf, scalblnf, remquof, logbf, ilogbf
+);
 
 // Precompiled core can retain a reference in its DWARF personality slot.
 // Unwinding is disabled in the guest, including for the libm bridge.

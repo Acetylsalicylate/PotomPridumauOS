@@ -122,6 +122,7 @@ CXX_APPS := $(BUILD_DIR)/bin/cxx-check $(BUILD_DIR)/bin/ctm
 cxx: $(CXX_APPS)
 
 $(BUILD_DIR)/cxx/ready: tools/build-cxx.sh tools/potom-clang++ userspace/runtime/platform.h \
+        tools/build-devtools.py userspace/devtools/math.rs $(wildcard userspace/libc/sdk/*.c) \
         $(wildcard userspace/runtime/*.rs userspace/src/*.rs userspace/libc/* userspace/libcxx/include/* userspace/gui-toolkit/src/*.rs) userspace/libcxx/runtime.cpp userspace/libcxx/filesystem.cpp | $(BUILD_DIR)
 	CC="$(CC)" bash tools/build-cxx.sh
 	touch $@
@@ -136,6 +137,10 @@ $(CXX_APPS): $(BUILD_DIR)/cxx/ready tools/link-cxx userspace/linker.ld
 .PHONY: clang test-clang test-clang-cross
 test-clang-cross: $(BUILD_DIR)/cxx/ready
 	bash tools/test-clang-cross.sh
+
+.PHONY: test-pthreads
+test-pthreads: $(BUILD_DIR)/cxx/ready $(USER_ELF) $(STD_ELF) $(RUST_LIB)
+	bash tools/test-pthreads.sh
 
 clang: $(CLANG_IMG)
 CLANG_NATIVE := $(BUILD_DIR)/llvm-native/ready

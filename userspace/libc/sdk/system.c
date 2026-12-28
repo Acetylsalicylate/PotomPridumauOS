@@ -80,19 +80,14 @@ int sdk_strerror_r(int code, char *buffer, size_t size)
 
 /* Non-cryptographic PRNG, including LLVM's temporary name generation. */
 static uint64_t state = 1;
-void srand(unsigned seed) { state = seed; }
+void srand(unsigned seed) { __atomic_store_n(&state, seed, __ATOMIC_RELAXED); }
 int rand(void)
 {
-    state = state * UINT64_C(6364136223846793005) + 1;
-    return (int)(state >> 33);
-}
-
-struct tm *localtime_r(const time_t *time, struct tm *result)
-{
-    struct tm *t = localtime(time);
-    if (!t) return NULL;
-    *result = *t;
-    return result;
+    uint64_t old = __atomic_load_n(&state, __ATOMIC_RELAXED), next;
+    do {
+        next = old * UINT64_C(6364136223846793005) + 1;
+    } while (!__atomic_compare_exchange_n(&state, &old, next, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    return (int)(next >> 33);
 }
 
 struct tm *gmtime(const time_t *time) { return localtime(time); }

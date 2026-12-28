@@ -253,8 +253,10 @@ int sdk_vsscanf(const char *s, const char *fmt, va_list args)
 int sdk_vfscanf(FILE *file, const char *fmt, va_list args)
 {
     Input in = {.file = file, .next = EMPTY};
+    flockfile(file);
     int result = scan(&in, fmt, args);
     if (in.next >= 0) ungetc(in.next, file);
+    funlockfile(file);
     return result;
 }
 

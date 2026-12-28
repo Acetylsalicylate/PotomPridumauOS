@@ -261,6 +261,11 @@ void qsort(void *data, size_t count, size_t size, int (*compare)(const void *, c
 struct tm *localtime(const time_t *time)
 {
     static struct tm result;
+    return localtime_r(time, &result);
+}
+
+struct tm *localtime_r(const time_t *time, struct tm *result)
+{
     time_t days = *time / 86400;
     int seconds = *time % 86400;
     if (seconds < 0) { seconds += 86400; --days; }
@@ -279,7 +284,7 @@ struct tm *localtime(const time_t *time)
     }
     int leap = calendar_year % 4 == 0 &&
                (calendar_year % 100 != 0 || calendar_year % 400 == 0);
-    result = (struct tm){
+    *result = (struct tm){
         .tm_year = calendar_year - 1900,
         .tm_mon = month < 10 ? month + 2 : month - 10,
         .tm_mday = ordinal - (153 * month + 2) / 5 + 1,
@@ -288,7 +293,7 @@ struct tm *localtime(const time_t *time)
         .tm_yday = month < 10 ? ordinal + 59 + leap : ordinal - 306,
         .tm_zone = "UTC",
     };
-    return &result;
+    return result;
 }
 
 _Noreturn void __assert_fail(const char *test, const char *file, unsigned line, const char *function)

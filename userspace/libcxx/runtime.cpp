@@ -89,7 +89,8 @@ int __cxa_guard_acquire(unsigned long *guard) {
 void __cxa_guard_release(unsigned long *guard) { *guard = 1; }
 void __cxa_guard_abort(unsigned long *guard) { *guard = 0; }
 
-float ceilf(float x) {
+// Standalone C++ tools can link without the SDK's full libm.
+__attribute__((weak)) float ceilf(float x) {
     if (!(x > -8388608 && x < 8388608) || x == 0)
         return x;
     if (x < 0 && x > -1)

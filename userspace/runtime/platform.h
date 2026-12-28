@@ -17,6 +17,14 @@ _Noreturn
 void potom_exit(int32_t status);
 int64_t potom_mmap(uintptr_t hint, size_t length, uint32_t prot, uint32_t flags);
 int64_t potom_munmap(uintptr_t address, size_t length);
+int64_t potom_thread_start(uint64_t, uint64_t, uint64_t);
+int64_t potom_thread_end(uint64_t, uint64_t, uint64_t);
+int64_t potom_thread_join(uint64_t, uint64_t, uint64_t);
+int64_t potom_thread_release(uint64_t, uint64_t, uint64_t);
+int64_t potom_thread_id(uint64_t, uint64_t, uint64_t);
+int64_t potom_thread_yield(uint64_t, uint64_t, uint64_t);
+int64_t potom_wait_word(uint64_t, uint64_t, uint64_t);
+int64_t potom_signal_word(uint64_t, uint64_t, uint64_t);
 uint64_t potom_nanos(void);
 int64_t potom_seconds(void);
 int64_t potom_resize(int32_t fd, int64_t length);

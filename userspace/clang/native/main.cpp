@@ -201,6 +201,7 @@ int main(int argc, char **argv) {
         if (arg == "-nostdlib" || arg == "-r") runtime = startup = false;
         if (arg == "-nostartfiles") startup = false;
         if (arg == "-nodefaultlibs") runtime = false;
+        if (arg == "-pthread") args.push_back("-D_REENTRANT=1");
     }
     args.append(user.begin(), user.end());
     std::unique_ptr<Compilation> compilation(driver.BuildCompilation(args));
@@ -210,9 +211,8 @@ int main(int argc, char **argv) {
         return 1;
     }
     const auto &parsed = compilation->getArgs();
-    if (parsed.hasArg(clang::driver::options::OPT_shared, clang::driver::options::OPT_pie,
-                      clang::driver::options::OPT_pthread)) {
-        llvm::errs() << "clang: this target supports only static, single-threaded programs\n";
+    if (parsed.hasArg(clang::driver::options::OPT_shared, clang::driver::options::OPT_pie)) {
+        llvm::errs() << "clang: this target supports only static programs\n";
         return 1;
     }
     using namespace clang::driver::options;

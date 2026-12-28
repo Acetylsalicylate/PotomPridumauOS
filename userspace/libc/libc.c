@@ -1,5 +1,9 @@
 /* Shared C runtime for freestanding user programs. */
 #include "platform.h"
+#include "locks.h"
+
+unsigned potom_multithreaded;
+static Lock heap_lock;
 
 #include <ctype.h>
 #include <errno.h>
@@ -124,7 +128,9 @@ static void split_block(Block *block, size_t size)
     insert_free(tail);
 }
 
-void *malloc(size_t size)
+// The public entry points acquire the heap lock once. Helpers may also
+// manipulate adjacent headers, even when the payloads have different owners.
+static void *allocate_locked(size_t size)
 {
     if (size > SIZE_MAX - sizeof(Block) - 4095) { errno = ENOMEM; return NULL; }
     size = ((size ? size : 1) + 15) & ~(size_t)15;
@@ -149,7 +155,7 @@ void *malloc(size_t size)
     return block + 1;
 }
 
-void free(void *ptr)
+static void free_locked(void *ptr)
 {
     if (!ptr) return;
     Block *block = (Block *)ptr - 1;
@@ -159,25 +165,41 @@ void free(void *ptr)
         join_next(block);
     }
     merge_next(block);
-    if (block->mapped && !block->next && !munmap(block, block->mapped)) return;
+    // Keep the arena reusable on failure. free must not modify errno,
+    // even when releasing the last record of a detached thread.
+    if (block->mapped && !block->next &&
+        potom_munmap((uintptr_t)block, block->mapped) >= 0) return;
     insert_free(block);
+}
+
+void *malloc(size_t size)
+{
+    LOCK_GUARD(&heap_lock);
+    return allocate_locked(size);
+}
+
+void free(void *ptr)
+{
+    LOCK_GUARD(&heap_lock);
+    free_locked(ptr);
 }
 
 // Split off a reusable prefix so that even highly aligned allocations use
 // the normal block header and can be passed to free() or realloc().
 static void *allocate_aligned(size_t alignment, size_t size)
 {
-    if (alignment <= 16) return malloc(size);
+    LOCK_GUARD(&heap_lock);
+    if (alignment <= 16) return allocate_locked(size);
     size_t extra = alignment + sizeof(Block) + 16;
     if (size > SIZE_MAX - extra) { errno = ENOMEM; return NULL; }
-    void *raw = malloc(size + extra);
+    void *raw = allocate_locked(size + extra);
     if (!raw) return NULL;
     uintptr_t payload = ((uintptr_t)raw + extra - 1) & ~(uintptr_t)(alignment - 1);
     Block *prefix = (Block *)raw - 1;
     split_block(prefix, payload - (uintptr_t)raw - sizeof(Block));
     Block *block = prefix->next;
     remove_free(block);
-    free(raw);
+    free_locked(raw);
     split_block(block, ((size ? size : 1) + 15) & ~(size_t)15);
     return block + 1;
 }
@@ -204,10 +226,11 @@ int posix_memalign(void **out, size_t alignment, size_t size)
 
 void *realloc(void *ptr, size_t size)
 {
+    LOCK_GUARD(&heap_lock);
     void *replacement;
     size_t old;
-    if (!ptr) return malloc(size);
-    if (size == 0) { free(ptr); return NULL; }
+    if (!ptr) return allocate_locked(size);
+    if (size == 0) { free_locked(ptr); return NULL; }
     Block *block = (Block *)ptr - 1;
     old = block->size;
     if (size <= old || (block->next && block->next->free &&
@@ -216,10 +239,10 @@ void *realloc(void *ptr, size_t size)
         split_block(block, (size + 15) & ~(size_t)15);
         return ptr;
     }
-    replacement = malloc(size);
+    replacement = allocate_locked(size);
     if (replacement) {
         memcpy(replacement, ptr, old);
-        free(ptr);
+        free_locked(ptr);
     }
     return replacement;
 }
@@ -279,6 +302,8 @@ int strncasecmp(const char *a, const char *b, size_t n) { return compare(a, b, n
 
 const int32_t **__ctype_toupper_loc(void)
 {
+    static Recursive init_lock;
+    GUARD(&init_lock);
     static int32_t table[384];
     static const int32_t *base = table + 128;
     if (!table['A' + 128]) {
@@ -344,22 +369,29 @@ typedef struct Handler {
 } Handler;
 
 static Handler *on_exit_list, *on_quick_exit_list;
+static Lock handlers;
 
 static int register_handler(Handler **list, void (*fn)(void), void (*dtor)(void *), void *object)
 {
     Handler *entry = malloc(sizeof *entry);
     if (!entry) return -1;
+    lock(&handlers);
     *entry = (Handler){fn, dtor, object, *list};
     *list = entry;
+    unlock(&handlers);
     return 0;
 }
 
 static void run_handlers(Handler **list)
 {
-    while (*list) {
-        Handler entry = **list;
-        free(*list);
-        *list = entry.next;
+    for (;;) {
+        lock(&handlers);
+        Handler *top = *list;
+        if (top) *list = top->next;
+        unlock(&handlers);
+        if (!top) break;
+        Handler entry = *top;
+        free(top);
         if (entry.plain) entry.plain();
         else entry.destructor(entry.object);
     }
@@ -395,7 +427,7 @@ void exit(int status)
 // caches (notably Clang's include guards) need the same identity from stat
 // and fstat, including alternate paths to the same file. Open paths cannot
 // be renamed in this OS. FAT lookup is case-insensitive for ASCII names.
-static uint64_t file_ids[3 + 32];
+static _Atomic uint64_t file_ids[3 + 32];
 
 static uint64_t path_id(const char *name)
 {
@@ -517,7 +549,13 @@ typedef struct {
     int fd, eof, error, pushed;
     char **bytes;
     size_t *length, capacity, position;
+    Recursive mutex;
 } Stream;
+
+void flockfile(FILE *file) { acquire(&((Stream *)file)->mutex, 1); }
+int ftrylockfile(FILE *file) { return !acquire(&((Stream *)file)->mutex, 0); }
+void funlockfile(FILE *file) { release(&((Stream *)file)->mutex); }
+#define STREAM_GUARD(file) GUARD(&((Stream *)(file))->mutex)
 
 FILE *open_memstream(char **bytes, size_t *length)
 {
@@ -537,6 +575,7 @@ int getchar(void) { return getc(stdin); }
 
 int ungetc(int c, FILE *file)
 {
+    STREAM_GUARD(file);
     Stream *stream = (Stream *)file;
     if (c == EOF || stream->pushed) return EOF;
     stream->eof = 0;
@@ -546,6 +585,7 @@ int ungetc(int c, FILE *file)
 
 char *fgets(char *s, int n, FILE *file)
 {
+    STREAM_GUARD(file);
     if (n <= 0) return NULL;
     int i = 0;
     while (i < n - 1) {
@@ -598,6 +638,7 @@ int fclose(FILE *file)
 
 size_t fread(void *buffer, size_t size, size_t count, FILE *file)
 {
+    STREAM_GUARD(file);
     Stream *stream = (Stream *)file;
     if (!size || !count || count > SIZE_MAX / size) return 0;
     size_t prefix = 0;
@@ -629,6 +670,7 @@ int getc(FILE *file)
 
 int fseek(FILE *file, long offset, int origin)
 {
+    STREAM_GUARD(file);
     Stream *stream = (Stream *)file;
     if (stream->bytes) {
         long base = origin == SEEK_SET ? 0 : origin == SEEK_CUR ? stream->position : *stream->length;
@@ -646,24 +688,32 @@ int fseek(FILE *file, long offset, int origin)
 
 long ftell(FILE *file)
 {
+    STREAM_GUARD(file);
     Stream *s = (Stream *)file;
     if (s->bytes) return (long)s->position;
     long pos = lseek(s->fd, 0, SEEK_CUR);
     return pos > 0 && s->pushed ? pos - 1 : pos;
 }
-int feof(FILE *file) { return ((Stream *)file)->eof; }
+int feof(FILE *file) { STREAM_GUARD(file); return ((Stream *)file)->eof; }
 void clearerr(FILE *file)
 {
+    STREAM_GUARD(file);
     Stream *s = (Stream *)file;
     s->error = s->eof = 0;
 }
-void rewind(FILE *file) { fseek(file, 0, SEEK_SET); clearerr(file); }
-int fflush(FILE *file) { (void)file; return 0; }
+void rewind(FILE *file) { STREAM_GUARD(file); fseek(file, 0, SEEK_SET); clearerr(file); }
+int fflush(FILE *file)
+{
+    // Writes are unbuffered, but wait for a concurrent write to finish.
+    if (file) { flockfile(file); funlockfile(file); }
+    return 0;
+}
 void setbuf(FILE *file, char *buffer) { (void)file; (void)buffer; }
 
 /* The config reader uses one bounded key/value pair per line. */
 int fscanf(FILE *file, const char *format, ...)
 {
+    STREAM_GUARD(file);
     va_list args;
     char *key, *value;
     int c;
@@ -856,8 +906,13 @@ int sprintf(char *out, const char *format, ...)
     return result;
 }
 
-static int process_errno;
-int *__errno_location(void) { return &process_errno; }
+int potom_main_errno;
+int *(*potom_errno_hook)(void);
+int *__errno_location(void)
+{
+    return __atomic_load_n(&potom_multithreaded, __ATOMIC_ACQUIRE)
+        ? potom_errno_hook() : &potom_main_errno;
+}
 long long strtoll(const char *s, char **end, int base) { return strtol(s, end, base); }
 int atoi(const char *s) { return (int)strtol(s, NULL, 10); }
 
@@ -905,10 +960,11 @@ int fputc(int c, FILE *file)
     return fwrite(&byte, 1, 1, file) == 1 ? byte : EOF;
 }
 int putchar(int c) { return fputc(c, stdout); }
-int ferror(FILE *file) { return ((Stream *)file)->error; }
+int ferror(FILE *file) { STREAM_GUARD(file); return ((Stream *)file)->error; }
 
 size_t fwrite(const void *buffer, size_t size, size_t count, FILE *file)
 {
+    STREAM_GUARD(file);
     Stream *stream = (Stream *)file;
     if (!size || !count || count > SIZE_MAX / size) return 0;
     if (stream->bytes) {
@@ -938,6 +994,7 @@ size_t fwrite(const void *buffer, size_t size, size_t count, FILE *file)
 
 ssize_t getline(char **line, size_t *capacity, FILE *file)
 {
+    STREAM_GUARD(file);
     size_t used = 0;
     for (;;) {
         if (!*line || used + 1 >= *capacity) {
@@ -1042,6 +1099,7 @@ int fputs(const char *text, FILE *file)
 
 int puts(const char *text)
 {
+    STREAM_GUARD(stdout);
     if (fputs(text, stdout) == EOF || fputc('\n', stdout) == EOF) return EOF;
     return 0;
 }

@@ -203,8 +203,7 @@ later updates do not affect entries already captured by the iterator.
 RTC as UTC with one-second resolution and interprets two-digit years
 as 2000–2099. Use a UTC hardware clock (QEMU's default).
 `std::thread::sleep` waits for PIT interrupts with a tick of about 10 ms.
-Managed processes support up to eight native threads including the main thread.
-They share the BSP, so `available_parallelism()` returns 1. Direct RUN stays single-threaded.
+Managed processes support native threads on multiple CPUs. Direct RUN stays single-threaded.
 Choose **Diagnostics → Native thread self-test** in GRUB to test scheduling, TLS and synchronization.
 Network and OS entropy use Rust's
 unsupported-platform implementations. Panics abort the user program
@@ -394,7 +393,9 @@ clang++ -std=c++23 hello.cpp -o hello
 ```
 
 Once installed, `clang`, `clang++`, `ld.lld`, `llvm-ar` and `llvm-ranlib`
-run with the package disk disconnected. The target is static, single-threaded x86-64 ELF. The SDK
+run with the package disk disconnected. The target is static x86-64 ELF.
+Managed C programs can use `-pthread`. Run `make test-pthreads` to check the
+C runtime on one and four virtual CPUs. The SDK
 uses the project's libc and a subset of libc++ without exceptions or RTTI.
 Run `make test-clang` on the host to exercise the toolchain in QEMU with
 a disposable disk. [Build dependencies and examples](docs/ports.md#нативный-clang).

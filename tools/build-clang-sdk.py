@@ -113,8 +113,7 @@ def main():
         objects = list(pool.map(compile_unit, c))
         archive("libc.a", [BUILD / "cxx/libc.o", BUILD / "cxx/bridge.o", *objects])
         archive("libc++.a", list(pool.map(compile_unit, cxx)))
-    run(sys.executable, "tools/build-devtools.py", "--math", WORK)
-    run("llvm-strip-19", "--strip-debug", WORK / "libmath.a", "-o", SHARE / "libm.a")
+    run("llvm-strip-19", "--strip-debug", BUILD / "cxx/libm.a", "-o", SHARE / "libm.a")
     builtins = subprocess.check_output(
         [CXX, "--rtlib=compiler-rt", "-print-libgcc-file-name"], text=True).strip()
     shutil.copyfile(builtins, SHARE / "libbuiltins.a")

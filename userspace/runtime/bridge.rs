@@ -263,3 +263,23 @@ extern "C" fn potom_run(path: *const u8, len: usize, args: *const u8, size: usiz
         }
     }
 }
+
+macro_rules! thread_calls {
+    ($($name:ident => $number:ident),*) => {$(
+        #[unsafe(no_mangle)]
+        extern "C" fn $name(a: u64, b: u64, c: u64) -> i64 {
+            call(process::$number, a, b, c, 0)
+        }
+    )*};
+}
+
+thread_calls!(
+    potom_thread_start => THREAD_START,
+    potom_thread_end => THREAD_END,
+    potom_thread_join => THREAD_JOIN,
+    potom_thread_release => THREAD_RELEASE,
+    potom_thread_id => THREAD_ID,
+    potom_thread_yield => THREAD_YIELD,
+    potom_wait_word => WAIT_WORD,
+    potom_signal_word => SIGNAL_WORD
+);
