@@ -22,6 +22,8 @@ pub fn initialize() {
 }
 
 pub(crate) fn try_read_byte() -> Option<u8> {
+    static RX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let _guard = crate::smp::lock(&RX);
     unsafe {
         if inb(LINE_STATUS) & RECEIVE_READY == 0 {
             return None;
@@ -34,6 +36,8 @@ pub struct SerialWriter;
 
 impl SerialWriter {
     pub(crate) fn write_byte(&mut self, byte: u8) {
+        static TX: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        let _guard = crate::smp::lock(&TX);
         let mut ready = false;
         for _ in 0..POLL_LIMIT {
             if unsafe { inb(LINE_STATUS) } & TRANSMIT_EMPTY != 0 {

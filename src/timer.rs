@@ -151,6 +151,9 @@ pub extern "C" fn schedule_handler_inner(
         return;
     };
     crate::smp::eoi_local();
+    if unsafe { (saved_stack as *const u64).add(16).read() } & 3 == 3 {
+        unsafe { crate::user_tasks::preempt(&*(saved_stack as *const _), &*fpu_saved.cast()) };
+    }
     let context = crate::scheduler::timer_switch(cpu, saved_stack, fpu_saved);
     unsafe { output.write(context) };
 }

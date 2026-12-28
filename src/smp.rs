@@ -7,6 +7,31 @@ use crate::io::{inb, outb};
 use crate::scheduler::{self, MAX_CPUS};
 use crate::vm::{self, PageFlags};
 
+// Mask local IRQs before taking a subsystem lock. Service invalidations even
+// when a remote CPU is waiting for us while holding another subsystem lock.
+pub(crate) struct Guard<'a>(&'a AtomicBool, u64);
+impl Drop for Guard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+        if self.1 & (1 << 9) != 0 {
+            unsafe { asm!("sti", options(nostack)) };
+        }
+    }
+}
+
+pub(crate) fn lock(flag: &AtomicBool) -> Guard<'_> {
+    let flags: u64;
+    unsafe { asm!("pushfq; pop {}; cli", out(reg) flags) };
+    while flag
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        poll_tlb();
+        core::hint::spin_loop();
+    }
+    Guard(flag, flags)
+}
+
 const APIC_VIRTUAL_BASE: u64 = 0xFFFF_FFFF_FEE0_0000;
 const APIC_ID_REGISTER: usize = 0x020;
 const APIC_EOI: usize = 0x0B0;
@@ -19,7 +44,7 @@ const APIC_LVT_LINT1: usize = 0x360;
 const APIC_ENABLE: u64 = 1 << 11;
 const X2APIC_ENABLE: u64 = 1 << 10;
 const MAX_APIC_ID: u32 = u8::MAX as u32;
-const AP_STACK_WORDS: usize = 2048;
+const AP_STACK_WORDS: usize = 16384;
 const TRAMPOLINE_ADDRESS: usize = 0x8000;
 const TRAMPOLINE_PAGE_SIZE: usize = 4096;
 const STARTUP_VECTOR: u32 = (TRAMPOLINE_ADDRESS >> 12) as u32;
@@ -141,6 +166,9 @@ pub fn broadcast_schedule_ipi() {
 }
 
 pub fn current_cpu_index() -> Option<usize> {
+    if APIC_BASE.load(Ordering::Acquire) == 0 {
+        return None;
+    }
     let id = local_apic_id();
     (0..MAX_CPUS).find(|&index| APIC_IDS[index].load(Ordering::Acquire) == id)
 }
@@ -174,11 +202,12 @@ pub extern "C" fn ap_main(apic_id: u32) -> ! {
     if scheduler::register_cpu(cpu).is_err() {
         ap_halt();
     }
+    unsafe { crate::userspace::user_tss_init(cpu) };
     AP_ONLINE[cpu].store(true, Ordering::Release);
     APIC_COUNT.fetch_add(1, Ordering::AcqRel);
-    unsafe { asm!("sti", options(nomem, nostack)) };
     loop {
-        unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) }
+        crate::user_tasks::dispatch(cpu);
+        unsafe { asm!("sti; hlt; cli", options(nostack)) }
     }
 }
 

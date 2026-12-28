@@ -55,7 +55,7 @@ gdt64:
     dq 0x00AFFA000000FFFF         ; ring 3 code, selector 0x1B
     dq 0x00CFF2000000FFFF         ; ring 3 data, selector 0x23
 .tss:
-    dq 0, 0                     ; 64-bit TSS descriptor, selector 0x28
+    times 8 dq 0, 0 ; one TSS per logical CPU
 .pointer:
     dw $ - gdt64 - 1
     dq gdt64
@@ -457,7 +457,7 @@ ap_trampoline_end:
 bits 64
 section .bss
 alignb 16
-user_tss: resb 104
+user_tss: resb 8 * 128
 alignb 16
 user_interrupt_stack: resb 131072
 user_interrupt_stack_top:
@@ -466,7 +466,7 @@ child_interrupt_stack_top:
 grandchild_interrupt_stack: resb 131072
 grandchild_interrupt_stack_top:
 great_grandchild_interrupt_stack: resb 131072
-saved_kernel_rsp: resq 1
+ap_irq_stacks: resb 7 * 131072
 
 section .rodata
 align 16
@@ -514,23 +514,49 @@ rootfs_end:
 section .text
 global user_tss_init
 user_tss_init:
+    ; edi = logical CPU. The last 16 bytes of each slot are kernel-only.
+    lea r10, [rel user_tss]
+    mov eax, edi
+    shl eax, 7
+    add r10, rax
     lea rax, [rel user_interrupt_stack_top]
-    mov [rel user_tss + 4], rax     ; RSP0
-    mov word [rel user_tss + 102], 104 ; I/O bitmap lies beyond the TSS limit
-    lea rax, [rel user_tss]
-    mov word [rel gdt64.tss], 103
-    mov word [rel gdt64.tss + 2], ax
+    test edi, edi
+    jz .stack
+    mov eax, edi
+    shl eax, 17
+    lea r11, [rel ap_irq_stacks]
+    add rax, r11
+.stack:
+    lea r11, [rel gdt64.tss]
+    shl edi, 4
+    add r11, rdi
+    mov [r10 + 4], rax     ; RSP0
+    mov word [r10 + 102], 104 ; I/O bitmap lies beyond the TSS limit
+    mov rax, r10
+    mov word [r11], 103
+    mov word [r11 + 2], ax
     shr rax, 16
-    mov byte [rel gdt64.tss + 4], al
-    mov byte [rel gdt64.tss + 5], 0x89
-    mov byte [rel gdt64.tss + 7], ah
-    shr rax, 16
-    mov dword [rel gdt64.tss + 8], eax
-    mov ax, 0x28
+    mov byte [r11 + 4], al
+    mov byte [r11 + 5], 0x89
+    shr rax, 8
+    mov byte [r11 + 7], al
+    shr rax, 8
+    mov dword [r11 + 8], eax
+    lgdt [rel gdt64.pointer]
+    lea eax, [rdi + 0x28]
     ltr ax
     ret
 
+%macro LOCAL_TSS 0
+    str r10w
+    movzx r10d, r10w
+    sub r10d, 0x28
+    lea r11, [rel user_tss]
+    lea r10, [r11 + r10 * 8]
+%endmacro
+
 %macro SAVE_USER_RETURN 0
+    LOCAL_TSS
     pushfq
     cli
     push rbx
@@ -545,17 +571,17 @@ user_tss_init:
     fxsave64 [rsp]
     mov rax, cr3
     mov [rsp + 512], rax
-    mov rax, [rel saved_kernel_rsp]
+    mov rax, [r10 + 112]
     mov [rsp + 520], rax
-    mov r9, [rel user_tss + 4]
+    mov r9, [r10 + 4]
     mov [rsp + 528], r9
     test rax, rax
     jz %%enter
     ; RUN permits three nested children, each with its own 128 KiB stack.
     add r9, child_interrupt_stack_top - user_interrupt_stack_top
-    mov [rel user_tss + 4], r9
+    mov [r10 + 4], r9
 %%enter:
-    mov [rel saved_kernel_rsp], rsp
+    mov [r10 + 112], rsp
 %endmacro
 
 global user_enter
@@ -596,13 +622,14 @@ user_resume:                        ; saved frame, FXSAVE state, user CR3
 global user_leave
 user_leave:                         ; return status to the caller of user_enter
     cli
-    mov rsp, [rel saved_kernel_rsp]
+    LOCAL_TSS
+    mov rsp, [r10 + 112]
     mov rax, [rsp + 512]
     mov cr3, rax
     mov rax, [rsp + 520]
-    mov [rel saved_kernel_rsp], rax
+    mov [r10 + 112], rax
     mov rax, [rsp + 528]
-    mov [rel user_tss + 4], rax
+    mov [r10 + 4], rax
     fxrstor64 [rsp]
     add rsp, 544
     mov rax, rdi

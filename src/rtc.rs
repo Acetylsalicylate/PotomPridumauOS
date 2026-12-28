@@ -18,8 +18,10 @@ struct Snapshot {
     mode: u8,
 }
 
-// Only the BSP reads the RTC.
+// Keep CMOS register selection and the corresponding read together.
 fn register(index: u8) -> u8 {
+    static LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let _guard = crate::smp::lock(&LOCK);
     unsafe {
         outb(INDEX, index);
         inb(DATA)

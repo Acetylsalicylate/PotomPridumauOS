@@ -4,7 +4,7 @@ use crate::sys::pal::abi;
 use crate::time::Duration;
 
 pub fn available_parallelism() -> io::Result<NonZeroUsize> {
-    // Ядро может видеть несколько CPU, но пользовательские потоки пока делят BSP.
+    // В пределах одного процесса одновременно выполняется один поток.
     Ok(NonZeroUsize::MIN)
 }
 

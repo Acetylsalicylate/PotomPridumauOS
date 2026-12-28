@@ -1,28 +1,28 @@
-//! Private anonymous mappings. Only the BSP runs user code, with interrupts
-//! disabled during syscalls and page fault handling.
+//! Private mappings are mutated only by the CPU owning this process.
 use super::*;
 use core::sync::atomic::AtomicPtr;
 
 // Synchronous RUN can nest. Desktop tasks instead own their space in Session.
-static DIRECT: AtomicPtr<UserSpace> = AtomicPtr::new(core::ptr::null_mut());
+fn active() -> &'static AtomicPtr<UserSpace> {
+    static ACTIVE: [AtomicPtr<UserSpace>; crate::scheduler::MAX_CPUS] =
+        [const { AtomicPtr::new(core::ptr::null_mut()) }; crate::scheduler::MAX_CPUS];
+    &ACTIVE[crate::smp::current_cpu_index().unwrap_or(0)]
+}
 
 pub(crate) fn run_direct<T>(space: &UserSpace, run: impl FnOnce() -> T) -> T {
     // Вложенный RUN временно меняет активное пространство. После выхода
     // дочерней программы обработчик ошибок страниц снова обслуживает родителя.
-    let previous = DIRECT.swap(core::ptr::from_ref(space).cast_mut(), Ordering::Relaxed);
+    let previous = active().swap(core::ptr::from_ref(space).cast_mut(), Ordering::Relaxed);
     let result = run();
-    DIRECT.store(previous, Ordering::Relaxed);
+    active().store(previous, Ordering::Relaxed);
     result
 }
 
 pub(crate) fn with_active_space<T>(f: impl FnOnce(&UserSpace) -> T) -> T {
-    let direct = DIRECT.load(Ordering::Relaxed);
-    if direct.is_null() {
-        crate::user_tasks::with_space(f)
-    } else {
-        // SAFETY: run_direct keeps the shared borrow alive until user_leave.
-        unsafe { f(&*direct) }
-    }
+    let direct = active().load(Ordering::Relaxed);
+    assert!(!direct.is_null());
+    // run_direct retains the address space until this CPU restores kernel CR3.
+    unsafe { f(&*direct) }
 }
 
 #[derive(Clone, Copy)]
@@ -189,7 +189,7 @@ impl UserSpace {
                     write_entry(table, i, 0).unwrap();
                     invalidate_page(page);
                     mem::free_frame(pte & PAGE_TABLE_ADDRESS_MASK).expect("anonymous page");
-                    self.private_pages.set(self.private_pages.get() - 1);
+                    self.private_pages.fetch_sub(1, Ordering::Relaxed);
                 }
             }
             if (0..ENTRY_COUNT).all(|i| read_entry(table, i).unwrap() == 0) {

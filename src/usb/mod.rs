@@ -99,7 +99,7 @@ struct UsbState {
     controller_set: UnsafeCell<Option<Usb>>,
 }
 
-// The BSP owns USB I/O. The MSI-X handler only increments the interrupt count.
+// STATE.busy protects controllers. MSI-X only increments the IRQ count.
 unsafe impl Sync for UsbState {}
 
 static STATE: UsbState = UsbState {
@@ -108,10 +108,8 @@ static STATE: UsbState = UsbState {
 };
 
 fn with_usb<T>(operation: impl FnOnce(&mut Option<Usb>) -> T) -> T {
-    assert!(!STATE.busy.swap(true, Ordering::Acquire));
-    let result = operation(unsafe { &mut *STATE.controller_set.get() });
-    STATE.busy.store(false, Ordering::Release);
-    result
+    let _guard = crate::smp::lock(&STATE.busy);
+    operation(unsafe { &mut *STATE.controller_set.get() })
 }
 
 pub(crate) fn poll() {

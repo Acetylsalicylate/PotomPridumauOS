@@ -1,7 +1,7 @@
 //! Playback ownership and the PCM syscall ABI shared by the audio drivers.
 use core::cell::UnsafeCell;
 use core::slice;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::AtomicBool;
 
 use crate::{ac97, audio_abi as abi, usb, vm};
 
@@ -43,8 +43,7 @@ struct AudioState {
     playback: UnsafeCell<Option<Playback>>,
 }
 
-// Only the BSP calls the driver. The guard asserts exclusive access for
-// syscall dispatch and cleanup after returning from ring 3.
+// STATE.busy serializes playback, including exit cleanup.
 unsafe impl Sync for AudioState {}
 
 static STATE: AudioState = AudioState {
@@ -53,10 +52,8 @@ static STATE: AudioState = AudioState {
 };
 
 fn with_playback<T>(f: impl FnOnce(&mut Option<Playback>) -> T) -> T {
-    assert!(!STATE.busy.swap(true, Ordering::Acquire));
-    let result = f(unsafe { &mut *STATE.playback.get() });
-    STATE.busy.store(false, Ordering::Release);
-    result
+    let _guard = crate::smp::lock(&STATE.busy);
+    f(unsafe { &mut *STATE.playback.get() })
 }
 
 fn stop(playback: &mut Option<Playback>) {

@@ -157,6 +157,8 @@ pub(crate) fn scancode(scancode: u8) {
 }
 
 pub(crate) fn key(scancode: u8, extended: bool) {
+    static LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let _guard = crate::smp::lock(&LOCK);
     let pressed = scancode & 0x80 == 0;
     let key = scancode & 0x7f;
     unsafe {

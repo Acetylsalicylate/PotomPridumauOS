@@ -24,7 +24,7 @@ unsafe extern "C" {
     static user_elf_end: u8;
     static std_elf_start: u8;
     static std_elf_end: u8;
-    fn user_tss_init();
+    pub(crate) fn user_tss_init(cpu: usize);
     fn user_enter(entry: u64, stack: u64, root: u64, argc: usize, argv: u64) -> i64;
     fn user_leave(status: i64) -> !;
 }
@@ -35,7 +35,7 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
         return;
     }
     unsafe {
-        user_tss_init();
+        user_tss_init(0);
     }
     let info = unsafe { MultibootInfo::try_from_addr(multiboot_info_addr) }
         .expect("boot information has already been validated");
@@ -96,10 +96,20 @@ pub(crate) fn boot_examples(multiboot_info_addr: usize) {
     let desktop = arguments.clone().any(|word| word == "--desktop");
     // Запускаем тест через тот же планировщик, что и рабочий стол.
     // В синхронном режиме RUN нет очереди пользовательских потоков.
-    if arguments.clone().any(|word| word == "--thread-test") {
+    let smp_test = arguments.clone().any(|word| word == "--smp-test");
+    if smp_test || arguments.clone().any(|word| word == "--thread-test") {
         check_example_frames();
         let path = b"/bin/thread-test";
         match load_image(path, core::iter::once(path.as_slice())) {
+            Ok(image) if smp_test => {
+                let peers = (1..user_tasks::MAX_TASKS)
+                    .map(|_| {
+                        load_image(path, core::iter::once(path.as_slice()))
+                            .unwrap_or_else(|_| panic!("SMP test ELF"))
+                    })
+                    .collect();
+                report("smp-test", Ok(user_tasks::run_session(image, peers)));
+            }
             Ok(image) => report("thread-test", Ok(user_tasks::run(image))),
             Err(error) => debug::log(
                 Level::Error,

@@ -1,8 +1,8 @@
 //! Управление четырёхуровневыми таблицами страниц x86-64.
 //! У каждого процесса своя PML4. Ветки ядра общие, а пользовательское
 //! окно размером 1 ГиБ принадлежит конкретному процессу.
-//! Изменения общих таблиц сериализует VmLock. Пользовательские таблицы
-//! меняются на загрузочном процессоре (BSP) при отключённых прерываниях.
+//! Изменения общих таблиц сериализует VmLock. Таблицы процесса
+//! меняет только тот CPU, который выполняет процесс.
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::hint::spin_loop;
@@ -490,7 +490,7 @@ pub(crate) use anonymous::{resolve_user_page, run_direct, with_active_space};
 
 pub(crate) struct UserSpace {
     regions: core::cell::RefCell<Vec<anonymous::Region>>,
-    pub(crate) private_pages: core::cell::Cell<u32>,
+    pub(crate) private_pages: core::sync::atomic::AtomicU32,
     tables: [u64; 3],
 }
 
@@ -506,7 +506,7 @@ impl UserSpace {
         let mut space = Self {
             regions: Default::default(),
             tables: [0; 3],
-            private_pages: core::cell::Cell::new(0),
+            private_pages: core::sync::atomic::AtomicU32::new(0),
         };
         for table in &mut space.tables {
             *table = allocate_table_frame()?;
@@ -550,7 +550,7 @@ impl UserSpace {
         }
         // Keep one process from committing the entire 1 GiB user window.
         const MAX_PRIVATE_PAGES: u32 = (768 << 20) / PAGE_SIZE as u32;
-        if self.private_pages.get() >= MAX_PRIVATE_PAGES {
+        if self.private_pages.load(Ordering::Relaxed) >= MAX_PRIVATE_PAGES {
             return Err(VirtualMemoryError::PhysicalMemory(
                 FrameAllocatorError::OutOfMemory,
             ));
@@ -571,7 +571,7 @@ impl UserSpace {
             | if writable { WRITABLE } else { 0 }
             | if executable { 0 } else { NO_EXECUTE };
         write_entry(table, index, frame | flags)?;
-        self.private_pages.set(self.private_pages.get() + 1);
+        self.private_pages.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 

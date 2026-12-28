@@ -73,8 +73,7 @@ impl Input {
 
 struct InputCell(UnsafeCell<Input>);
 
-// The BSP owns input. Callers run before STI, in interrupt gates, or with
-// local IRQs masked while delivering USB reports.
+// with_input serializes IRQ producers and readers on other CPUs.
 unsafe impl Sync for InputCell {}
 
 static INPUT: InputCell = InputCell(UnsafeCell::new(Input {
@@ -96,6 +95,8 @@ static INPUT: InputCell = InputCell(UnsafeCell::new(Input {
 }));
 
 fn with_input<T>(operation: impl FnOnce(&mut Input) -> T) -> T {
+    static LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let _guard = crate::smp::lock(&LOCK);
     operation(unsafe { &mut *INPUT.0.get() })
 }
 

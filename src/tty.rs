@@ -51,7 +51,7 @@ struct Terminal {
 
 struct TerminalCell(UnsafeCell<Terminal>);
 
-// Only the BSP accesses the terminal, inside a syscall or with IRQs disabled.
+// with_tty protects both rings and shell ownership.
 unsafe impl Sync for TerminalCell {}
 
 static TTY: TerminalCell = TerminalCell(UnsafeCell::new(Terminal {
@@ -61,6 +61,8 @@ static TTY: TerminalCell = TerminalCell(UnsafeCell::new(Terminal {
 }));
 
 fn with_tty<T>(operation: impl FnOnce(&mut Terminal) -> T) -> T {
+    static LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    let _guard = crate::smp::lock(&LOCK);
     operation(unsafe { &mut *TTY.0.get() })
 }
 

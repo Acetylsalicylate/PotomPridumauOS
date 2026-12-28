@@ -1,5 +1,5 @@
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::AtomicBool;
 use core::{slice, str};
 
 use crate::{diskfs, fs_abi as abi, vm};
@@ -323,10 +323,10 @@ struct Filesystem {
     disk: Option<diskfs::MountedDisk>,
     processes: [Process; FIRST_TASK_SLOT + crate::user_tasks::MAX_TASKS],
     active: usize,
+    selected: [usize; crate::scheduler::MAX_CPUS],
 }
 
-// The userspace interrupt gate disables IRQs and only the BSP runs userspace.
-// The guard also checks that these callers never access the state concurrently.
+// PROCESS.busy protects descriptors, volumes and the CPU-local selection.
 unsafe impl Sync for ProcessStorage {}
 
 static PROCESS: ProcessStorage = ProcessStorage {
@@ -336,13 +336,17 @@ static PROCESS: ProcessStorage = ProcessStorage {
         disk: None,
         processes: [const { Process::new() }; FIRST_TASK_SLOT + crate::user_tasks::MAX_TASKS],
         active: 0,
+        selected: [0; crate::scheduler::MAX_CPUS],
     }),
 };
 
 fn with_fs<T>(f: impl FnOnce(&mut Filesystem) -> T) -> T {
-    assert!(!PROCESS.busy.swap(true, Ordering::Acquire));
-    let result = f(unsafe { &mut *PROCESS.state.get() });
-    PROCESS.busy.store(false, Ordering::Release);
+    let _guard = crate::smp::lock(&PROCESS.busy);
+    let cpu = crate::smp::current_cpu_index().unwrap_or(0);
+    let fs = unsafe { &mut *PROCESS.state.get() };
+    fs.active = fs.selected[cpu];
+    let result = f(fs);
+    fs.selected[cpu] = fs.active;
     result
 }
 
@@ -374,6 +378,11 @@ pub(crate) fn reset_task(slot: usize) {
     with_fs(|fs| {
         let index = FIRST_TASK_SLOT + slot;
         reset(&mut fs.processes[index]);
+        for selected in &mut fs.selected {
+            if *selected == index {
+                *selected = 0;
+            }
+        }
         if fs.active == index {
             fs.active = 0;
         }

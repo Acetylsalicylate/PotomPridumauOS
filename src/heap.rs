@@ -297,6 +297,7 @@ impl<'a> HeapLock<'a> {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            crate::smp::poll_tlb();
             spin_loop();
         }
 

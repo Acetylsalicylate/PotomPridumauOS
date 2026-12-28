@@ -1,5 +1,5 @@
 //! На каждом кванте процесса выбираем следующий готовый поток по кругу.
-//! Все переходы между состояниями выполняются на BSP с отключёнными прерываниями.
+//! The session lock protects transitions. Only one thread per process runs at a time.
 use super::*;
 
 impl Thread {
@@ -200,8 +200,7 @@ pub(crate) fn thread_call(frame: &mut UserFrame, fpu: &FxState) -> i64 {
             if !a.is_multiple_of(4) || !vm::user_buffer(a, 4, false) {
                 return -14;
             }
-            // Между проверкой слова и засыпанием другой поток не должен успеть
-            // вызвать SIGNAL_WORD. На BSP это гарантируют отключённые прерывания.
+            // No sibling can signal until this CPU relinquishes the process.
             let word = unsafe { &*(a as *const core::sync::atomic::AtomicU32) };
             if word.load(core::sync::atomic::Ordering::Relaxed) != b as u32 {
                 return 1;

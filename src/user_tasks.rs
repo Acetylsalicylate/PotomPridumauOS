@@ -1,4 +1,4 @@
-//! Планировщик пользовательской сессии на загрузочном процессоре (BSP).
+//! SMP scheduling with one CPU owner per address space.
 //! При переключении ядро возвращается на загрузочный стек. Поэтому следующий
 //! поток может безопасно использовать тот же стек прерываний.
 
@@ -83,7 +83,7 @@ impl Message {
 
 struct Mailboxes(UnsafeCell<[[Message; MAILBOX_CAPACITY]; MAX_TASKS]>);
 
-// Accessed with the session on the BSP while interrupts are disabled.
+// Access only while holding the session lock.
 unsafe impl Sync for Mailboxes {}
 
 static MESSAGES: Mailboxes = Mailboxes(UnsafeCell::new(
@@ -105,7 +105,7 @@ struct Process {
     pid: u32,
     parent: Option<u32>,
     terminal: Option<u32>,
-    space: Option<UserSpace>,
+    space: Option<alloc::sync::Arc<UserSpace>>,
     status: Option<i64>,
     threads: [Option<Thread>; THREAD_LIMIT],
     selected: usize,
@@ -142,7 +142,7 @@ impl Process {
             started: timer::elapsed_nanos(),
             cycles: 0,
             terminal: None,
-            space: Some(image.space),
+            space: Some(alloc::sync::Arc::new(image.space)),
             status: None,
             threads,
             selected: THREAD_LIMIT - 1,
@@ -163,6 +163,7 @@ pub(crate) struct Image {
 
 struct SharedRegion {
     bytes: usize,
+    mapped: bool,
     _pages: vm::SharedPages,
 }
 
@@ -175,7 +176,12 @@ fn shared_address(slot: usize) -> u64 {
 struct Session {
     shared: [Option<SharedRegion>; MAX_TASKS],
     tasks: [Option<Process>; MAX_TASKS],
-    current: Option<usize>,
+    current: [Option<usize>; MAX_CPUS],
+    next: usize,
+    test_remaining: usize,
+    test_failed: bool,
+    test_cpus: u64,
+    test_peak: usize,
     next_pid: u32,
     foreground: Option<u32>,
 }
@@ -197,11 +203,11 @@ impl Session {
     }
 
     fn current(&mut self) -> &mut Process {
-        self.tasks[self.current.unwrap()].as_mut().unwrap()
+        self.tasks[self.current[cpu()].unwrap()].as_mut().unwrap()
     }
 
     fn complete_switch(&mut self, slot: usize) {
-        self.current = None;
+        self.current[cpu()] = None;
         let Some(status) = self.tasks[slot].as_ref().unwrap().status else {
             return;
         };
@@ -209,6 +215,10 @@ impl Session {
     }
 
     fn finish(&mut self, slot: usize, status: i64) {
+        if self.current.contains(&Some(slot)) {
+            self.tasks[slot].as_mut().unwrap().status = Some(status);
+            return;
+        }
         let task = self.tasks[slot].as_mut().unwrap();
         let (pid, parent) = (task.pid, task.parent);
         // The exited task's address space is no longer active.
@@ -249,7 +259,7 @@ impl Session {
             if let Some(task) = child
                 && task.parent == Some(pid)
             {
-                if task.status.is_some() {
+                if task.space.is_none() {
                     *child = None;
                 } else {
                     task.parent = None;
@@ -261,75 +271,76 @@ impl Session {
 
 struct SessionCell(UnsafeCell<Session>);
 
-// Доступ к Session получает только BSP с отключёнными прерываниями.
-// Перед запуском сессии на нескольких CPU потребуется межъядерная синхронизация.
+use crate::scheduler::MAX_CPUS;
+use core::sync::atomic::{AtomicBool, Ordering};
+static RUNNING: AtomicBool = AtomicBool::new(false);
+static LOCK: AtomicBool = AtomicBool::new(false);
+
+fn cpu() -> usize {
+    crate::smp::current_cpu_index().unwrap_or(0)
+}
+
+// LOCK protects the session and mailboxes. No borrows survive dispatch.
 unsafe impl Sync for SessionCell {}
 
 static SESSION: SessionCell = SessionCell(UnsafeCell::new(Session {
     shared: [const { None }; MAX_TASKS],
     tasks: [const { None }; MAX_TASKS],
-    current: None,
+    current: [None; MAX_CPUS],
+    next: 0,
+    test_remaining: 0,
+    test_failed: false,
+    test_cpus: 0,
+    test_peak: 0,
     next_pid: 1,
     foreground: None,
 }));
 
 fn with_session<T>(operation: impl FnOnce(&mut Session) -> T) -> T {
+    let _guard = crate::smp::lock(&LOCK);
     operation(unsafe { &mut *SESSION.0.get() })
 }
 
 pub(crate) fn run(image: Image) -> i64 {
+    run_session(image, alloc::vec::Vec::new())
+}
+
+pub(crate) fn run_session(image: Image, peers: alloc::vec::Vec<Image>) -> i64 {
     unsafe { asm!("cli", options(nomem, nostack)) };
     with_session(|session| {
         assert!(session.tasks.iter().all(Option::is_none));
-        session.add(None, image).expect("initial desktop task");
+        session.next = 0;
+        session.add(None, image).expect("initial task");
+        if !peers.is_empty() {
+            session.test_remaining = peers.len() + 1;
+            session.test_failed = false;
+            session.test_cpus = 0;
+            session.test_peak = 0;
+            for peer in peers {
+                session.add(None, peer).expect("SMP test process");
+            }
+        }
     });
-    let mut next = 0;
-    let status = loop {
-        crate::usb::poll();
-        let step = with_session(|session| {
-            if let Some(status) = session.tasks[0].as_ref().unwrap().status {
-                return Err(status);
+    RUNNING.store(true, Ordering::Release);
+    dispatch(0);
+    // Remote owners must restore kernel CR3 before dropping any user pages.
+    while with_session(|s| s.current.iter().any(Option::is_some)) {
+        unsafe { asm!("sti; hlt; cli", options(nostack)) };
+    }
+    let status = with_session(|s| {
+        if s.test_cpus != 0 {
+            let mask = s.test_cpus;
+            debug::log(
+                Level::Info,
+                format_args!("SMP userspace CPU mask {mask:#x}, peak {}", s.test_peak),
+            );
+            s.test_cpus = 0;
+            if s.test_failed || (crate::smp::online_count() > 1 && s.test_peak < 2) {
+                return 1;
             }
-            let now = timer::ticks();
-            for offset in 0..MAX_TASKS {
-                let slot = (next + offset) % MAX_TASKS;
-                let Some(task) = &mut session.tasks[slot] else {
-                    continue;
-                };
-                // За один проход процесс получает один квант независимо от числа
-                // готовых потоков. Внутри процесса своя очередь по кругу.
-                if let Some(index) = task.schedule(now) {
-                    let thread = task.threads[index].as_ref().unwrap();
-                    session.current = Some(slot);
-                    return Ok(Some((
-                        slot,
-                        &raw const thread.frame,
-                        &raw const thread.fpu,
-                        task.space.as_ref().unwrap().root(),
-                    )));
-                }
-            }
-            Ok(None)
-        });
-        let Some((slot, frame, fpu, root)) = (match step {
-            Ok(step) => step,
-            Err(status) => break status,
-        }) else {
-            unsafe { asm!("sti; hlt; cli", options(nostack)) };
-            continue;
-        };
-        next = (slot + 1) % MAX_TASKS;
-        fs::select_task(slot);
-        // Время всех потоков, включая системные вызовы, суммируем по процессу.
-        let start = unsafe { core::arch::x86_64::_rdtsc() };
-        unsafe { user_resume(frame, fpu, root) };
-        let elapsed = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start);
-        with_session(|session| {
-            let task = session.tasks[slot].as_mut().unwrap();
-            task.cycles = task.cycles.wrapping_add(elapsed);
-            session.complete_switch(slot)
-        });
-    };
+        }
+        s.tasks[0].as_ref().unwrap().status.unwrap()
+    });
     with_session(|session| {
         for (slot, task) in session.tasks.iter_mut().enumerate() {
             if let Some(task) = task.as_ref() {
@@ -346,16 +357,83 @@ pub(crate) fn run(image: Image) -> i64 {
     status
 }
 
-pub(crate) fn with_space<T>(f: impl FnOnce(&UserSpace) -> T) -> T {
-    with_session(|session| f(session.current().space.as_ref().unwrap()))
+pub(crate) fn dispatch(id: usize) {
+    while RUNNING.load(Ordering::Acquire) {
+        if id == 0 {
+            crate::usb::poll();
+        }
+        let step = with_session(|s| {
+            if !RUNNING.load(Ordering::Acquire) {
+                return None;
+            }
+            let now = timer::ticks();
+            for offset in 0..MAX_TASKS {
+                let slot = (s.next + offset) % MAX_TASKS;
+                // Only the current owner may touch the process page tables.
+                if s.current.contains(&Some(slot)) {
+                    continue;
+                }
+                let Some(task) = &mut s.tasks[slot] else {
+                    continue;
+                };
+                if task.status.is_some() {
+                    continue;
+                }
+                if let Some(index) = task.schedule(now) {
+                    let thread = task.threads[index].as_ref().unwrap();
+                    s.current[id] = Some(slot);
+                    s.next = (slot + 1) % MAX_TASKS;
+                    return Some((
+                        slot,
+                        thread.frame,
+                        thread.fpu,
+                        task.space.as_ref().unwrap().clone(),
+                    ));
+                }
+            }
+            None
+        });
+        let Some((slot, frame, fpu, space)) = step else {
+            if id != 0 {
+                return;
+            }
+            unsafe { asm!("sti; hlt; cli", options(nostack)) };
+            continue;
+        };
+        fs::select_task(slot);
+        let start = unsafe { core::arch::x86_64::_rdtsc() };
+        vm::run_direct(&space, || unsafe {
+            user_resume(&frame, &fpu, space.root())
+        });
+        drop(space);
+        let elapsed = unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(start);
+        with_session(|s| {
+            let task = s.tasks[slot].as_mut().unwrap();
+            task.cycles = task.cycles.wrapping_add(elapsed);
+            if s.test_remaining != 0 {
+                s.test_cpus |= 1 << id;
+                s.test_peak = s.test_peak.max(s.current.iter().flatten().count());
+                if let Some(status) = task.status {
+                    s.test_failed |= status != 0;
+                    s.test_remaining -= 1;
+                    if s.test_remaining == 0 {
+                        RUNNING.store(false, Ordering::Release);
+                    }
+                }
+            } else if slot == 0 && task.status.is_some() {
+                RUNNING.store(false, Ordering::Release);
+            }
+            s.complete_switch(slot);
+        });
+    }
 }
 
 pub(crate) fn active() -> bool {
-    with_session(|session| session.current.is_some())
+    with_session(|session| session.current[cpu()].is_some())
 }
 
 pub(crate) fn display_owner() -> bool {
-    with_session(|session| match session.current {
+    with_session(|session| match session.current[cpu()] {
         None => true,
         Some(slot) => match session.foreground {
             None => slot == 0,
@@ -365,7 +443,7 @@ pub(crate) fn display_owner() -> bool {
 }
 
 pub(crate) fn compositor() -> bool {
-    with_session(|session| session.current == Some(0))
+    with_session(|session| session.current[cpu()] == Some(0))
 }
 
 pub(crate) fn spawn_foreground(image: Image) -> i64 {
@@ -447,6 +525,18 @@ pub(crate) fn exit(status: i64) -> ! {
 // регистров и состояния FPU, чтобы при возобновлении не читать этот стек.
 fn suspend(frame: &UserFrame, fpu: &FxState, state: State) -> ! {
     with_session(|session| {
+        // Recheck under the same lock as the transition to sleep.
+        let state = match state {
+            State::Receive if session.current().inbox.len != 0 => State::Ready,
+            State::Wait(pid)
+                if session
+                    .index(pid)
+                    .is_none_or(|i| session.tasks[i].as_ref().unwrap().space.is_none()) =>
+            {
+                State::Ready
+            }
+            other => other,
+        };
         let task = session.current();
         let task = task.threads[task.selected].as_mut().unwrap();
         task.frame = *frame;
@@ -486,18 +576,19 @@ pub(crate) fn wait(frame: &mut UserFrame, fpu: &FxState) -> i64 {
         if task.parent != Some(parent) {
             return -10;
         }
-        if let Some(status) = task.status {
+        if let Some(status) = task.status.filter(|_| task.space.is_none()) {
             // После выхода клиента буфер ещё доступен композитору. Сначала снимаем
             // это отображение, затем разрешаем SharedPages вернуть фреймы аллокатору.
             if let Some(region) = &session.shared[slot] {
-                if session.tasks[0]
-                    .as_ref()
-                    .unwrap()
-                    .space
-                    .as_ref()
-                    .unwrap()
-                    .unmap_shared(shared_address(slot), &region._pages)
-                    .is_err()
+                if region.mapped
+                    && session.tasks[0]
+                        .as_ref()
+                        .unwrap()
+                        .space
+                        .as_ref()
+                        .unwrap()
+                        .unmap_shared(shared_address(slot), &region._pages)
+                        .is_err()
                 {
                     return -14;
                 }
@@ -560,7 +651,7 @@ pub(crate) fn receive(frame: &mut UserFrame, fpu: &FxState) -> i64 {
         return -14;
     }
     let result = with_session(|session| {
-        let slot = session.current.unwrap();
+        let slot = session.current[cpu()].unwrap();
         let inbox = &mut session.current().inbox;
         if inbox.len == 0 {
             return 0;
@@ -593,7 +684,7 @@ pub(crate) fn shared_create(bytes: u64) -> i64 {
     }
     let bytes = bytes as usize;
     with_session(|session| {
-        let slot = session.current.unwrap();
+        let slot = session.current[cpu()].unwrap();
         let compositor = session.tasks[0].as_ref().unwrap();
         let task = session.tasks[slot].as_ref().unwrap();
         if task.parent != Some(compositor.pid) || session.foreground == Some(task.pid) {
@@ -606,7 +697,7 @@ pub(crate) fn shared_create(bytes: u64) -> i64 {
                 -16
             };
         }
-        let Some(reader) = &compositor.space else {
+        if compositor.space.is_none() {
             return -3;
         };
         let writer = task.space.as_ref().unwrap();
@@ -617,16 +708,10 @@ pub(crate) fn shared_create(bytes: u64) -> i64 {
         if writer.map_shared(address, &pages, true).is_err() {
             return -12;
         }
-        // При отказе на втором шаге снимаем первое отображение до того,
-        // как локальная переменная pages выйдет из области видимости.
-        if reader.map_shared(address, &pages, false).is_err() {
-            writer
-                .unmap_shared(address, &pages)
-                .expect("rollback shared writer");
-            return -12;
-        }
+        // Install the reader alias on its owning CPU during lookup.
         session.shared[slot] = Some(SharedRegion {
             bytes,
+            mapped: false,
             _pages: pages,
         });
         address as i64
@@ -638,14 +723,24 @@ pub(crate) fn shared_lookup(pid: u64, bytes: u64) -> i64 {
         return -3;
     };
     with_session(|session| {
-        if session.current != Some(0) {
+        if session.current[cpu()] != Some(0) {
             return -13;
         }
         let Some(slot) = session.index(pid) else {
             return -3;
         };
-        match &session.shared[slot] {
-            Some(region) if region.bytes as u64 == bytes => shared_address(slot) as i64,
+        match &mut session.shared[slot] {
+            Some(region) if region.bytes as u64 == bytes => {
+                let address = shared_address(slot);
+                if !region.mapped {
+                    let reader = session.tasks[0].as_ref().unwrap().space.as_ref().unwrap();
+                    if reader.map_shared(address, &region._pages, false).is_err() {
+                        return -12;
+                    }
+                    region.mapped = true;
+                }
+                address as i64
+            }
             _ => -22,
         }
     })
@@ -701,7 +796,7 @@ pub(crate) fn snapshot(address: u64, length: u64) -> i64 {
                     started_ns: task.started,
                     pid: task.pid,
                     parent: task.parent.unwrap_or(0),
-                    private_pages: space.private_pages.get(),
+                    private_pages: space.private_pages.load(Ordering::Relaxed),
                     descriptors: fs::descriptor_count(slot),
                     shared_pages: session.shared[slot]
                         .as_ref()
