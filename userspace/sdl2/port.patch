@@ -1,0 +1,109 @@
+--- a/src/dynapi/SDL_dynapi.h
++++ b/src/dynapi/SDL_dynapi.h
+@@ -44,5 +44,7 @@
+ #endif
+ 
+-#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE /* probably not useful on iOS. */
++#if defined(__potom__)
++#define SDL_DYNAMIC_API 0
++#elif defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE /* probably not useful on iOS. */
+ #define SDL_DYNAMIC_API 0
+ #elif defined(__ANDROID__) /* probably not useful on Android. */
+--- a/src/thread/pthread/SDL_systhread.c
++++ b/src/thread/pthread/SDL_systhread.c
+@@ -61,5 +61,5 @@
+ 
+ 
+-#ifndef __NACL__
++#if !defined(__NACL__) && !defined(__potom__)
+ /* List of signals to mask in the subthreads */
+ static const int sig_list[] = {
+@@ -123,5 +123,5 @@
+ void SDL_SYS_SetupThread(const char *name)
+ {
+-#if !defined(__NACL__)
++#if !defined(__NACL__) && !defined(__potom__)
+     int i;
+     sigset_t mask;
+@@ -163,5 +163,5 @@
+ 
+    /* NativeClient does not yet support signals.*/
+-#if !defined(__NACL__)
++#if !defined(__NACL__) && !defined(__potom__)
+     /* Mask asynchronous signals for this thread */
+     sigemptyset(&mask);
+@@ -173,5 +173,5 @@
+ 
+ 
+-#ifdef PTHREAD_CANCEL_ASYNCHRONOUS
++#if defined(PTHREAD_CANCEL_ASYNCHRONOUS) && !defined(__potom__)
+     /* Allow ourselves to be asynchronously cancelled */
+     {
+@@ -189,5 +189,5 @@
+ int SDL_SYS_SetThreadPriority(SDL_ThreadPriority priority)
+ {
+-#if defined(__NACL__) || defined(__RISCOS__) || defined(__OS2__)
++#if defined(__potom__) || defined(__NACL__) || defined(__RISCOS__) || defined(__OS2__)
+     /* FIXME: Setting thread priority does not seem to be supported in NACL */
+     return 0;
+--- a/src/video/SDL_video.c
++++ b/src/video/SDL_video.c
+@@ -145,4 +145,7 @@
+ #ifdef SDL_VIDEO_DRIVER_OFFSCREEN
+     &OFFSCREEN_bootstrap,
++#endif
++#ifdef SDL_VIDEO_DRIVER_POTOM
++    &POTOMFB_bootstrap, &POTOM_bootstrap,
+ #endif
+ #ifdef SDL_VIDEO_DRIVER_DUMMY
+--- a/src/video/SDL_sysvideo.h
++++ b/src/video/SDL_sysvideo.h
+@@ -474,4 +474,5 @@
+ extern VideoBootStrap KMSDRM_bootstrap;
+ extern VideoBootStrap KMSDRM_LEGACY_bootstrap;
++extern VideoBootStrap POTOMFB_bootstrap, POTOM_bootstrap;
+ extern VideoBootStrap DUMMY_bootstrap;
+ extern VideoBootStrap DUMMY_evdev_bootstrap;
+--- a/src/audio/SDL_audio.c
++++ b/src/audio/SDL_audio.c
+@@ -132,4 +132,7 @@
+ #ifdef SDL_AUDIO_DRIVER_DISK
+     &DISKAUDIO_bootstrap,
++#endif
++#ifdef SDL_AUDIO_DRIVER_POTOM
++    &POTOMAUDIO_bootstrap,
+ #endif
+ #ifdef SDL_AUDIO_DRIVER_DUMMY
+--- a/src/audio/SDL_sysaudio.h
++++ b/src/audio/SDL_sysaudio.h
+@@ -199,4 +199,5 @@
+ extern AudioBootStrap COREAUDIO_bootstrap;
+ extern AudioBootStrap DISKAUDIO_bootstrap;
++extern AudioBootStrap POTOMAUDIO_bootstrap;
+ extern AudioBootStrap DUMMYAUDIO_bootstrap;
+ extern AudioBootStrap FUSIONSOUND_bootstrap;
+--- a/src/stdlib/SDL_string.c
++++ b/src/stdlib/SDL_string.c
+@@ -237,5 +237,7 @@
+     const unsigned long long ullong_max = ~0ULL;
+     SDL_bool negative;
+-    size_t len = SDL_ScanUnsignedLongLongInternal(text, count, radix, valuep, &negative);
++    unsigned long long value;
++    size_t len = SDL_ScanUnsignedLongLongInternal(text, count, radix, &value, &negative);
++    *valuep = value;
+     if (negative) {
+         if (*valuep == 0) {
+@@ -928,5 +930,5 @@
+     return strtoll(string, endp, base);
+ #else
+-    long long value = 0;
++    Sint64 value = 0;
+     size_t len = SDL_ScanLongLong(string, 0, base, &value);
+     if (endp) {
+@@ -942,5 +944,5 @@
+     return strtoull(string, endp, base);
+ #else
+-    unsigned long long value = 0;
++    Uint64 value = 0;
+     size_t len = SDL_ScanUnsignedLongLong(string, 0, base, &value);
+     if (endp) {

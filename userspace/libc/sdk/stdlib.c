@@ -62,3 +62,9 @@ int system(const char *command)
     errno = ENOSYS;
     return -1;
 }
+
+// Values of FP_* in the guest musl headers, independent of host libc.
+int __fpclassify(double x)
+{
+    return __builtin_fpclassify(0, 1, 4, 3, 2, x);
+}

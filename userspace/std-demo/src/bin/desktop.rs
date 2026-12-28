@@ -431,6 +431,25 @@ impl Desktop {
             Some(Content::Console(terminal)) if terminal.fullscreen())
     }
 
+    fn play_video(&mut self, file: &str, fullscreen: bool) {
+        let title = SHORTCUTS[3].label;
+        if let Some(index) = self.windows.iter().position(|w| w.title == title) {
+            self.focus(index);
+            self.status = "CLOSE CURRENT VIDEO FIRST";
+        } else if fullscreen {
+            self.foreground("/bin/ffplay", &["-autoexit", "-fs", file]);
+        } else {
+            match os::spawn(Path::new("/bin/ffplay"), &["-autoexit", file]) {
+                Ok(pid) => {
+                    self.status = "";
+                    self.windows.push(Window::new(pid, title, 32, BAR + 12));
+                }
+                Err(_) => self.status = "CANNOT START FFPLAY",
+            }
+        }
+        self.invalidate(self.screen);
+    }
+
     fn foreground(&mut self, program: &str, arguments: &[&str]) {
         let result = os::spawn_foreground(Path::new(program), arguments).and_then(os::wait);
         self.status = match result {
@@ -828,6 +847,19 @@ fn run() -> io::Result<()> {
             let Some((sender, length)) = ipc::try_receive(&mut packet)? else {
                 break;
             };
+            // Display ownership and shared surfaces require a direct child.
+            if let [std_demo::desktop::PLAY_VIDEO, fullscreen @ 0..=1, path @ ..] =
+                &packet[..length]
+                && desktop
+                    .windows
+                    .iter()
+                    .any(|w| w.pid == sender && matches!(w.content, Content::Console(_)))
+                && let Ok(file) = std::str::from_utf8(path)
+                && file.starts_with('/')
+            {
+                desktop.play_video(file, *fullscreen == 1);
+                continue;
+            }
             // Only the compositor-launched manager may control sibling windows.
             if desktop
                 .windows

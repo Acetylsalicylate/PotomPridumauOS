@@ -32,6 +32,7 @@ typedef struct {
 void gui_fill(GuiBuffer *, uint16_t, uint16_t, uint16_t, uint16_t, uint32_t);
 void gui_text(GuiBuffer *, uint16_t, uint16_t, const char *, size_t, uint32_t);
 void gui_progress(GuiBuffer *, uint16_t, uint16_t, uint16_t, uint16_t, uint16_t, uint32_t);
+long gui_prepare(uint16_t width, uint16_t height);
 long gui_present(GuiBuffer *);
 long gui_receive(uint8_t packet[8]);
 long gui_send(const void *, size_t);

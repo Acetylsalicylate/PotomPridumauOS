@@ -1,7 +1,6 @@
 //! Single-threaded C bindings for the compositor and the native GUI toolkit.
 #![no_std]
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicU32, Ordering};
 use potom_gui_toolkit::{
     Canvas, Rect,
     widgets::{Label, ProgressBar, Widget},
@@ -9,9 +8,6 @@ use potom_gui_toolkit::{
 #[allow(dead_code)]
 #[path = "../src/abi.rs"]
 mod abi;
-#[allow(dead_code)]
-#[path = "../src/gui_abi.rs"]
-mod gui;
 #[allow(dead_code)]
 #[path = "../src/process_abi.rs"]
 mod process;
@@ -95,46 +91,6 @@ extern "C" fn gui_progress(
         accent: color,
     }
     .paint(&mut buf.canvas())
-}
-#[unsafe(no_mangle)]
-extern "C" fn gui_send(p: u64, n: u64) -> i64 {
-    syscall4(process::IPC_SEND, syscall(process::GETPPID, 0, 0), p, n, 0) as i64
-}
-#[unsafe(no_mangle)]
-extern "C" fn gui_receive(out: &mut [u8; 8]) -> i64 {
-    let mut bytes = [0; process::MAX_MESSAGE_BYTES];
-    let mut sender = 0u32;
-    let n = syscall4(
-        process::IPC_RECEIVE,
-        bytes.as_mut_ptr() as u64,
-        bytes.len() as u64,
-        &raw mut sender as u64,
-        0,
-    ) as i64;
-    if n <= 0 {
-        return n;
-    }
-    if sender as u64 != syscall(process::GETPPID, 0, 0) || n > 8 {
-        return 0;
-    }
-    out.copy_from_slice(&bytes[..8]);
-    n
-}
-#[unsafe(no_mangle)]
-extern "C" fn gui_present(buf: &mut Buffer) -> i64 {
-    let pixels = buf.canvas().pixels;
-    let address = syscall(gui::SHARED_CREATE, ((pixels.len() + 1) * 4) as u64, 0);
-    if address as i64 <= 0 {
-        return address as i64;
-    }
-    let shared =
-        unsafe { core::slice::from_raw_parts(address as *const AtomicU32, pixels.len() + 1) };
-    shared[0].fetch_add(1, Ordering::SeqCst);
-    for (out, pixel) in shared[1..].iter().zip(pixels) {
-        out.store(*pixel, Ordering::Relaxed);
-    }
-    shared[0].fetch_add(1, Ordering::Release);
-    gui_send([1u8].as_ptr() as u64, 1)
 }
 #[unsafe(no_mangle)]
 extern "C" fn potom_snapshot(p: u64, len: u64) -> i64 {

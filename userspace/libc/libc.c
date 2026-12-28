@@ -769,22 +769,33 @@ static int build_print(char *buffer, size_t capacity, const char *format, va_lis
     while (*format) {
         if (*format != '%') { emit(&out, *format++); continue; }
         ++format;
-        int plus = *format == '+';
-        if (plus) ++format;
-        int alternate = *format == '#';
-        if (alternate) ++format;
-        char padding = *format == '0' ? '0' : ' ';
+        int plus = 0, alternate = 0, left = 0;
+        char padding = ' ';
+        for (;;) {
+            if (*format == '+') plus = 1;
+            else if (*format == '#') alternate = 1;
+            else if (*format == '-') left = 1;
+            else if (*format == '0') padding = '0';
+            else break;
+            ++format;
+        }
         unsigned width = 0, precision = 0;
         int has_precision;
         while (*format >= '0' && *format <= '9') width = width * 10 + *format++ - '0';
-        if (*format == '*') { int w = va_arg(args, int); width = w > 0 ? w : 0; ++format; }
+        if (*format == '*') {
+            int w = va_arg(args, int);
+            if (w < 0) left = 1;
+            width = w < 0 ? 0u - (unsigned)w : (unsigned)w;
+            ++format;
+        }
+        if (left) padding = ' ';
         has_precision = *format == '.';
         if (has_precision) {
             ++format;
             if (*format == '*') {
                 int n = va_arg(args, int);
                 has_precision = n >= 0;
-                precision = n;
+                precision = has_precision ? (unsigned)n : 0;
                 ++format;
             }
             while (*format >= '0' && *format <= '9') precision = precision * 10 + *format++ - '0';
@@ -806,7 +817,11 @@ static int build_print(char *buffer, size_t capacity, const char *format, va_lis
         if (kind == 's') {
             const char *text = va_arg(args, const char *);
             if (!text) text = "(null)";
-            while (*text && (!has_precision || precision--)) emit(&out, *text++);
+            size_t len = 0;
+            while ((!has_precision || len < precision) && text[len]) ++len;
+            if (!left) while (width > len) { emit(&out, ' '); --width; }
+            for (size_t i = 0; i < len; ++i) emit(&out, text[i]);
+            while (width > len) { emit(&out, ' '); --width; }
             continue;
         }
         if (kind == 'c') { emit(&out, va_arg(args, int)); continue; }
@@ -819,8 +834,9 @@ static int build_print(char *buffer, size_t capacity, const char *format, va_lis
                                      has_precision ? precision : 6, has_precision)
                 : -1;
             if (length < 0) { emit(&out, '?'); continue; }
-            while (width > (unsigned)length) { emit(&out, padding); --width; }
+            if (!left) while (width > (unsigned)length) { emit(&out, padding); --width; }
             for (int i = 0; i < length; ++i) emit(&out, number[i]);
+            while (width > (unsigned)length) { emit(&out, ' '); --width; }
             continue;
         }
         unsigned base = kind == 'x' || kind == 'X' || kind == 'p' ? 16 : kind == 'o' ? 8 : 10;
@@ -846,13 +862,14 @@ static int build_print(char *buffer, size_t capacity, const char *format, va_lis
         const char *alphabet = kind == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
         do { digits[n++] = alphabet[number % base]; number /= base; } while (number);
         unsigned padded = n > precision ? n : precision;
-        if (padding == ' ') {
+        if (!left && padding == ' ') {
             while (width > padded + negative) { emit(&out, ' '); --width; }
         }
         if (negative) emit(&out, '-');
         if (padding == '0' && width > padded + negative) padded = width - negative;
         while (padded > n) { emit(&out, '0'); --padded; }
         while (n) emit(&out, digits[--n]);
+        if (left) while (width > padded + negative) { emit(&out, ' '); --width; }
     }
     if (capacity) buffer[out.length < capacity ? out.length : capacity - 1] = '\0';
     return (int)out.length;

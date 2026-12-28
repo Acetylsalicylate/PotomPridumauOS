@@ -10,6 +10,8 @@ pub const WIDTH: u16 = 144;
 pub const HEIGHT: u16 = 84;
 pub const PIXELS: usize = WIDTH as usize * HEIGHT as usize;
 const SURFACE_BYTES: usize = (1 + PIXELS) * size_of::<AtomicU32>();
+// Terminal -> compositor: opcode, fullscreen flag, absolute UTF-8 file path.
+pub const PLAY_VIDEO: u8 = 7;
 const FRAME: [u8; 1] = [1];
 
 pub fn send_input(input: Input, pid: u32) -> io::Result<()> {

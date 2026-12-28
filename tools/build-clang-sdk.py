@@ -10,7 +10,8 @@ import tempfile
 
 
 BUILD = Path("build")
-WORK = BUILD / "clang-sdk"
+C_ONLY = sys.argv[1:] == ["--c-only"]
+WORK = BUILD / ("c-runtime" if C_ONLY else "clang-sdk")
 SHARE = WORK / "share"
 LIB = BUILD / "llvm/ziglang/lib"
 CPP = LIB / "libcxx"
@@ -112,6 +113,11 @@ def main():
     with ThreadPoolExecutor(max_workers=int(os.getenv("CLANG_JOBS", "3"))) as pool:
         objects = list(pool.map(compile_unit, c))
         archive("libc.a", [BUILD / "cxx/libc.o", BUILD / "cxx/bridge.o", *objects])
+        if C_ONLY:
+            # The no_std libm archive already carries compiler-builtins.
+            for name in ("start.o", "libm.a"):
+                shutil.copyfile(BUILD / "cxx" / name, SHARE / name)
+            return
         archive("libc++.a", list(pool.map(compile_unit, cxx)))
     run("llvm-strip-19", "--strip-debug", BUILD / "cxx/libm.a", "-o", SHARE / "libm.a")
     builtins = subprocess.check_output(

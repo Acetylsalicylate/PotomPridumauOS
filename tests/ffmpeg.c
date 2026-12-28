@@ -1,5 +1,8 @@
 #include <stdio.h>
+#include <platform.h>
 #include <time.h>
+#include <string.h>
+#include <libavutil/cpu.h>
 #include <libavformat/avformat.h>
 #include <libavcodec/avcodec.h>
 #include <libswscale/swscale.h>
@@ -8,6 +11,9 @@
 #define CHECK(x) do { if (!(x)) { puts("FAIL: " #x); return 1; } } while (0)
 
 int main(void) {
+    char version[24];
+    CHECK(snprintf(version, sizeof(version), "lib%-11s %2d", "avcodec", 63) == 17);
+    CHECK(!strcmp(version, "libavcodec     63"));
     struct tm leap = {.tm_year = 100, .tm_mon = 2, .tm_mday = 0};
     CHECK(mktime(&leap) == 951782400 && leap.tm_mon == 1 && leap.tm_mday == 29);
     AVFormatContext *fmt = NULL;
@@ -40,15 +46,35 @@ int main(void) {
     avcodec_free_context(&ctx);
     avformat_close_input(&fmt);
 
-    struct SwsContext *scale = sws_getContext(2, 2, AV_PIX_FMT_GRAY8,
-        4, 4, AV_PIX_FMT_GRAY8, SWS_POINT, NULL, NULL, NULL);
-    uint8_t src[128] = {1, 2, 3, 4}, dst[128] = {0};
-    const uint8_t *input[4] = {src};
-    uint8_t *output[4] = {dst};
-    int from[4] = {2}, to[4] = {4};
-    CHECK(scale && sws_scale(scale, input, from, 0, 2, output, to) == 4);
-    CHECK(dst[0] == 1 && dst[3] == 2 && dst[12] == 3 && dst[15] == 4);
-    sws_freeContext(scale);
+    CHECK(av_get_cpu_flags() & AV_CPU_FLAG_SSE2);
+    SwsContext *scale = sws_alloc_context();
+    AVFrame *src = av_frame_alloc(), *dst = av_frame_alloc();
+    CHECK(scale && src && dst);
+    scale->threads = 2;
+    scale->flags = SWS_POINT;
+    scale->src_format = scale->dst_format = src->format = dst->format = AV_PIX_FMT_GRAY8;
+    scale->src_w = scale->src_h = src->width = src->height = 256;
+    scale->dst_w = scale->dst_h = dst->width = dst->height = 512;
+    CHECK(sws_init_context(scale, NULL, NULL) == 0 && scale->threads == 2);
+    CHECK(av_frame_get_buffer(src, 32) == 0 && av_frame_get_buffer(dst, 32) == 0);
+    for (int y = 0; y < 256; y++)
+        for (int x = 0; x < 256; x++)
+            src->data[0][y * src->linesize[0] + x] = 1 + x + 3 * y;
+    // sws_scale() uses only the first slice context. Submit the whole frame.
+    for (int i = 0; i < 16; i++)
+        CHECK(sws_scale_frame(scale, dst, src) >= 0);
+    for (int y = 0; y < 512; y++)
+        for (int x = 0; x < 512; x++)
+            CHECK(dst->data[0][y * dst->linesize[0] + x] == (uint8_t)(1 + x / 2 + 3 * (y / 2)));
+    av_frame_free(&src);
+    av_frame_free(&dst);
+    sws_free_context(&scale);
+    static const char probe[] = "-v\0error\0-show_entries\0stream=codec_name\0/sample.wav";
+    static const char encode[] = "-nostdin\0-v\0error\0-i\0/sample.wav\0-f\0null\0-";
+    static const char play[] = "-v\0error\0-an\0-autoexit\0/sample.y4m";
+    CHECK(potom_run("/bin/ffprobe", 12, probe, sizeof(probe)) == 0);
+    CHECK(potom_run("/bin/ffmpeg", 11, encode, sizeof(encode)) == 0);
+    CHECK(potom_run("/bin/ffplay", 11, play, sizeof(play)) == 0);
     puts("ffmpeg: PASS");
     return 0;
 }

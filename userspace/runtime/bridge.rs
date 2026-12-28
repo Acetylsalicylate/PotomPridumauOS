@@ -283,3 +283,64 @@ thread_calls!(
     potom_wait_word => WAIT_WORD,
     potom_signal_word => SIGNAL_WORD
 );
+
+// Keep the C window protocol independent of the widget toolkit and its
+// Rust panic handler. SDL and the C SDK can link it with their own libm.
+use abi::{syscall, syscall4};
+use core::sync::atomic::{AtomicU32, Ordering};
+
+#[repr(C)]
+struct GuiBuffer {
+    pixels: *const u32,
+    width: u16,
+    height: u16,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn gui_send(p: u64, n: u64) -> i64 {
+    syscall4(process::IPC_SEND, syscall(process::GETPPID, 0, 0), p, n, 0) as i64
+}
+#[unsafe(no_mangle)]
+extern "C" fn gui_receive(out: &mut [u8; 8]) -> i64 {
+    let mut bytes = [0; process::MAX_MESSAGE_BYTES];
+    let mut sender = 0u32;
+    let n = syscall4(
+        process::IPC_RECEIVE,
+        bytes.as_mut_ptr() as u64,
+        bytes.len() as u64,
+        &raw mut sender as u64,
+        0,
+    ) as i64;
+    if n <= 0 {
+        return n;
+    }
+    if sender as u64 != syscall(process::GETPPID, 0, 0) || n > 8 {
+        return 0;
+    }
+    out.copy_from_slice(&bytes[..8]);
+    n
+}
+#[unsafe(no_mangle)]
+extern "C" fn gui_prepare(width: u16, height: u16) -> i64 {
+    let len = usize::from(width) * usize::from(height);
+    if len == 0 {
+        return -22;
+    }
+    syscall(gui::SHARED_CREATE, ((len + 1) * 4) as u64, 0) as i64
+}
+#[unsafe(no_mangle)]
+extern "C" fn gui_present(buf: &GuiBuffer) -> i64 {
+    let len = usize::from(buf.width) * usize::from(buf.height);
+    let address = gui_prepare(buf.width, buf.height);
+    if address <= 0 {
+        return address;
+    }
+    let pixels = unsafe { core::slice::from_raw_parts(buf.pixels, len) };
+    let shared = unsafe { core::slice::from_raw_parts(address as *const AtomicU32, len + 1) };
+    shared[0].fetch_add(1, Ordering::SeqCst);
+    for (out, pixel) in shared[1..].iter().zip(pixels) {
+        out.store(*pixel, Ordering::Relaxed);
+    }
+    shared[0].fetch_add(1, Ordering::Release);
+    gui_send([1u8].as_ptr() as u64, 1)
+}

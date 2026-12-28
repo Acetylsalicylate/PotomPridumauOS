@@ -24,16 +24,33 @@ if [[ $cxx == yes ]]; then
     flags+=(-include __config_site -isystem "$root/userspace/libcxx/include"
             -isystem "$lib/libcxx/include")
 fi
-flags+=(-isystem "$("$clang" -print-resource-dir)/include"
+driver=("$clang")
+if [[ -z ${POTOM_CLANG:-} ]] && ! command -v "$clang" >/dev/null; then
+    # The bundled Zig ships Clang 19. Use the Rust toolchain's ELF linker
+    # if there is no standalone LLD on the host.
+    driver=("$lib/../zig" clang)
+    resource=$lib
+    if [[ $link == yes ]] && ! command -v ld.lld >/dev/null; then
+        linker="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld"
+        mkdir -p "$root/build/linker"
+        ln -sfn "$linker" "$root/build/linker/ld.lld"
+        export PATH="$root/build/linker:$PATH"
+    fi
+else
+    resource=$("$clang" -print-resource-dir)
+fi
+flags+=(-isystem "$resource/include"
         -isystem "$lib/libc/include/x86_64-linux-musl" -isystem "$lib/libc/include/generic-musl")
 if [[ $link == yes ]]; then
     libs=("$rt"/{libc.o,bridge.o,libpthread.a,libc++.a,libgui.a,libm.a})
     if [[ -n ${POTOM_C_SDK:-} && $cxx == no ]]; then
         rt=$POTOM_C_SDK
-        libs=("$rt"/{libc.a,libbuiltins.a,libm.a})
+        libs=("$rt/libc.a")
+        if [[ -f $rt/libbuiltins.a ]]; then libs+=("$rt/libbuiltins.a"); fi
+        libs+=("$rt/libm.a")
     fi
     set -- "$@" -nostdlib -fuse-ld=lld -static -Wl,-T,"$root/userspace/linker.ld" \
         -Wl,--defsym=__heap_size=1048576,--build-id=none,-z,max-page-size=0x1000,-z,noexecstack,--gc-sections \
         -L"$rt" "$rt/start.o" -Wl,--start-group "${libs[@]}" -Wl,--end-group
 fi
-exec "$clang" "${flags[@]}" "$@"
+exec "${driver[@]}" "${flags[@]}" "$@"

@@ -143,9 +143,28 @@ test-pthreads: $(BUILD_DIR)/cxx/ready $(USER_ELF) $(STD_ELF) $(RUST_LIB)
 	bash tools/test-pthreads.sh
 
 clang: $(CLANG_IMG)
+.PHONY: sdl2 test-sdl2
+sdl2: $(BUILD_DIR)/sdl2/lib/libSDL2.a
+
+$(BUILD_DIR)/sdl2/lib/libSDL2.a: tools/build-sdl2.sh tools/potom-clang $(wildcard userspace/sdl2/*) | $(BUILD_DIR)/cxx/ready
+	bash tools/build-sdl2.sh
+
+test-sdl2: sdl2 $(USER_ELF) $(STD_ELF) $(RUST_LIB)
+	bash tools/test-pthreads.sh sdl2
+
 .PHONY: ffmpeg test-ffmpeg
-ffmpeg test-ffmpeg: private export POTOM_C_SDK := $(abspath $(BUILD_DIR)/clang-sdk/share)
-ffmpeg: $(BUILD_DIR)/clang-sdk/share/libc.a
+FFMPEG_BINS := $(addprefix $(BUILD_DIR)/ffmpeg/bin/,ffmpeg ffprobe ffplay)
+ifeq ($(MEDIA),1)
+DEVTOOLS_ELFS += $(FFMPEG_BINS)
+endif
+$(FFMPEG_BINS) test-ffmpeg: private export POTOM_C_SDK := $(abspath $(BUILD_DIR)/c-runtime/share)
+$(BUILD_DIR)/c-runtime/share/libc.a: $(BUILD_DIR)/cxx/ready tools/build-clang-sdk.py \
+        userspace/devtools/compat.c userspace/devtools/gas-compat.c userspace/devtools/jump.S
+	CC="$(CC)" python3 tools/build-clang-sdk.py --c-only
+
+ffmpeg: $(FFMPEG_BINS)
+
+$(FFMPEG_BINS) &: tools/build-ffmpeg.sh $(BUILD_DIR)/sdl2/lib/libSDL2.a $(BUILD_DIR)/c-runtime/share/libc.a
 	bash tools/build-ffmpeg.sh
 
 test-ffmpeg: ffmpeg $(USER_ELF) $(STD_ELF) $(RUST_LIB)
