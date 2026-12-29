@@ -5,6 +5,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::debug::{self, Level};
 use crate::keyboard;
+use crate::nvidia::error::NvidiaError;
+use crate::nvidia::tu104::probe_rtx2080_super;
 use crate::pic;
 use crate::scheduler;
 use crate::smp;
@@ -168,6 +170,48 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
         vga.update_cursor();
     }
 
+    let _ = writeln!(vga, "Searching for NVIDIA GPU...");
+
+    match probe_rtx2080_super(&mut vga) {
+        #[allow(unused_variables)]
+        Ok(gpu) => {
+            vga.set_color(Color::LightGreen, Color::Black);
+            let _ = writeln!(vga, "NVIDIA GPU detected");
+        }
+        Err(NvidiaError::DeviceNotFound) => {
+            vga.set_color(Color::Yellow, Color::Black);
+            let _ = writeln!(vga, "NVIDIA GPU not found");
+        }
+        Err(NvidiaError::InvalidBar0) => {
+            vga.set_color(Color::Yellow, Color::Black);
+            let _ = writeln!(vga, "Invalid BAR0");
+        }
+        Err(NvidiaError::InvalidBar1) => {
+            vga.set_color(Color::Yellow, Color::Black);
+            let _ = writeln!(vga, "Invalid BAR1");
+        }
+        Err(NvidiaError::MmioMappingFailed) => {
+            vga.set_color(Color::Yellow, Color::Black);
+            let _ = writeln!(vga, "MMIO mapping failed");
+        }
+        Err(NvidiaError::DeviceNotResponding) => {
+            vga.set_color(Color::Yellow, Color::Black);
+            let _ = writeln!(vga, "NVIDIA GPU not responding");
+        }
+        Err(NvidiaError::UnsupportedChipset) => {
+            vga.set_color(Color::Yellow, Color::Black);
+            let _ = writeln!(vga, "Unsupported NVIDIA GPU chipset");
+        }
+        Err(NvidiaError::Timeout) => {
+            vga.set_color(Color::Yellow, Color::Black);
+            let _ = writeln!(vga, "NVIDIA GPU probe timeout");
+        }
+        Err(NvidiaError::InvalidRegister) => {
+            vga.set_color(Color::Yellow, Color::Black);
+            let _ = writeln!(vga, "Invalid NVIDIA register");
+        }
+    }
+
     unsafe { keyboard::set_vga(vga) };
     input::initialize(framebuffer::available());
     unsafe {
@@ -222,8 +266,10 @@ fn probe_b() -> ! {
 }
 
 fn check_scheduler() {
-    let a = scheduler::spawn(probe_a, scheduler::CpuMask::single(0)).expect("spawn scheduler probe A");
-    let b = scheduler::spawn(probe_b, scheduler::CpuMask::single(0)).expect("spawn scheduler probe B");
+    let a =
+        scheduler::spawn(probe_a, scheduler::CpuMask::single(0)).expect("spawn scheduler probe A");
+    let b =
+        scheduler::spawn(probe_b, scheduler::CpuMask::single(0)).expect("spawn scheduler probe B");
     let deadline = timer::ticks() + 100;
     loop {
         let a_runs = PROBE_A.load(Ordering::Relaxed);

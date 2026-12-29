@@ -8,6 +8,7 @@ use core::arch::asm;
 use core::hint::spin_loop;
 use core::ops::BitOr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::time;
 
 use crate::mem::{self, FrameAllocatorError};
 
@@ -79,6 +80,7 @@ pub enum VirtualMemoryError {
     AlreadyMapped,
     NotMapped,
     PhysicalMemory(FrameAllocatorError),
+    Timeout,
 }
 
 mod direct;
@@ -129,6 +131,53 @@ pub fn map_page(
         flags,
         mem::MAX_MANAGED_PHYSICAL_ADDRESS,
     )
+}
+
+pub struct MmioRegion {
+    virt: u64,
+    phys: u64,
+    size: u64,
+}
+
+impl MmioRegion {
+    pub fn new(virt: u64, phys: u64, size: u64) -> Self {
+        Self { virt, phys, size }
+    }
+
+    pub fn read32(&self, offset: u64) -> Result<u32, VirtualMemoryError> {
+        if offset & 3 != 0 || offset >= self.size {
+            return Err(VirtualMemoryError::UnalignedVirtualAddress);
+        }
+        let addr = self.virt + offset;
+        unsafe { Ok(core::ptr::read_volatile(addr as *const u32)) }
+    }
+
+    pub fn write32(&self, offset: u64, value: u32) -> Result<(), VirtualMemoryError> {
+        if offset & 3 != 0 || offset >= self.size {
+            return Err(VirtualMemoryError::UnalignedVirtualAddress);
+        }
+        let addr = self.virt + offset;
+        unsafe { core::ptr::write_volatile(addr as *mut u32, value) };
+        Ok(())
+    }
+
+    pub fn read_masked32(&self, offset: u64, mask: u32) -> Result<u32, VirtualMemoryError> {
+        let value = self.read32(offset)?;
+        Ok(value & mask)
+    }
+
+    pub fn wait32(&self, offset: u64, mask: u32, expected: u32, timeout_ms: u64) -> Result<(), VirtualMemoryError> {
+        let start = crate::timer::elapsed_nanos();
+        let timeout_ns = timeout_ms.saturating_mul(1_000_000);
+        while self.read_masked32(offset, mask)? != expected {
+            if crate::timer::elapsed_nanos() - start > timeout_ns {
+                return Err(VirtualMemoryError::Timeout);
+            }
+            crate::timer::sleep_ticks(time::Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
 }
 
 /// Map a PCI MMIO page, including BARs above the frame allocator's RAM range.

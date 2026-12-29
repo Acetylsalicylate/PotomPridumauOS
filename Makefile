@@ -266,8 +266,28 @@ $(BUILD_DIR)/packages.img $(CLANG_IMG): tools/build-packages.py $(BUILD_DIR)/bin
                   $(wildcard packages/* packages/*/* packages/*/share/* packages/*/bin/*) | $(BUILD_DIR)
 	CC="$(CC)" python3 tools/build-packages.py packages "$@" "$(if $(DOOM_ELF),$(DOOM_SRC))" $(if $(filter $(CLANG_IMG),$@),--clang)
 
-run: $(ISO) $(DATA_IMG) $(PACKAGES_IMG)
-	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cpu $(QEMU_CPU) -cdrom $(ISO) -boot order=d -serial stdio -monitor none \
+.PHONY: run-vfio check-vfio
+VFIO_GPU ?= 0000:01:00.0
+
+check-vfio:
+	@set -eu; gpu=/sys/bus/pci/devices/$(VFIO_GPU); \
+	test -d "$$gpu/iommu_group" || { echo "No IOMMU group for $(VFIO_GPU)"; exit 1; }; \
+	group=$$(readlink -f "$$gpu/iommu_group"); \
+	for dev in "$$group"/devices/*; do \
+		case $$(cat "$$dev/class") in 0x0604*) continue ;; esac; \
+		test "$$(readlink -f "$$dev/driver")" = /sys/bus/pci/drivers/vfio-pci || \
+			{ echo "$${dev##*/} must be bound to vfio-pci"; exit 1; }; \
+	done; \
+	for node in /dev/kvm /dev/vfio/vfio /dev/vfio/"$${group##*/}"; do \
+		test -r "$$node" && test -w "$$node" || { echo "Need read/write access to $$node"; exit 1; }; \
+	done
+
+# Keep the emulated VGA for the console. Only expose the GPU function to the guest.
+run-vfio: QEMU_CPU = host
+run-vfio: VFIO_ARGS = -accel kvm -device vfio-pci,host=$(VFIO_GPU),rombar=0
+run-vfio: check-vfio
+run run-vfio: $(ISO) $(DATA_IMG) $(PACKAGES_IMG)
+	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cpu $(QEMU_CPU) $(VFIO_ARGS) -cdrom $(ISO) -boot order=d -serial stdio -monitor none \
 		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" $(PACKAGES_DRIVE) \
 		-audiodev $(AUDIO_BACKEND),id=audio,out.frequency=48000 -device AC97,audiodev=audio
 

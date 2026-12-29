@@ -43,3 +43,4 @@ mod user_tasks;
 mod userspace;
 mod vga;
 pub mod vm;
+mod nvidia;
