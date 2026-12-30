@@ -45,7 +45,10 @@ jobs:
       - name: Install ISO build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y binutils ffmpeg grub-common grub-pc-bin make nasm python3 xorriso
+          sudo apt-get install -y binutils ffmpeg grub-common grub-pc-bin make nasm pkg-config python3-venv xorriso
+          python3 -m venv build/icons-venv
+          build/icons-venv/bin/pip install -r tools/icons-requirements.txt
+          echo "$PWD/build/icons-venv/bin" >> "$GITHUB_PATH"
 
       - name: Build bootable ISO
         run: make build/PotomPridumauOS.iso

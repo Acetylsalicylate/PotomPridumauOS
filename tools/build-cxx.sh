@@ -29,4 +29,6 @@ tools/potom-clang++ userspace/libcxx/filesystem.cpp -o "$dir/filesystem.o"
 tools/potom-clang++ userspace/libcxx/runtime.cpp -o "$dir/runtime.o"
 ar rcs "$dir/libc++.a" "$dir"/{algorithm,hash,string,charconv,path,error_category,system_error,filesystem,d2fixed,d2s,f2s,runtime}.o
 "${rust[@]}" --crate-name potom_gui_toolkit --crate-type=rlib userspace/gui-toolkit/src/lib.rs -o "$dir/libpotom_gui_toolkit.rlib"
-"${rust[@]}" --crate-type=staticlib userspace/runtime/gui.rs --extern potom_gui_toolkit="$dir/libpotom_gui_toolkit.rlib" -o "$dir/libgui.a"
+"${rust[@]}" --crate-type=rlib userspace/runtime/gui_panic.rs -o "$dir/libgui_panic.rlib"
+"${rust[@]}" --crate-type=staticlib userspace/runtime/gui.rs --extern gui_panic="$dir/libgui_panic.rlib" \
+    --extern potom_gui_toolkit="$dir/libpotom_gui_toolkit.rlib" -o "$dir/libgui.a"

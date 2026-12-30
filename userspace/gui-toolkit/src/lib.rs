@@ -3,6 +3,7 @@
 
 extern crate alloc;
 
+pub mod animation;
 pub mod widgets;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -75,7 +76,21 @@ impl Canvas<'_> {
         }
     }
 
-    pub fn text(&mut self, mut x: u16, y: u16, text: &str, scale: u16, color: u32) {
+    pub fn text(&mut self, x: u16, y: u16, text: &str, scale: u16, color: u32) {
+        self.styled_text(x, y, text, scale, color, false, false);
+    }
+
+    /// Bold and slanted text keeps the fixed six-pixel advance of the bitmap font.
+    pub fn styled_text(
+        &mut self,
+        mut x: u16,
+        y: u16,
+        text: &str,
+        scale: u16,
+        color: u32,
+        bold: bool,
+        italic: bool,
+    ) {
         if scale == 0 || u32::from(x) >= self.area.right() || u32::from(y) >= self.area.bottom() {
             return;
         }
@@ -111,6 +126,14 @@ impl Canvas<'_> {
                 b'%' => [25, 25, 2, 4, 8, 19, 19],
                 b'*' => [0, 21, 14, 31, 14, 21, 0],
                 b'~' => [0, 0, 9, 22, 0, 0, 0],
+                b'#' => [10, 10, 31, 10, 31, 10, 10],
+                b'@' => [14, 17, 23, 21, 23, 16, 14],
+                b'$' => [4, 15, 20, 14, 5, 30, 4],
+                b'&' => [12, 18, 20, 8, 21, 18, 13],
+                b'{' => [3, 4, 4, 8, 4, 4, 3],
+                b'}' => [24, 4, 4, 2, 4, 4, 24],
+                b'^' => [4, 10, 17, 0, 0, 0, 0],
+                b'`' => [8, 4, 0, 0, 0, 0, 0],
                 b' ' => [0; 7],
                 _ => cyrillic(character).unwrap_or([14, 17, 1, 2, 4, 0, 4]),
             };
@@ -119,9 +142,11 @@ impl Canvas<'_> {
                     if bits & (16 >> column) != 0 {
                         self.fill(
                             Rect::new(
-                                x.saturating_add(column.saturating_mul(scale)),
+                                x.saturating_add(
+                                    (column + u16::from(italic && row < 3)).saturating_mul(scale),
+                                ),
                                 y.saturating_add((row as u16).saturating_mul(scale)),
-                                scale,
+                                scale.saturating_add(u16::from(bold)),
                                 scale,
                             ),
                             color,
@@ -167,15 +192,36 @@ impl Canvas<'_> {
         if width == 0 || height == 0 || usize::from(width) * usize::from(height) > pixels.len() {
             return;
         }
+        // Advance by an exact rational step. A non-integer window scale must
+        // give the same source pixel even when a repaint starts mid-row.
+        let divisor = usize::from(rect.width);
+        let step = usize::from(width) / divisor;
+        let remainder = usize::from(width) % divisor;
+        let start = usize::from(clipped.x - rect.x) * usize::from(width);
+        let stride = usize::from(self.area.width);
+        let len = usize::from(clipped.width);
+        let mut previous = None;
         for y in u32::from(clipped.y)..clipped.bottom() {
             let row = (y - u32::from(rect.y)) * u32::from(height) / u32::from(rect.height);
             let src = row as usize * usize::from(width);
-            let dst = (y - u32::from(self.area.y)) as usize * usize::from(self.area.width)
+            let dst = (y - u32::from(self.area.y)) as usize * stride
                 + usize::from(clipped.x - self.area.x);
-            for column in 0..usize::from(clipped.width) {
-                let x = usize::from(clipped.x - rect.x) + column;
-                self.pixels[dst + column] =
-                    pixels[src + x * usize::from(width) / usize::from(rect.width)];
+            if previous == Some(row) {
+                self.pixels
+                    .copy_within(dst - stride..dst - stride + len, dst);
+                continue;
+            }
+            previous = Some(row);
+            let mut index = src + start / divisor;
+            let mut fraction = start % divisor;
+            for pixel in &mut self.pixels[dst..dst + len] {
+                *pixel = pixels[index];
+                index += step;
+                fraction += remainder;
+                if fraction >= divisor {
+                    index += 1;
+                    fraction -= divisor;
+                }
             }
         }
     }
@@ -342,6 +388,32 @@ mod tests {
         }
         .scaled_surface(Rect::new(10, 10, 5, 3), &[1, 2, 3, 4], 2, 2);
         assert_eq!(pixels, [1, 2, 2, 3, 4, 4]);
+    }
+
+    #[test]
+    fn scaled_clips_match_nearest_neighbor_during_resize() {
+        let source: [u32; 35] = core::array::from_fn(|i| i as u32 + 1);
+        for w in 1..=20 {
+            for h in 1..=15 {
+                let mut pixels = [0; 96];
+                let area = Rect::new(6, 5, 12, 8);
+                let mut c = Canvas {
+                    area,
+                    pixels: &mut pixels,
+                };
+                c.scaled_surface(Rect::new(4, 4, w, h), &source, 7, 5);
+                for y in 1..=8 {
+                    for x in 2..14 {
+                        let expected = if x < w && y < h {
+                            source[((y * 5 / h) * 7 + x * 7 / w) as usize]
+                        } else {
+                            0
+                        };
+                        assert_eq!(pixels[((y - 1) * 12 + x - 2) as usize], expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

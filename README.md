@@ -89,9 +89,12 @@ The following tools are required to build the project:
 
 - Rust with the `x86_64-unknown-none` target;
 - Cargo and the matching `rust-src` component with vendored dependencies;
-- Python 3 for building the Rust standard-library port;
+- Python 3.10+ with Pillow for desktop icons and resvg-py for SVG sources
+  (`python3 -m pip install -r tools/icons-requirements.txt` in a virtual environment);
 - Linux x86_64, Bash, GCC, GNU binutils, curl and sha256sum for C++. The first build downloads the [Clang and libc++ bundle](docs/ports.md#c23).
 - NASM;
+- pkg-config, patch and xz for the built-in player. The first build downloads SDL2 and FFmpeg. Use `make MEDIA=0` to omit the port.
+- dosfstools and mtools for the data disk and file transfers.
 - GNU `ld`;
 - `grub-mkrescue`;
 - `gzip`
@@ -137,9 +140,38 @@ Run the kernel in QEMU through the Makefile:
 make run
 ```
 
-This boots directly into the desktop with a terminal window. QEMU attaches
+This boots into the desktop. Press F1 for the terminal. QEMU attaches
 an AC’97 device and a FAT32 image mounted at `/data`. Enter `ls /music`,
 `play`, or `stop` in the terminal.
+
+### Transferring files between the host and the guest
+
+Run these commands on Linux or WSL while QEMU is stopped. The first import
+creates the separate `potom-data.img` disk if needed. Changing its contents
+does not require rebuilding the ISO.
+
+```sh
+make import FILE="/mnt/d/Media/My clip.mp4"
+python3 tools/host-files.py put notes.md Music/ --to /data/Inbox
+python3 tools/host-files.py ls /data/Inbox
+make run-iso
+```
+
+`make run-iso` boots the existing `build/PotomPridumauOS.iso` and attaches
+the package disk if available. Use `make run` for a first build and launch.
+In the guest, press **F5 → Data → Inbox**, select a file and press Enter.
+Save changes under `/data` and stop QEMU before copying files back.
+
+```sh
+make export FILE=/data/Inbox/notes.md OUT=build/export
+python3 tools/host-files.py get /data/Inbox --to build/backup
+```
+
+Transfers leave existing files untouched. For a different disk, pass the
+same `DATA_IMG=path` to make for import, run and export, or specify
+`--image path` before the Python subcommand. New disks default to 256 MiB.
+For larger videos, create a separate disk with
+`make disk DATA_IMG=media.img DATA_SIZE=2G`. Existing disks keep their size.
 
 ## Cleaning
 
@@ -327,20 +359,26 @@ space. This boot mode runs one foreground graphical application.
 
 ### Desktop in QEMU
 
-The desktop starts with shortcuts for the terminal, counter, clock and video.
+The desktop starts with shortcuts for the built-in applications.
 The terminal runs the same shell as the serial recovery console. Click a
 window or press Tab to focus it. Drag the title bar to move a window or
 drag edges and corners to resize it. Title bar controls minimize, maximize,
 restore and close windows. Click a window on the top bar to bring it forward
 or minimize the active window. The Doom shortcut appears after
 `postman -i doom` and disappears after `postman -r doom`.
-F4 opens [CoolTaskManager](docs/desktop.md#cooltaskmanager).
-F1 opens or focuses the terminal,
-Page Up and Page Down scroll its output and Esc ends the session.
+F1 opens the terminal and F4 opens [CoolTaskManager](docs/desktop.md#cooltaskmanager).
+
+- **F2** opens [Media Player](docs/desktop.md#media-player). Select Open to browse. Space pauses, Left and Right seek five seconds, Up and Down change volume and M toggles mute.
+- **F5** opens [Files](docs/desktop.md#files). Enter opens the selected item in its associated app. E opens the editor, P previews the first 4 KiB and V switches grid/list views.
+- **F6** opens [Text Editor](docs/desktop.md#text-editor). Try `/examples/notes.md`. Ctrl+P toggles source and formatted Markdown. Ctrl+S saves and Ctrl+Shift+S chooses a path on `/data`.
+
+Esc goes back in Files or closes a dialog, the editor or the player. The editor
+prompts before discarding unsaved changes. Elsewhere Esc ends the desktop
+session once the editor is closed.
 
 The compositor owns the framebuffer and raw PS/2 input. Each application
-draws its own surface and sends pixel tiles via IPC. The compositor shows
-a surface after receiving all its tiles and delivers input to the focused
+draws its own shared surface and sends a notification via IPC. The compositor
+shows complete frames and delivers input to the focused
 client. The boot CPU time-slices up to eight user processes in a desktop
 session. Sleep and blocking waits let other processes run.
 
@@ -410,7 +448,7 @@ Freedoom IWAD. The port builds with an x86-64 C compiler and GNU linker.
 It supports single-player gameplay and sound effects. Doom music and
 network play are currently unavailable.
 
-Press **F2** to play Bad Apple and **Esc** to return to the desktop. With
+Press **F7** to play the fullscreen Bad Apple demo and **Esc** to return to the desktop. With
 `rootfs/video/bad apple.mp4` present, the build uses host FFmpeg to package
 320×180 grayscale frames at 30 FPS and a PCM track. The guest streams the
 result and sends audio to AC’97.

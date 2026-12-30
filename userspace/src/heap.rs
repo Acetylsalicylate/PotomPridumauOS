@@ -3,7 +3,7 @@ use core::cell::UnsafeCell;
 use core::ptr;
 
 const BLOCK_SIZE: usize = 16;
-// The compositor retains front and staging buffers for every window.
+// The compositor retains one front buffer per window and a shared scratch buffer.
 pub const HEAP_SIZE: usize = if cfg!(target_os = "none") {
     512 * 1024
 } else {

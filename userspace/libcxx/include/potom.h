@@ -35,6 +35,7 @@ void gui_progress(GuiBuffer *, uint16_t, uint16_t, uint16_t, uint16_t, uint16_t,
 long gui_prepare(uint16_t width, uint16_t height);
 long gui_present(GuiBuffer *);
 long gui_receive(uint8_t packet[8]);
+long gui_receive_bytes(uint8_t *packet, size_t capacity);
 long gui_send(const void *, size_t);
 #ifdef __cplusplus
 }

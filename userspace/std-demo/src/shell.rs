@@ -9,8 +9,8 @@ const MAX_LINE: usize = 4096;
 const HISTORY_LIMIT: usize = 128;
 const HISTORY_FILE: &str = "/data/.shell_history";
 const COMMANDS: &[&str] = &[
-    "help", "history", "play", "video", "stop", "cd", "ls", "cat", "mkdir", "rmdir", "rm", "mv",
-    "cp", "touch", "write", "append", "truncate", "sync", "exit",
+    "help", "history", "play", "video", "edit", "stop", "cd", "ls", "cat", "mkdir", "rmdir", "rm",
+    "mv", "cp", "touch", "write", "append", "truncate", "sync", "exit",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -670,17 +670,25 @@ fn command(words: &[String], player: &mut Player, history: &mut History) -> io::
             println!("grep [-n] PATTERN FILE     stat PATH ...");
             println!("sort FILE     uniq FILE     kilo FILE");
             println!("play [MP3/WAV]    stop");
-            println!("video [-fs] FILE    (desktop with ffplay)");
+            println!("edit FILE     video [-fs] FILE   (desktop)");
             println!("postman list | installed | info NAME | -i [-c] NAME | -r NAME");
             println!("ld [-e ENTRY] [-o FILE] OBJECT...");
             println!("history [purge | last N | on | off | uo]");
             println!("Optional development tools: lua, micropython, slimcc, as");
         }
         ["history", ..] => history_command(&words[1..], history)?,
+        ["edit", path] => {
+            let file = fs::canonicalize(path)?;
+            std_demo::desktop::request_file(std_demo::desktop::EDITOR, &file)?;
+        }
         ["video", path] | ["video", "-fs", path] => {
             let desktop = potompridumau::parent_pid()?
                 .ok_or_else(|| io::Error::other("video requires the desktop"))?;
-            fs::metadata("/bin/ffplay")?;
+            fs::metadata(if args.len() == 3 {
+                "/bin/ffplay"
+            } else {
+                "/bin/desktop-player"
+            })?;
             let file = fs::canonicalize(path)?;
             let mut request = vec![std_demo::desktop::PLAY_VIDEO, u8::from(args.len() == 3)];
             request.extend_from_slice(file.as_os_str().as_encoded_bytes());

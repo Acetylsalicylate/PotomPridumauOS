@@ -14,7 +14,7 @@ BUILD_DIR := build
 ISO_DIR   := $(BUILD_DIR)/isodir
 USER_ELF  := $(BUILD_DIR)/hello.elf
 STD_ELF   := $(BUILD_DIR)/std-demo.elf
-UTILITY_ELFS := $(addprefix $(BUILD_DIR)/bin/,postman ld echo pwd wc tail grep sort uniq stat gui-demo desktop desktop-counter desktop-clock thread-test std-demo bad-apple)
+UTILITY_ELFS := $(addprefix $(BUILD_DIR)/bin/,postman ld echo pwd wc tail grep sort uniq stat gui-demo desktop desktop-counter desktop-clock desktop-files desktop-editor thread-test std-demo bad-apple)
 C_APP_ELFS := $(addprefix $(BUILD_DIR)/bin/,head kilo)
 DEVTOOLS_SRC ?= $(BUILD_DIR)/devtools-src
 SLIMCC_SDK := $(addprefix $(BUILD_DIR)/sdk/,lib/start.o lib/libc.o lib/slimcc.LICENSE) \
@@ -50,6 +50,7 @@ CLANG_IMG := $(BUILD_DIR)/packages-clang.img
 PACKAGES_IMG := $(if $(filter 1,$(WITH_CLANG)),$(CLANG_IMG),$(BUILD_DIR)/packages.img)
 PACKAGES_DRIVE := -drive "file=$(PACKAGES_IMG),format=raw,if=ide,index=1"
 DATA_IMG  ?= potom-data.img
+DATA_SIZE ?= 256M
 USB_DISK  ?=
 ROOTFS_IMG := $(BUILD_DIR)/rootfs.img
 KERNEL    := $(BUILD_DIR)/kernel.elf
@@ -73,7 +74,7 @@ $(USER_ELF): userspace/Cargo.toml userspace/Cargo.lock userspace/build.rs usersp
 
 $(STD_ELF) $(UTILITY_ELFS) &: Makefile userspace/linker.ld $(wildcard userspace/src/*_abi.rs) userspace/src/abi.rs userspace/src/heap.rs \
            $(wildcard userspace/vendor/*/Cargo.toml userspace/vendor/*/src/*.rs userspace/vendor/*/src/*/*.rs) \
-           $(wildcard userspace/std-port/* userspace/gui-toolkit/Cargo.toml userspace/gui-toolkit/src/*.rs userspace/std-demo/Cargo.* userspace/std-demo/src/*.rs userspace/std-demo/src/bin/*.rs userspace/std-demo/src/bin/desktop/*.rs) | $(BUILD_DIR)
+           $(wildcard userspace/std-port/* userspace/gui-toolkit/Cargo.toml userspace/gui-toolkit/src/*.rs userspace/std-demo/Cargo.* userspace/std-demo/src/*.rs userspace/std-demo/src/bin/*.rs userspace/std-demo/src/bin/*/*.rs) | $(BUILD_DIR)
 	python3 userspace/std-port/build.py $(STD_ELF) $(UTILITY_ELFS)
 
 ifneq ($(VIDEO),)
@@ -153,11 +154,13 @@ test-sdl2: sdl2 $(USER_ELF) $(STD_ELF) $(RUST_LIB)
 	bash tools/test-pthreads.sh sdl2
 
 .PHONY: ffmpeg test-ffmpeg
+MEDIA ?= 1
 FFMPEG_BINS := $(addprefix $(BUILD_DIR)/ffmpeg/bin/,ffmpeg ffprobe ffplay)
+PLAYER := $(BUILD_DIR)/bin/desktop-player
 ifeq ($(MEDIA),1)
-DEVTOOLS_ELFS += $(FFMPEG_BINS)
+DEVTOOLS_ELFS += $(FFMPEG_BINS) $(PLAYER)
 endif
-$(FFMPEG_BINS) test-ffmpeg: private export POTOM_C_SDK := $(abspath $(BUILD_DIR)/c-runtime/share)
+$(FFMPEG_BINS) $(PLAYER) test-ffmpeg: private export POTOM_C_SDK := $(abspath $(BUILD_DIR)/c-runtime/share)
 $(BUILD_DIR)/c-runtime/share/libc.a: $(BUILD_DIR)/cxx/ready tools/build-clang-sdk.py \
         userspace/devtools/compat.c userspace/devtools/gas-compat.c userspace/devtools/jump.S
 	CC="$(CC)" python3 tools/build-clang-sdk.py --c-only
@@ -167,8 +170,31 @@ ffmpeg: $(FFMPEG_BINS)
 $(FFMPEG_BINS) &: tools/build-ffmpeg.sh $(BUILD_DIR)/sdl2/lib/libSDL2.a $(BUILD_DIR)/c-runtime/share/libc.a
 	bash tools/build-ffmpeg.sh
 
+# Resolve the C runtime's libm before the GUI's standalone panic handler.
+$(PLAYER): userspace/player/main.c userspace/player/media.c userspace/player/media.h $(FFMPEG_BINS) \
+           $(BUILD_DIR)/cxx/ready tools/potom-clang userspace/linker.ld Makefile
+	tools/potom-clang -Iuserspace/libcxx/include -I$(BUILD_DIR)/ffmpeg/include -std=gnu11 -pthread -O2 -Wall -Wextra \
+		$(filter %.c,$^) -L$(BUILD_DIR)/ffmpeg/lib -lavformat -lavcodec -lswscale -lswresample -lavutil \
+		$(BUILD_DIR)/c-runtime/share/libm.a $(BUILD_DIR)/cxx/libgui.a -o $@
+
 test-ffmpeg: ffmpeg $(USER_ELF) $(STD_ELF) $(RUST_LIB)
 	bash tools/test-pthreads.sh ffmpeg
+
+.PHONY: test-editor-model test-desktop-apps test-host-files
+test-editor-model: | $(BUILD_DIR)
+	rustc --edition=2024 --test userspace/std-demo/src/bin/editor/document.rs -o $(BUILD_DIR)/test-document
+	$(BUILD_DIR)/test-document
+	rustc --edition=2024 --crate-type=rlib --crate-name potom_gui_toolkit userspace/gui-toolkit/src/lib.rs -o $(BUILD_DIR)/libpotom_gui_toolkit.rlib
+	rustc --edition=2024 --test userspace/std-demo/src/bin/editor/markdown.rs --extern potom_gui_toolkit=$(BUILD_DIR)/libpotom_gui_toolkit.rlib -o $(BUILD_DIR)/test-markdown
+	$(BUILD_DIR)/test-markdown
+
+test-host-files:
+	python3 tools/test-host-files.py
+
+test-desktop-apps: test-editor-model test-host-files $(ISO)
+	python3 tools/test-files.py $(ISO)
+	python3 tools/test-editor.py $(ISO)
+	python3 tools/test-player.py $(ISO)
 
 CLANG_NATIVE := $(BUILD_DIR)/llvm-native/ready
 CLANG_SDK := $(addprefix $(BUILD_DIR)/clang-sdk/share/,start.o libc.a libc++.a libm.a libbuiltins.a \
@@ -196,7 +222,7 @@ test-clang: $(FS_ISO) $(CLANG_IMG) $(ISO)
 	python3 tools/test-toolchain.py $< --clang $(CLANG_IMG) $(ISO)
 
 $(ROOTFS_IMG): tools/pack-rootfs.py $(UTILITY_ELFS) $(CXX_APPS) $(BUILD_DIR)/bin/head $(DEVTOOLS_ELFS) $(SDK_FILES) $(VIDEO) force-rootfs | $(BUILD_DIR)
-	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(CXX_APPS) $(BUILD_DIR)/bin/head $(DEVTOOLS_ELFS) $(SDK_ARGS) \
+	python3 tools/pack-rootfs.py "$(ROOTFS_DIR)" $@ $(UTILITY_ELFS) $(CXX_APPS) $(BUILD_DIR)/bin/head $(DEVTOOLS_ELFS) --icons userspace/icons $(SDK_ARGS) \
 		$(if $(VIDEO),--video $(VIDEO))
 
 $(BUILD_DIR)/bin/doom: tools/build-doom.py userspace/runtime/bridge.rs userspace/runtime/platform.h userspace/linker.ld userspace/src/abi.rs \
@@ -287,6 +313,13 @@ run-vfio: QEMU_CPU = host
 run-vfio: VFIO_ARGS = -accel kvm -device vfio-pci,host=$(VFIO_GPU),rombar=0
 run-vfio: check-vfio
 run run-vfio: $(ISO) $(DATA_IMG) $(PACKAGES_IMG)
+
+# Boot a prebuilt image after a host transfer, even without the cross toolchain.
+.PHONY: run-iso
+run-iso: $(DATA_IMG)
+run-iso: PACKAGES_DRIVE := $(if $(wildcard $(PACKAGES_IMG)),$(PACKAGES_DRIVE))
+run run-vfio run-iso:
+	@test -r "$(ISO)" || { echo 'Missing $(ISO). Build it with make first.'; exit 1; }
 	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cpu $(QEMU_CPU) $(VFIO_ARGS) -cdrom $(ISO) -boot order=d -serial stdio -monitor none \
 		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" $(PACKAGES_DRIVE) \
 		-audiodev $(AUDIO_BACKEND),id=audio,out.frequency=48000 -device AC97,audiodev=audio
@@ -295,9 +328,21 @@ run-audio: run
 
 disk: $(DATA_IMG)
 
+# These targets only touch the data disk. FILE and OUT may include spaces.
+.PHONY: import export
+import export: export FILE := $(FILE)
+import export: export OUT := $(OUT)
+import: $(DATA_IMG)
+	@test -n "$$FILE" || { echo 'Use make import FILE="path/to/file or folder"'; exit 1; }
+	python3 tools/host-files.py --image "$(DATA_IMG)" put -- "$$FILE"
+
+export:
+	@test -n "$$FILE" || { echo 'Use make export FILE=/data/notes.md OUT=build/export'; exit 1; }
+	python3 tools/host-files.py --image "$(DATA_IMG)" get "$$FILE" --to "$${OUT:-.}"
+
 $(DATA_IMG):
 	@set -eu; temp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$temp"' EXIT; \
-		truncate -s 256M "$$temp"; mkfs.fat -F 32 -n POTOMDATA "$$temp"; ln "$$temp" "$@"
+		truncate -s "$(DATA_SIZE)" "$$temp"; mkfs.fat -F 32 -n POTOMDATA "$$temp"; ln "$$temp" "$@"
 
 run-fs: $(FS_ISO) $(DATA_IMG) $(PACKAGES_IMG)
 	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cpu $(QEMU_CPU) -cdrom $(FS_ISO) -boot order=d \

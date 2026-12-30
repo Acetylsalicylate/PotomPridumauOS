@@ -302,6 +302,15 @@ extern "C" fn gui_send(p: u64, n: u64) -> i64 {
 }
 #[unsafe(no_mangle)]
 extern "C" fn gui_receive(out: &mut [u8; 8]) -> i64 {
+    gui_receive_bytes(out.as_mut_ptr(), out.len())
+}
+
+/// Same parent check as gui_receive, with room for a UTF-8 open-file request.
+#[unsafe(no_mangle)]
+extern "C" fn gui_receive_bytes(out: *mut u8, capacity: usize) -> i64 {
+    if out.is_null() || capacity == 0 {
+        return -22;
+    }
     let mut bytes = [0; process::MAX_MESSAGE_BYTES];
     let mut sender = 0u32;
     let n = syscall4(
@@ -314,10 +323,11 @@ extern "C" fn gui_receive(out: &mut [u8; 8]) -> i64 {
     if n <= 0 {
         return n;
     }
-    if sender as u64 != syscall(process::GETPPID, 0, 0) || n > 8 {
+    if sender as u64 != syscall(process::GETPPID, 0, 0) || n as usize > capacity {
         return 0;
     }
-    out.copy_from_slice(&bytes[..8]);
+    // The caller provides a writable buffer of capacity bytes.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), out, n as usize) };
     n
 }
 #[unsafe(no_mangle)]

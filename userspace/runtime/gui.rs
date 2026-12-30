@@ -1,5 +1,8 @@
 //! Single-threaded C bindings for the compositor and the native GUI toolkit.
 #![no_std]
+// Keep the panic handler in a separate archive member. Applications linking
+// both the GUI and the C math runtime already get one from libm.
+extern crate gui_panic;
 use core::alloc::{GlobalAlloc, Layout};
 use potom_gui_toolkit::{
     Canvas, Rect,
@@ -31,10 +34,6 @@ unsafe impl GlobalAlloc for Heap {
 }
 #[global_allocator]
 static ALLOC: Heap = Heap;
-#[panic_handler]
-fn panic(_: &core::panic::PanicInfo) -> ! {
-    abi::exit(134)
-}
 
 #[repr(C)]
 pub struct Buffer {

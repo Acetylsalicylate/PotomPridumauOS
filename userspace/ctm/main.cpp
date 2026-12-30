@@ -149,6 +149,9 @@ struct Monitor {
         int app = path == "/bin/terminal"          ? 0
                   : path == "/bin/desktop-counter" ? 1
                   : path == "/bin/desktop-clock"   ? 2
+                  : path == "/bin/desktop-player"  ? 3
+                  : path == "/bin/desktop-files"   ? 5
+                  : path == "/bin/desktop-editor"  ? 6
                                                    : -1;
         if (app >= 0) {
             uint8_t message[]{6, uint8_t(app)};

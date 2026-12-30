@@ -36,12 +36,15 @@ class Desktop:
 
 
 @contextmanager
-def boot_desktop(iso, disk, ram="256M"):
+def boot_desktop(iso, disk, ram="256M", audio=None, cpu=None):
     with tempfile.TemporaryDirectory() as tmp:
         log = Path(tmp) / "serial"
+        sound = (["-audiodev", f"wav,id=audio,out.frequency=48000,path={audio}",
+                  "-device", "AC97,audiodev=audio"] if audio else [])
         with subprocess.Popen([
             "qemu-system-x86_64", "-m", ram, "-smp", "4", "-cdrom", iso,
             "-boot", "order=d", "-drive", f"file={disk},format=raw,if=ide,index=0",
+            *sound, *(["-cpu", cpu] if cpu else []),
             "-display", "none", "-serial", f"file:{log}", "-monitor", "stdio", "-no-reboot",
         ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as vm:
             try:

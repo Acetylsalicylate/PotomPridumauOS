@@ -297,6 +297,9 @@ impl Terminal {
 
     pub fn paint(&self, canvas: &mut Canvas<'_>, area: Rect, focused: bool) {
         canvas.fill(area, 0x0d1926);
+        // Transient window bounds can be smaller than the logical terminal grid.
+        let available = area.width.saturating_sub(2 * PADDING);
+        let space = area.height.saturating_sub(2 * PADDING);
         if let Some(screen) = &self.screen {
             // Alternate-screen programs expect a fixed 49x13 TTY.
             let scale = if area.width >= WIDTH && area.height >= HEIGHT {
@@ -306,8 +309,10 @@ impl Terminal {
             };
             let cell_width = CELL_WIDTH * scale / 2;
             let cell_height = CELL_HEIGHT * scale / 2;
-            for (row, line) in screen.cells.iter().enumerate() {
-                let text: String = line.iter().collect();
+            let columns = usize::from(available / cell_width);
+            let rows = usize::from(space / cell_height);
+            for (row, line) in screen.cells.iter().take(rows).enumerate() {
+                let text: String = line.iter().take(columns).collect();
                 canvas.text(
                     area.x + PADDING,
                     area.y + PADDING + row as u16 * cell_height,
@@ -316,7 +321,8 @@ impl Terminal {
                     0xdceadc,
                 );
             }
-            if focused && screen.cursor && screen.column < COLUMNS {
+            if focused && screen.cursor && screen.column < columns.min(COLUMNS) && screen.row < rows
+            {
                 canvas.fill(
                     Rect::new(
                         area.x + PADDING + screen.column as u16 * cell_width,
@@ -329,6 +335,7 @@ impl Terminal {
             }
             return;
         }
+        let columns = self.columns.min(usize::from(available / CELL_WIDTH));
         let total = self.visual_rows();
         let end = total.saturating_sub(self.scroll);
         let start = end.saturating_sub(self.rows);
@@ -336,6 +343,9 @@ impl Terminal {
         for (index, line) in self.lines.iter().enumerate() {
             let count = line.len().div_ceil(self.columns).max(1);
             for part in start.saturating_sub(base)..count.min(end.saturating_sub(base)) {
+                if base + part - start >= usize::from(space / CELL_HEIGHT) {
+                    return;
+                }
                 let y = area.y + PADDING + (base + part - start) as u16 * CELL_HEIGHT;
                 if u32::from(y) >= canvas.area.bottom()
                     || u32::from(y + CELL_HEIGHT) <= u32::from(canvas.area.y)
@@ -343,11 +353,12 @@ impl Terminal {
                     continue;
                 }
                 let offset = part * self.columns;
-                let text: String = line[offset..line.len().min(offset + self.columns)]
+                let text: String = line[offset..line.len().min(offset + columns)]
                     .iter()
                     .collect();
                 canvas.text(area.x + PADDING, y, text.trim_end(), 2, 0xdceadc);
                 if focused
+                    && self.column % self.columns < columns
                     && self.scroll == 0
                     && index + 1 == self.lines.len()
                     && self.column / self.columns == part
