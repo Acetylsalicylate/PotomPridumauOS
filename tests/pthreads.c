@@ -24,6 +24,36 @@ static pthread_key_t key;
 static int calls, ready, go, total;
 static atomic_int destructors, leaders, detached;
 static FILE *stream;
+static long last_clock;
+
+// Check raw return values before libc translates negative errno numbers.
+enum { MONOTONIC_NS = 2, SLEEP = 5, WAIT_WORD = 70 };
+static long call(long nr, long a, long b, long c)
+{
+    __asm__ volatile("int $0x80" : "+a"(nr) : "D"(a), "S"(b), "d"(c) : "memory");
+    return nr;
+}
+
+static long now(void) { return call(MONOTONIC_NS, 0, 0, 0); }
+
+static void check_waits(void)
+{
+    uint32_t word = 7;
+    CHECK(call(-1, 0, 0, 0) == -ENOSYS);
+    CHECK(call(SLEEP, 0, 1000000000, 0) == -EINVAL);
+    CHECK(call(SLEEP, 0, 0, 0) == 0);
+    CHECK(call(WAIT_WORD, (long)&word + 1, 7, 0) == -EFAULT);
+    CHECK(call(WAIT_WORD, (long)&word, 8, -1) == 1);
+    CHECK(call(WAIT_WORD, (long)&word, 7, 0) == 0);
+    long start = now();
+    CHECK(call(SLEEP, 0, 1000000, 0) == 0);
+    long middle = now();
+    CHECK(middle - start >= 1000000);
+    CHECK(call(WAIT_WORD, (long)&word, 7, 1500000) == 0);
+    last_clock = now();
+    CHECK(last_clock - middle >= 1500000);
+    printf("waits: PASS (sleep %ld ns, word %ld ns)\n", middle - start, last_clock - middle);
+}
 
 static void init(void) { ++calls; }
 static void destroy(void *value)
@@ -43,6 +73,16 @@ static void *worker(void *arg)
     CHECK(!pthread_cond_broadcast(&cond));
     while (!go) CHECK(!pthread_cond_wait(&cond, &mutex));
     CHECK(!pthread_mutex_unlock(&mutex));
+    // Overlap timed waits of different lengths while other threads run.
+    long duration = (id + 1) * 250000L;
+    long start = now();
+    if (id & 1) {
+        CHECK(call(SLEEP, 0, duration, 0) == 0);
+    } else {
+        uint32_t word = 0;
+        CHECK(call(WAIT_WORD, (long)&word, 0, duration) == 0);
+    }
+    CHECK(now() - start >= duration);
     errno = 100 + id;
     for (int i = 0; i < ROUNDS; ++i) {
         int rc = pthread_barrier_wait(&barrier);
@@ -64,6 +104,10 @@ static void *worker(void *arg)
             free(aligned);
         }
         CHECK(!pthread_rwlock_wrlock(&rw));
+        // Ordered samples from different threads must share a time base.
+        long sample = now();
+        CHECK(sample >= last_clock);
+        last_clock = sample;
         ++total;
         CHECK(!pthread_rwlock_unlock(&rw));
         CHECK(!pthread_rwlock_rdlock(&rw));
@@ -87,6 +131,7 @@ static void *finish(void *arg)
 
 int main(void)
 {
+    check_waits();
     CHECK(lrint(2.5) == 2 && llrint(-3.5) == -4);
     CHECK(lrintf(-2.5f) == -2 && llrintf(3.5f) == 4);
     CHECK(lround(2.5) == 3 && llround(-2.5) == -3);

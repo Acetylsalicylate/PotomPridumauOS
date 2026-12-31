@@ -2,7 +2,7 @@
 # Boot the managed thread diagnostic with the C SDK test in its private rootfs.
 set -euo pipefail
 dir=build/pthreads
-cpus_to_test=(1 4)
+read -r -a cpus_to_test <<< "${TEST_CPUS:-1 4}"
 devices=()
 utilities=()
 if [[ ${1:-} == sdl2 ]]; then
@@ -17,6 +17,9 @@ if [[ ${1:-} == sdl2 ]]; then
 elif [[ ${1:-} == ffmpeg ]]; then
     dir=build/ffmpeg
     utilities=("$dir"/bin/{ffmpeg,ffprobe,ffplay})
+fi
+if [[ ${TIMER_FALLBACK:-0} == 1 ]]; then
+    devices+=(-machine pc,hpet=off)
 fi
 mkdir -p "$dir"/{build,iso/boot/grub,root}
 if [[ $dir == build/sdl2 ]]; then
@@ -70,6 +73,13 @@ for cpus in "${cpus_to_test[@]}"; do
     wait "$vm" || true
     trap - EXIT
     tail -n 10 "$log"
+    if [[ ${TIMER_FALLBACK:-0} == 1 ]]; then
+        grep -q 'monotonic clock: PIT' "$log"
+        grep -q 'PIT timer self-test passed' "$log"
+    else
+        grep -q 'monotonic clock: HPET' "$log"
+        grep -q "local APIC timers verified on $cpus CPUs" "$log"
+    fi
     if [[ $dir == build/sdl2 ]]; then
         grep -q 'sdl2: PASS' "$log"
         if [[ ${USB_AUDIO:-0} == 1 ]]; then
@@ -79,6 +89,7 @@ for cpus in "${cpus_to_test[@]}"; do
     elif [[ $dir == build/ffmpeg ]]; then
         grep -q 'ffmpeg: PASS' "$log"
     else
+        grep -q 'waits: PASS' "$log"
         grep -q 'math: PASS' "$log"
         grep -q 'pthreads: PASS' "$log"
     fi

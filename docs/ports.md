@@ -6,7 +6,7 @@
 
 Для программ с обычным `fn main()` сборщик готовит копию нужных исходников `rust-src` под `build/`. Он подставляет модули платформы и строит `std` для `x86_64-potompridumau` через Cargo `build-std`, используя локальные зависимости. Внутренняя структура `rust-src` влияет на возможность применения overlay. В библиотеке реализованы выделение памяти в куче ELF, аргументы, окружение процесса, стандартные потоки, файловые операции, часы и сон. Функции ядра, не входящие в переносимый API Rust, доступны через расширения `std::os::potompridumau`. Для графики используется `potompridumau_gui`. [Сборщик](../userspace/std-port/build.py) · [Цель](../userspace/std-port/x86_64-potompridumau.json) · [Платформенный модуль](../userspace/std-port/pal.rs) · [API процессов](../userspace/std-port/process.rs) · [API графики](../userspace/std-port/gui.rs)
 
-Окружение начинается пустым и хранится в программе. Итератор окружения читает снимок. `Instant` опирается на PIT, `SystemTime` — на RTC. Потоки Rust, сокеты, источник системной энтропии и раскрутка стека при панике отсутствуют. Создание отдельных процессов доступно через расширение платформы. [Окружение](../userspace/std-port/env.rs) · [Аргументы](../userspace/std-port/args.rs) · [Часы](../userspace/std-port/time.rs) · [Потоки](../userspace/std-port/thread.rs) · [Куча](../userspace/std-port/alloc.rs)
+Окружение начинается пустым и хранится в программе. Итератор окружения читает снимок. `Instant` использует монотонные часы ядра, `SystemTime` — на RTC. Потоки Rust, сокеты, источник системной энтропии и раскрутка стека при панике отсутствуют. Создание отдельных процессов доступно через расширение платформы. [Окружение](../userspace/std-port/env.rs) · [Аргументы](../userspace/std-port/args.rs) · [Часы](../userspace/std-port/time.rs) · [Потоки](../userspace/std-port/thread.rs) · [Куча](../userspace/std-port/alloc.rs)
 
 ## Консольные утилиты
 
@@ -146,7 +146,7 @@ make test-pthreads
 
 Куча защищена общей блокировкой, у каждого потока свой `errno`, у каждого `FILE` своя рекурсивная блокировка. Для группы операций используйте `flockfile` и `funlockfile`. Перед `fclose` завершите все обращения к потоку.
 
-[Математический ABI](../userspace/devtools/math.rs) включает `lrint`, `llrint`, `lround`, `llround`, `nearbyint`, `logb`, `remquo`, `scalbln` и варианты для `float`. [Тест](../tests/pthreads.c) собирается с `-fno-builtin`, чтобы проверять символы SDK. Тестовый ISO и журналы QEMU находятся в `build/pthreads/`.
+[Математический ABI](../userspace/devtools/math.rs) включает `lrint`, `llrint`, `lround`, `llround`, `nearbyint`, `logb`, `remquo`, `scalbln` и варианты для `float`. [Тест](../tests/pthreads.c) собирается с `-fno-builtin`, чтобы проверять символы SDK. Тест также проверяет отрицательные коды ошибок ABI, монотонность времени между потоками и минимальную длительность `SLEEP` и `WAIT_WORD`. Команда `make test-pthreads TIMER_FALLBACK=1` отключает HPET в QEMU и проверяет путь через PIT. Параметр `TEST_CPUS="1 2 4 8"` задаёт набор конфигураций. Тестовый ISO и журналы QEMU находятся в `build/pthreads/`.
 
 `make test-clang` запускает [проверку в QEMU](../tools/test-toolchain.py) на временном диске FAT32. Пользовательский образ `potom-data.img` в этом тесте не участвует.
 

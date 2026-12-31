@@ -51,7 +51,7 @@ the memory map.
 - `src/heap.rs` — global kernel heap allocator;
 - `src/scheduler.rs` — MLFQ-style kernel task scheduler;
 - `src/smp.rs` — ACPI/APIC processor discovery and startup;
-- `src/timer.rs` — PIT timer and scheduling interrupt handlers.
+- `src/timer.rs` — monotonic clock, deadlines and scheduling interrupt handlers.
 
 ## Multiboot2 Memory Map
 
@@ -206,8 +206,9 @@ a hexadecimal value from a function returning `core::fmt::Result`. A program exp
 exit status. The ABI uses `int 0x80` with the call number in RAX and
 arguments in RDI and RSI. Call 0 writes up to 4096 bytes to COM1 and
 returns the byte count or a negative error in RAX. Call 1 exits.
-Call 2 returns monotonic nanoseconds since PIT startup at timer-tick
-resolution. Call 3 reads up to 4096 bytes from COM1 into a writable user
+Call 2 returns monotonic nanoseconds since clock initialization.
+All CPUs share the HPET counter or fall back to PIT ticks.
+Call 3 reads up to 4096 bytes from COM1 into a writable user
 buffer and returns `-11` if there is no input yet. Call 4 returns Unix
 seconds from the RTC or a negative device error. Call 5 sleeps for the
 duration in RDI (seconds) and RSI (nanoseconds, less than one billion).
@@ -231,10 +232,12 @@ For example, `multiboot2 /boot/kernel.elf -- demo 42` supplies
 process-local environment that starts empty. Iterators hold a snapshot, so
 later updates do not affect entries already captured by the iterator.
 
-`std::time::Instant` uses the PIT. `SystemTime::now()` reads the PC CMOS
+`std::time::Instant` uses the kernel monotonic clock.
+`SystemTime::now()` reads the PC CMOS
 RTC as UTC with one-second resolution and interprets two-digit years
 as 2000–2099. Use a UTC hardware clock (QEMU's default).
-`std::thread::sleep` waits for PIT interrupts with a tick of about 10 ms.
+`std::thread::sleep` uses an absolute deadline. Verified local APIC timers
+wake each CPU about every millisecond. The PIT fallback ticks about every 10 ms.
 Managed processes support native threads on multiple CPUs. Direct RUN stays single-threaded.
 Choose **Diagnostics → Native thread self-test** in GRUB to test scheduling, TLS and synchronization.
 Network and OS entropy use Rust's
@@ -402,7 +405,8 @@ to match the file's sample rate. Mono is sent to both output channels.
 
 The `nanomp3` decoder and its core are vendored under `userspace/vendor/`
 for offline builds. The demo reads and decodes the file in blocks and waits
-for free DMA slots using the PIT. An MP3 track must keep a constant sample
+for free DMA slots by sleeping between retries.
+An MP3 track must keep a constant sample
 rate and channel count throughout the stream.
 
 ### Local packages

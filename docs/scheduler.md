@@ -56,9 +56,14 @@ within each process. Exit defers cleanup until all CPUs leave that process.
 
 The SMP boot path in `src/smp.rs` reads the Multiboot2 ACPI RSDP, locates the
 MADT, enables the local APIC, and starts available application processors.
-Scheduling interrupts on the bootstrap processor send fixed IPIs to online
-APs; each CPU then makes its own scheduling decision. The implementation is
-limited by physical xAPIC addressing. IDs 0 through 254 are usable and
+The BSP calibrates the local APIC timer against HPET. After every online CPU
+receives local interrupts, the BSP masks IRQ0. Each CPU wakes at 1 kHz and
+runs the regular scheduler at 100 Hz. The user scheduler can also preempt
+a running thread when the earliest timed wait expires. Without calibration
+or verified local delivery, the PIT drives the BSP at about 100 Hz and the
+BSP sends scheduling IPIs to online APs.
+
+The implementation is limited by physical xAPIC addressing. IDs 0 through 254 are usable and
 0xff is the broadcast destination. Each AP receives a kernel stack and an
 interrupt stack at startup.
 
