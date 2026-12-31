@@ -181,8 +181,8 @@ fn is_dir(attributes: u64) -> bool {
 }
 
 fn resolve(
-    repo: Option<&diskfs::Volume<'_>>,
-    volume: Option<&diskfs::Volume<'_>>,
+    repo: Option<&diskfs::Volume>,
+    volume: Option<&diskfs::Volume>,
     cwd: &Location,
     path: &[u8],
     allow_missing: bool,
@@ -524,9 +524,20 @@ pub(crate) fn mount_data(from_usb: bool) -> Result<(), Errno> {
     })
 }
 
+// Called after all userspace sessions, including the synchronous shell, exit.
+pub(crate) fn unmount() -> Result<(), Errno> {
+    with_fs(|fs| {
+        fs.repo = None;
+        if let Some(mut data) = fs.disk.take() {
+            diskfs::sync(&mut data)?;
+        }
+        Ok(())
+    })
+}
+
 fn with_volume<T>(
     disk: Option<&mut diskfs::MountedDisk>,
-    operation: impl FnOnce(Option<&diskfs::Volume<'_>>) -> Result<T, Errno>,
+    operation: impl FnOnce(Option<&diskfs::Volume>) -> Result<T, Errno>,
 ) -> Result<T, Errno> {
     match disk {
         Some(disk) => diskfs::access(disk, |volume| operation(Some(volume))),
@@ -537,7 +548,7 @@ fn with_volume<T>(
 fn with_volumes<T>(
     data: &mut Option<diskfs::MountedDisk>,
     packages: &mut Option<diskfs::MountedDisk>,
-    operation: impl FnOnce(Option<&diskfs::Volume<'_>>, Option<&diskfs::Volume<'_>>) -> Result<T, Errno>,
+    operation: impl FnOnce(Option<&diskfs::Volume>, Option<&diskfs::Volume>) -> Result<T, Errno>,
 ) -> Result<T, Errno> {
     with_volume(data.as_mut(), |volume| {
         with_volume(packages.as_mut(), |repo| operation(volume, repo))
@@ -718,10 +729,10 @@ fn dispatch(
     }
 }
 
-fn writable_path<'a, 'disk, 'path>(
-    volume: Option<&'a diskfs::Volume<'disk>>,
+fn writable_path<'a, 'path>(
+    volume: Option<&'a diskfs::Volume>,
     location: &'path Location,
-) -> Result<(&'a diskfs::Volume<'disk>, &'path FatPath), Errno> {
+) -> Result<(&'a diskfs::Volume, &'path FatPath), Errno> {
     match location {
         Location::Fat(path) if path.packages => Err(Errno::EROFS),
         Location::Fat(path) if path.length != 0 => Ok((volume.ok_or(Errno::ENODEV)?, path)),
@@ -772,7 +783,7 @@ fn can_mutate(
 }
 
 fn open(
-    volume: Option<&diskfs::Volume<'_>>,
+    volume: Option<&diskfs::Volume>,
     location: Location,
     attr: Option<u64>,
     flags: u64,
@@ -925,7 +936,7 @@ fn boot_handle(
 }
 
 fn disk_handle(
-    volume: &diskfs::Volume<'_>,
+    volume: &diskfs::Volume,
     handle: &mut Handle,
     number: u64,
     b: u64,

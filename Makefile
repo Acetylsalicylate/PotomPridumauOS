@@ -344,6 +344,10 @@ $(DATA_IMG):
 	@set -eu; temp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$temp"' EXIT; \
 		truncate -s "$(DATA_SIZE)" "$$temp"; mkfs.fat -F 32 -n POTOMDATA "$$temp"; ln "$$temp" "$@"
 
+.PHONY: test-fat
+test-fat: $(FS_ISO) $(USB_ISO)
+	python3 tools/test-fat.py $(FS_ISO) $(USB_ISO)
+
 run-fs: $(FS_ISO) $(DATA_IMG) $(PACKAGES_IMG)
 	qemu-system-x86_64 -m $(QEMU_RAM) -smp 4 -cpu $(QEMU_CPU) -cdrom $(FS_ISO) -boot order=d \
 		-drive "file=$(DATA_IMG),format=raw,if=ide,index=0" $(PACKAGES_DRIVE) -display none -serial stdio -monitor none

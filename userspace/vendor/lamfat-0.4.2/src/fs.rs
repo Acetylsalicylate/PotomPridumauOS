@@ -591,6 +591,29 @@ impl<IO: Read + Write + Seek, TP, OCC> FileSystem<IO, TP, OCC> {
         Ok(free_cluster_count)
     }
 
+    /// Borrow the backing storage when no files or directory entries are live.
+    /// The caller may read at known offsets or synchronize the device, but must
+    /// not change the filesystem contents behind the mounted volume.
+    pub fn storage_mut(&mut self) -> &mut IO {
+        self.disk.get_mut()
+    }
+
+    /// Checkpoint a mounted volume with no outstanding file handles. A later
+    /// write will set the dirty flag again. Device cache barriers are up to IO.
+    pub fn flush(&mut self) -> Result<(), Error<IO::Error>> {
+        self.flush_fs_info()?;
+        self.disk.get_mut().flush()?;
+        let previous = self.current_status_flags.get();
+        self.set_dirty_flag(false)?;
+        if let Err(error) = self.disk.get_mut().flush() {
+            // On a failed write the device may discard its buffered sector.
+            // Retry the status write at the next checkpoint.
+            self.current_status_flags.set(previous);
+            return Err(Error::Io(error));
+        }
+        Ok(())
+    }
+
     /// Unmounts the filesystem.
     ///
     /// Updates the FS Information Sector if needed.
@@ -615,6 +638,7 @@ impl<IO: Read + Write + Seek, TP, OCC> FileSystem<IO, TP, OCC> {
             let fs_info_sector_offset = self.offset_from_sector(u32::from(self.bpb.fs_info_sector));
             disk.seek(SeekFrom::Start(fs_info_sector_offset))?;
             fs_info.serialize(&mut *disk)?;
+            disk.flush()?;
             fs_info.dirty = false;
         }
         Ok(())
