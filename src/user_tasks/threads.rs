@@ -54,25 +54,14 @@ impl Process {
             .unwrap()
     }
 
-    pub(super) fn schedule(&mut self, now: u64) -> Option<usize> {
+    pub(super) fn schedule(&mut self, cpu: usize) -> Option<usize> {
         for step in 1..=self.threads.len() {
             let i = (self.selected + step) % self.threads.len();
             let Some(t) = &mut self.threads[i] else {
                 continue;
             };
-            match t.state {
-                State::Sleep(end) if end.expired_at(now) => t.state = State::Ready,
-                State::Word(_, Some(end)) if end.expired_at(now) => {
-                    t.frame.rax = 0;
-                    t.state = State::Ready;
-                }
-                _ => {}
-            }
-            if matches!(t.state, State::Ready) {
-                if t.owner.is_some() {
-                    continue;
-                }
-                t.owner = Some(cpu());
+            if matches!(t.state, State::Ready) && t.owner.is_none() {
+                t.owner = Some(cpu);
                 self.selected = i;
                 return Some(i);
             }

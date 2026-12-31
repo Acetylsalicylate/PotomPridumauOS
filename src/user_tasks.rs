@@ -48,6 +48,15 @@ enum State {
     Done(i64),
 }
 
+impl State {
+    fn deadline(self) -> Option<timer::Deadline> {
+        match self {
+            Self::Sleep(end) | Self::Word(_, Some(end)) => Some(end),
+            _ => None,
+        }
+    }
+}
+
 struct Message {
     sender: u32,
     length: usize,
@@ -155,6 +164,29 @@ struct Session {
 }
 
 impl Session {
+    // A signal or exit may leave the cached deadline too early. Recompute
+    // it in the same pass as waking sleepers, under the session lock.
+    fn wake_expired(&mut self, now: u64) {
+        if now < NEXT_TIMEOUT.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut next = u64::MAX;
+        for task in self.tasks.iter_mut().flatten() {
+            for thread in task.threads.iter_mut().flatten() {
+                if let Some(end) = thread.state.deadline() {
+                    if end.expired_at(now) {
+                        // Both SLEEP and a timed-out WAIT_WORD return zero.
+                        thread.frame.rax = 0;
+                        thread.state = State::Ready;
+                    } else {
+                        next = next.min(end.as_nanos());
+                    }
+                }
+            }
+        }
+        NEXT_TIMEOUT.store(next, Ordering::Release);
+    }
+
     fn index(&self, pid: u32) -> Option<usize> {
         self.tasks
             .iter()
@@ -260,9 +292,25 @@ impl Session {
 struct SessionCell(UnsafeCell<Session>);
 
 use crate::scheduler::MAX_CPUS;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static LOCK: AtomicBool = AtomicBool::new(false);
+// Writers hold LOCK. The interrupt path can skip both LOCK and the HPET
+// MMIO reads when no timed sleepers can require an early scheduling point.
+static NEXT_TIMEOUT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn expired_time() -> Option<u64> {
+    let next = NEXT_TIMEOUT.load(Ordering::Acquire);
+    if next == u64::MAX {
+        return None;
+    }
+    let now = timer::elapsed_nanos();
+    (now >= next).then_some(now)
+}
+
+pub(crate) fn timeout_due() -> bool {
+    expired_time().is_some()
+}
 
 fn cpu() -> usize {
     crate::smp::current_cpu_index().unwrap_or(0)
@@ -297,6 +345,7 @@ pub(crate) fn run_session(image: Image, peers: Vec<Image>, test: bool) -> i64 {
     unsafe { asm!("cli", options(nomem, nostack)) };
     with_session(|session| {
         assert!(session.tasks.iter().all(Option::is_none));
+        NEXT_TIMEOUT.store(u64::MAX, Ordering::Release);
         session.next = 0;
         session.thread_peak = 0;
         session.test_failed = false;
@@ -366,11 +415,14 @@ pub(crate) fn dispatch(id: usize) {
         if id == 0 {
             crate::usb::poll();
         }
+        let expired = expired_time();
         let step = with_session(|s| {
             if !RUNNING.load(Ordering::Acquire) {
                 return None;
             }
-            let now = timer::elapsed_nanos();
+            if let Some(now) = expired {
+                s.wake_expired(now);
+            }
             let count = s.tasks.len();
             for offset in 0..s.tasks.len() {
                 let slot = (s.next + offset) % count;
@@ -380,7 +432,7 @@ pub(crate) fn dispatch(id: usize) {
                 if task.status.is_some() {
                     continue;
                 }
-                if let Some(index) = task.schedule(now) {
+                if let Some(index) = task.schedule(id) {
                     let thread = task.threads[index].as_ref().unwrap();
                     s.current[id] = Some(slot);
                     s.thread_peak = s
@@ -570,6 +622,9 @@ fn suspend(frame: &UserFrame, fpu: &FxState, state: State) -> ! {
         task.frame = *frame;
         task.fpu = *fpu;
         task.state = state;
+        if let Some(end) = state.deadline() {
+            NEXT_TIMEOUT.fetch_min(end.as_nanos(), Ordering::Release);
+        }
     });
     unsafe { user_leave(0) }
 }

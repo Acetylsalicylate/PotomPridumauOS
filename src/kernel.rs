@@ -5,8 +5,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::debug::{self, Level};
 use crate::keyboard;
-use crate::nvidia::{self, set_gpu};
 use crate::nvidia::error::NvidiaError;
+use crate::nvidia::set_gpu;
 use crate::nvidia::tu104::probe_rtx2080_super;
 use crate::pic;
 use crate::scheduler;
@@ -226,28 +226,40 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
         asm!("sti", options(nomem, nostack));
     }
 
-    while timer::ticks() < 3 {
-        unsafe { asm!("hlt", options(nostack)) };
-    }
-    debug::log(
-        Level::Info,
-        format_args!("PIT timer self-test passed with {} ticks", timer::ticks()),
-    );
+    let source = if smp::local_timer::verify() {
+        pic::mask_timer();
+        debug::log(
+            Level::Info,
+            format_args!(
+                "local APIC timers verified on {cpu_count} CPUs at {} Hz",
+                smp::local_timer::FREQUENCY_HZ
+            ),
+        );
+        "APIC"
+    } else {
+        while timer::ticks() < 3 {
+            unsafe { asm!("hlt", options(nostack)) };
+        }
+        debug::log(
+            Level::Info,
+            format_args!("PIT timer self-test passed with {} ticks", timer::ticks()),
+        );
+        "PIT"
+    };
     if !framebuffer::available() {
         let mut timer_status =
             VgaWriter::at(24, 0, ColorCode::new(Color::LightGreen, Color::Black));
-        let _ = write!(
-            timer_status,
-            "Timer self-test passed ({} ticks).",
-            timer::ticks()
-        );
+        let _ = write!(timer_status, "{source} timer self-test passed.");
     }
 
     check_scheduler();
     crate::usb::initialize();
     crate::userspace::boot_examples(multiboot_info_addr);
     if let Err(error) = crate::fs::unmount() {
-        debug::log(Level::Error, format_args!("FAT32 final sync failed: {error}"));
+        debug::log(
+            Level::Error,
+            format_args!("FAT32 final sync failed: {error}"),
+        );
     }
     debug::log(
         Level::Info,

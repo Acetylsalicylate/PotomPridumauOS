@@ -64,6 +64,9 @@ pub(crate) fn initialize() {
 
 impl Usb {
     fn poll(&mut self) {
+        if self.controllers.is_empty() {
+            return;
+        }
         let interrupts = INTERRUPTS.load(Ordering::Acquire);
         let signaled = interrupts != self.seen_interrupts;
         self.seen_interrupts = interrupts;

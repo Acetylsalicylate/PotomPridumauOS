@@ -249,7 +249,7 @@ $(BUILD_DIR)/boot.o: boot.asm $(USER_ELF) $(STD_ELF) $(ROOTFS_IMG) | $(BUILD_DIR
 
 rust: $(RUST_LIB)
 
-$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml $(wildcard userspace/src/*_abi.rs src/*.rs src/timer/*.rs src/user_tasks/*.rs src/vm/*.rs src/usb/*.rs src/usb/xhci/*.rs) \
+$(RUST_LIB): Cargo.toml Cargo.lock .cargo/config.toml $(wildcard userspace/src/*_abi.rs src/*.rs src/smp/*.rs src/timer/*.rs src/user_tasks/*.rs src/vm/*.rs src/usb/*.rs src/usb/xhci/*.rs) \
              $(wildcard userspace/vendor/*/Cargo.toml userspace/vendor/*/src/*.rs userspace/vendor/*/src/*/*.rs)
 	$(CARGO) build --release --locked --offline
 

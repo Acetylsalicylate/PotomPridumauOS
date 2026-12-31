@@ -45,3 +45,9 @@ pub unsafe fn unmask_mouse() {
         outb(PIC1_DATA, inb(PIC1_DATA) & !(1 << 2));
     }
 }
+
+/// Stop IRQ0 once the LAPIC timer has delivered interrupts on every CPU.
+/// Called on the BSP after the PS/2 masks have been configured.
+pub(crate) fn mask_timer() {
+    unsafe { outb(PIC1_DATA, inb(PIC1_DATA) | 1) };
+}

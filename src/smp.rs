@@ -1,3 +1,5 @@
+pub(crate) mod local_timer;
+
 use core::arch::asm;
 use core::arch::x86_64::__cpuid;
 use core::ptr;
@@ -131,6 +133,8 @@ pub fn initialize(multiboot_info_addr: usize) -> Result<usize, SmpError> {
     APIC_COUNT.store(1, Ordering::Release);
     scheduler::register_cpu(0).map_err(|_| SmpError::InvalidAcpi)?;
     initialize_local_apic(true);
+    local_timer::calibrate();
+    local_timer::start(0);
 
     let mut logical_index = 1;
     for physical_index in 0..processors.count {
@@ -154,7 +158,7 @@ pub fn online_count() -> usize {
     APIC_COUNT.load(Ordering::Acquire)
 }
 
-/// Send this timer tick to each online AP so all processors get a scheduling point.
+/// Fallback when local scheduling timers are unavailable.
 pub fn broadcast_schedule_ipi() {
     if APIC_BASE.load(Ordering::Acquire) == 0 {
         return;
@@ -208,8 +212,10 @@ pub extern "C" fn ap_main(apic_id: u32) -> ! {
         ap_halt();
     }
     unsafe { crate::userspace::user_tss_init(cpu, IRQ_TOP[cpu].load(Ordering::Acquire)) };
-    AP_ONLINE[cpu].store(true, Ordering::Release);
+    local_timer::start(cpu);
     APIC_COUNT.fetch_add(1, Ordering::AcqRel);
+    // Publish the count before the BSP can finish startup and verify timers.
+    AP_ONLINE[cpu].store(true, Ordering::Release);
     loop {
         crate::user_tasks::dispatch(cpu);
         unsafe { asm!("sti; hlt; cli", options(nostack)) }

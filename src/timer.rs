@@ -5,6 +5,7 @@ use core::time::Duration;
 use crate::io::outb;
 use crate::pic;
 use crate::scheduler::{MAX_CPUS, SwitchContext};
+use crate::smp::local_timer;
 
 mod hpet;
 
@@ -66,6 +67,10 @@ pub(crate) fn initialize_clock(info_addr: usize) -> bool {
         .is_some()
 }
 
+pub(crate) fn has_continuous_clock() -> bool {
+    CLOCK.get().is_some_and(Option::is_some)
+}
+
 fn pit_nanos(ticks: u64) -> u64 {
     let divisor = u128::from(DIVISOR.load(Ordering::Relaxed));
     let nanos = u128::from(ticks) * divisor * 1_000_000_000 / u128::from(PIT_INPUT_FREQUENCY_HZ);
@@ -105,6 +110,10 @@ impl Deadline {
 
     pub(crate) fn after_millis(ms: u64) -> Self {
         Self::after(Duration::from_millis(ms))
+    }
+
+    pub(crate) fn as_nanos(self) -> u64 {
+        self.0
     }
 
     pub(crate) fn expired_at(self, now_ns: u64) -> bool {
@@ -147,18 +156,30 @@ pub fn wait_millis(ms: u64) {
     Deadline::after_millis(ms).wait();
 }
 
-fn schedule(cpu: usize, saved_stack: usize, fpu_saved: *const u8) -> SwitchContext {
+fn interrupted(saved_stack: usize, fpu_saved: *const u8) -> SwitchContext {
+    SwitchContext {
+        stack: saved_stack,
+        fpu_state: fpu_saved as usize,
+    }
+}
+
+fn schedule(
+    cpu: usize,
+    saved_stack: usize,
+    fpu_saved: *const u8,
+    scheduler_tick: bool,
+) -> SwitchContext {
     let code_segment = unsafe { (saved_stack as *const u64).add(16).read() };
     let from_user = code_segment & 3 == 3;
-    if from_user && crate::user_tasks::active() {
+    if from_user
+        && (scheduler_tick || crate::user_tasks::timeout_due())
+        && crate::user_tasks::active()
+    {
         // This abandons the IRQ stack after saving the user registers and FPU.
         unsafe { crate::user_tasks::preempt(&*(saved_stack as *const _), &*fpu_saved.cast()) };
     }
-    if from_user || WAITING[cpu].load(Ordering::Relaxed) {
-        SwitchContext {
-            stack: saved_stack,
-            fpu_state: fpu_saved as usize,
-        }
+    if from_user || !scheduler_tick || WAITING[cpu].load(Ordering::Relaxed) {
+        interrupted(saved_stack, fpu_saved)
     } else {
         crate::scheduler::timer_switch(cpu, saved_stack, fpu_saved)
     }
@@ -172,8 +193,14 @@ pub extern "C" fn timer_handler_inner(
 ) {
     TICKS.fetch_add(1, Ordering::Relaxed);
     unsafe { pic::eoi(0) };
-    crate::smp::broadcast_schedule_ipi();
-    unsafe { output.write(schedule(0, saved_stack, fpu_saved)) };
+    let context = if local_timer::enabled() {
+        // IRQ0 remains unmasked during the LAPIC delivery self-test.
+        interrupted(saved_stack, fpu_saved)
+    } else {
+        crate::smp::broadcast_schedule_ipi();
+        schedule(0, saved_stack, fpu_saved, true)
+    };
+    unsafe { output.write(context) };
 }
 
 #[unsafe(no_mangle)]
@@ -184,11 +211,8 @@ pub extern "C" fn schedule_handler_inner(
 ) {
     crate::smp::eoi_local();
     let context = match crate::smp::current_cpu_index() {
-        Some(cpu) => schedule(cpu, saved_stack, fpu_saved),
-        None => SwitchContext {
-            stack: saved_stack,
-            fpu_state: fpu_saved as usize,
-        },
+        Some(cpu) => schedule(cpu, saved_stack, fpu_saved, local_timer::interrupt(cpu)),
+        None => interrupted(saved_stack, fpu_saved),
     };
     unsafe { output.write(context) };
 }
