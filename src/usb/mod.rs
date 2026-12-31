@@ -1,3 +1,4 @@
+use crate::errno::Errno;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -249,9 +250,9 @@ impl AudioOutput {
         })
     }
 
-    pub(crate) fn write(&self, rate: u16, bytes: Option<&[u8]>) -> Result<i64, i64> {
+    pub(crate) fn write(&self, rate: u16, bytes: Option<&[u8]>) -> Result<i64, Errno> {
         self.access(|controller, index| controller.audio_write(index, rate, bytes))
-            .unwrap_or(Err(-19))
+            .unwrap_or(Err(Errno::ENODEV))
     }
 
     pub(crate) fn stop(&self) {

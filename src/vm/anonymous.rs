@@ -48,34 +48,29 @@ fn rounded(length: u64) -> Option<u64> {
 // чтобы обращение к ней при переполнении вызвало страничное исключение.
 const THREAD_STACK: u64 = 7;
 impl UserSpace {
-    pub(crate) fn mmap(&self, hint: u64, length: u64, prot: u64, flags: u64) -> i64 {
+    pub(crate) fn mmap(&self, hint: u64, length: u64, prot: u64, flags: u64) -> Result<u64, Errno> {
         let Some(size) = rounded(length) else {
-            return -22;
+            return Err(Errno::EINVAL);
         };
         // MAP_PRIVATE | MAP_ANONYMOUS. x86 cannot enforce write-only pages.
         if flags != 0x22 || !matches!(prot, 0 | 1 | 3) {
-            return -95;
+            return Err(Errno::EOPNOTSUPP);
         }
         if size > SHARED_BASE - MMAP_BASE {
-            return -12;
+            return Err(Errno::ENOMEM);
         }
         self.reserve(hint, size, prot)
     }
 
-    pub(crate) fn reserve_stack(&self, bytes: u64) -> Result<(u64, u64), i64> {
+    pub(crate) fn reserve_stack(&self, bytes: u64) -> Result<(u64, u64), Errno> {
         let size = rounded(bytes)
             .and_then(|n| n.checked_add(PAGE_SIZE as u64))
             .filter(|&n| n <= SHARED_BASE - MMAP_BASE)
-            .ok_or(-22i64)?;
-        let base = self.reserve(0, size, THREAD_STACK);
-        if base < 0 {
-            Err(base)
-        } else {
-            Ok((base as u64, size))
-        }
+            .ok_or(Errno::EINVAL)?;
+        Ok((self.reserve(0, size, THREAD_STACK)?, size))
     }
 
-    fn reserve(&self, hint: u64, size: u64, prot: u64) -> i64 {
+    fn reserve(&self, hint: u64, size: u64, prot: u64) -> Result<u64, Errno> {
         let mut ranges = self.regions.borrow_mut();
         let hint = hint & !PAGE_MASK;
         let mut start = MMAP_BASE;
@@ -94,7 +89,7 @@ impl UserSpace {
             }
         }
         if start > SHARED_BASE - size {
-            return -12;
+            return Err(Errno::ENOMEM);
         }
         let end = start + size;
         let index = ranges.partition_point(|r| r.end <= start);
@@ -119,29 +114,30 @@ impl UserSpace {
             (false, true) => ranges[index].start = start,
             (false, false) => {
                 if ranges.len() >= MAX_REGIONS || ranges.try_reserve(1).is_err() {
-                    return -12;
+                    return Err(Errno::ENOMEM);
                 }
                 ranges.insert(index, Region { start, end, prot });
             }
         }
-        start as i64
+        Ok(start)
     }
 
-    pub(crate) fn munmap(&self, start: u64, length: u64) -> i64 {
+    pub(crate) fn munmap(&self, start: u64, length: u64) -> Result<(), Errno> {
         self.unmap_region(start, length, false)
     }
     pub(crate) fn release_stack(&self, base: u64, size: u64) {
-        assert_eq!(self.unmap_region(base, size, true), 0);
+        self.unmap_region(base, size, true)
+            .expect("reserved worker stack");
     }
-    fn unmap_region(&self, start: u64, length: u64, stack: bool) -> i64 {
+    fn unmap_region(&self, start: u64, length: u64, stack: bool) -> Result<(), Errno> {
         let Some(size) = rounded(length) else {
-            return -22;
+            return Err(Errno::EINVAL);
         };
         if !(MMAP_BASE..SHARED_BASE).contains(&start)
             || start & PAGE_MASK != 0
             || size > SHARED_BASE - start
         {
-            return -22;
+            return Err(Errno::EINVAL);
         }
         let end = start + size;
         let mut ranges = self.regions.borrow_mut();
@@ -150,16 +146,16 @@ impl UserSpace {
         let first = ranges.partition_point(|r| r.end <= start);
         let last = ranges.partition_point(|r| r.start < end);
         if !stack && ranges[first..last].iter().any(|r| r.prot == THREAD_STACK) {
-            return -16;
+            return Err(Errno::EBUSY);
         }
         if first == last {
-            return 0;
+            return Ok(());
         }
         let left = ranges[first];
         let right = ranges[last - 1];
         if last == first + 1 && left.start < start && left.end > end {
             if ranges.len() >= MAX_REGIONS || ranges.try_reserve(1).is_err() {
-                return -12;
+                return Err(Errno::ENOMEM);
             }
             ranges[first].end = start;
             ranges.insert(last, Region { start: end, ..left });
@@ -203,7 +199,7 @@ impl UserSpace {
                 mem::free_frame(table).expect("empty leaf table");
             }
         }
-        0
+        Ok(())
     }
 }
 

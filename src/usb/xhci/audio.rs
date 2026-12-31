@@ -1,5 +1,6 @@
 //! USB Audio Class 1 playback on a full-speed isochronous OUT endpoint.
 use super::*;
+use crate::errno::Errno;
 
 const SAMPLE_RATE: u32 = 48_000;
 pub(super) const RATE_BYTES: [u8; 3] = [0x80, 0xbb, 0];
@@ -130,14 +131,14 @@ impl Output {
         self.queued += 1;
     }
 
-    fn queue(&mut self, rate: u16, bytes: &[u8]) -> Result<(), i64> {
+    fn queue(&mut self, rate: u16, bytes: &[u8]) -> Result<(), Errno> {
         let frames = bytes.len() / crate::audio_abi::FRAME_BYTES;
         let rate = u32::from(rate);
         let output_frames = (self.phase + frames as u32 * SAMPLE_RATE) / rate;
         let packets =
             (self.fill + output_frames as usize * crate::audio_abi::FRAME_BYTES) / PACKET_BYTES;
         if self.queued + packets > MAX_QUEUED {
-            return Err(-11);
+            return Err(Errno::EAGAIN);
         }
         // Preserve phase across writes when converting lower PCM rates to 48 kHz.
         for frame in bytes.chunks_exact(crate::audio_abi::FRAME_BYTES) {
@@ -209,20 +210,23 @@ impl Controller {
         index: usize,
         rate: u16,
         bytes: Option<&[u8]>,
-    ) -> Result<i64, i64> {
+    ) -> Result<i64, Errno> {
         if self.drain_events().is_err() {
             self.quarantine();
-            return Err(-5);
+            return Err(Errno::EIO);
         }
         if self.port_status(index) & (CONNECTED | PORT_ENABLED | CONNECT_CHANGE)
             != CONNECTED | PORT_ENABLED
         {
-            return Err(-19);
+            return Err(Errno::ENODEV);
         }
-        let device = self.caps.ports[index].device.as_mut().ok_or(-19i64)?;
-        let output = device.audio.as_mut().ok_or(-19i64)?;
+        let device = self.caps.ports[index]
+            .device
+            .as_mut()
+            .ok_or(Errno::ENODEV)?;
+        let output = device.audio.as_mut().ok_or(Errno::ENODEV)?;
         if output.failed {
-            return Err(-5);
+            return Err(Errno::EIO);
         }
         let previous = output.queued;
         let result = if let Some(bytes) = bytes {
@@ -233,7 +237,11 @@ impl Controller {
                 output.partial[output.fill..].fill(0);
                 output.submit();
             }
-            if output.queued == 0 { Ok(0) } else { Err(-11) }
+            if output.queued == 0 {
+                Ok(0)
+            } else {
+                Err(Errno::EAGAIN)
+            }
         };
         if output.queued != previous {
             fence(Ordering::Release);

@@ -1,6 +1,7 @@
+use crate::errno::Errno;
+pub(crate) use crate::fpu::FxState;
 use core::arch::asm;
 use core::cell::UnsafeCell;
-pub(crate) use crate::fpu::FxState;
 
 use crate::debug::{self, Level};
 use crate::process_abi::{MAX_MESSAGE_BYTES, RUN_FAULT, WAIT_PENDING};
@@ -30,7 +31,6 @@ pub(crate) struct UserFrame {
     rsp: u64,
     ss: u64,
 }
-
 
 unsafe extern "C" {
     fn user_resume(frame: *const UserFrame, fpu: *const FxState, root: u64);
@@ -161,18 +161,18 @@ impl Session {
             .position(|task| task.as_ref().is_some_and(|task| task.pid == pid))
     }
 
-    fn add(&mut self, parent: Option<u32>, image: Image) -> Result<u32, i64> {
+    fn add(&mut self, parent: Option<u32>, image: Image) -> Result<u32, Errno> {
         let index = self
             .tasks
             .iter()
             .position(Option::is_none)
             .unwrap_or(self.tasks.len());
         if index == self.tasks.len() {
-            self.tasks.try_reserve(1).map_err(|_| -12i64)?;
+            self.tasks.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
             self.tasks.push(None);
         }
         let pid = self.next_pid;
-        self.next_pid = pid.checked_add(1).ok_or(-11i64)?;
+        self.next_pid = pid.checked_add(1).ok_or(Errno::EAGAIN)?;
         fs::prepare_task(index)?;
         self.tasks[index] = Some(Process::new(pid, parent, image));
         Ok(pid)
@@ -475,14 +475,14 @@ pub(crate) fn compositor() -> bool {
 pub(crate) fn spawn_foreground(image: Image) -> i64 {
     with_session(|session| {
         if session.foreground.is_some() {
-            return Err(-16);
+            return Err(Errno::EBUSY);
         }
         let parent = session.current().pid;
         let pid = session.add(Some(parent), image)?;
         session.foreground = Some(pid);
         Ok(i64::from(pid))
     })
-    .unwrap_or_else(|error| error)
+    .unwrap_or_else(Errno::neg)
 }
 
 pub(crate) fn pid(parent: bool) -> i64 {
@@ -502,7 +502,7 @@ pub(crate) fn attached_to_terminal() -> bool {
 
 pub(crate) fn spawn(image: Image, new_terminal: bool) -> i64 {
     if new_terminal && tty::shell().is_some() {
-        return -16;
+        return Errno::EBUSY.neg();
     }
     with_session(|session| {
         let current = session.current();
@@ -517,21 +517,21 @@ pub(crate) fn spawn(image: Image, new_terminal: bool) -> i64 {
         };
         Ok(i64::from(pid))
     })
-    .unwrap_or_else(|error| error)
+    .unwrap_or_else(Errno::neg)
 }
 
 pub(crate) fn terminate(pid: u64) -> i64 {
     let Ok(pid) = u32::try_from(pid) else {
-        return -10;
+        return Errno::ECHILD.neg();
     };
     with_session(|session| {
         let parent = session.current().pid;
         let Some(slot) = session.index(pid) else {
-            return -10;
+            return Errno::ECHILD.neg();
         };
         let target = session.tasks[slot].as_ref().unwrap();
         if target.parent != Some(parent) {
-            return -10;
+            return Errno::ECHILD.neg();
         }
         if target.space.is_some() {
             session.finish(slot, 143);
@@ -589,20 +589,20 @@ pub(crate) fn sleep(frame: &mut UserFrame, fpu: &FxState, ticks: u64) -> ! {
 
 pub(crate) fn wait(frame: &mut UserFrame, fpu: &FxState) -> i64 {
     let Ok(pid) = u32::try_from(frame.rdi) else {
-        return -10;
+        return Errno::ECHILD.neg();
     };
     let blocking = frame.rsi;
     if blocking > 1 {
-        return -22;
+        return Errno::EINVAL.neg();
     }
     let result = with_session(|session| {
         let parent = session.current().pid;
         let Some(slot) = session.index(pid) else {
-            return -10;
+            return Errno::ECHILD.neg();
         };
         let task = session.tasks[slot].as_ref().unwrap();
         if task.parent != Some(parent) {
-            return -10;
+            return Errno::ECHILD.neg();
         }
         if let Some(status) = task.status.filter(|_| task.space.is_none()) {
             // После выхода клиента буфер ещё доступен композитору. Сначала снимаем
@@ -618,7 +618,7 @@ pub(crate) fn wait(frame: &mut UserFrame, fpu: &FxState) -> i64 {
                         .unmap_shared(shared_address(slot), &region._pages)
                         .is_err()
                 {
-                    return -14;
+                    return Errno::EFAULT.neg();
                 }
             }
             session.tasks[slot] = None;
@@ -639,24 +639,24 @@ pub(crate) fn wait(frame: &mut UserFrame, fpu: &FxState) -> i64 {
 
 pub(crate) fn send(pid: u64, address: u64, length: u64) -> i64 {
     let Ok(pid) = u32::try_from(pid) else {
-        return -3;
+        return Errno::ESRCH.neg();
     };
     if length == 0 || length > MAX_MESSAGE_BYTES as u64 {
-        return -90;
+        return Errno::EMSGSIZE.neg();
     }
     fs::with_input(address, length, |bytes| {
         with_session(|session| {
             let sender = session.current().pid;
-            let index = session.index(pid).ok_or(-3i64)?;
+            let index = session.index(pid).ok_or(Errno::ESRCH)?;
             let receiver = session.tasks[index].as_mut().unwrap();
             if receiver.status.is_some() {
-                return Err(-3);
+                return Err(Errno::ESRCH);
             }
             let inbox = &mut receiver.inbox;
             if inbox.queue.len() == MAILBOX_CAPACITY {
-                return Err(-11);
+                return Err(Errno::EAGAIN);
             }
-            inbox.queue.try_reserve(1).map_err(|_| -12i64)?;
+            inbox.queue.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
             let mut message = Message {
                 sender,
                 length: bytes.len(),
@@ -668,16 +668,16 @@ pub(crate) fn send(pid: u64, address: u64, length: u64) -> i64 {
             Ok(0)
         })
     })
-    .unwrap_or_else(|error| error)
+    .unwrap_or_else(Errno::neg)
 }
 
 pub(crate) fn receive(frame: &mut UserFrame, fpu: &FxState) -> i64 {
     let (address, capacity, sender, blocking) = (frame.rdi, frame.rsi, frame.rdx, frame.rcx);
     if capacity == 0 || capacity > MAX_MESSAGE_BYTES as u64 || blocking > 1 {
-        return -22;
+        return Errno::EINVAL.neg();
     }
     if !vm::user_buffer(address, capacity, true) || !vm::user_buffer(sender, 4, true) {
-        return -14;
+        return Errno::EFAULT.neg();
     }
     let result = with_session(|session| {
         let inbox = &mut session.current().inbox;
@@ -687,7 +687,7 @@ pub(crate) fn receive(frame: &mut UserFrame, fpu: &FxState) -> i64 {
         let message = inbox.queue.front().unwrap();
         let length = message.length;
         if length as u64 > capacity {
-            return -90;
+            return Errno::EMSGSIZE.neg();
         }
         unsafe {
             core::ptr::copy_nonoverlapping(message.bytes.as_ptr(), address as *mut u8, length);
@@ -707,7 +707,7 @@ pub(crate) fn receive(frame: &mut UserFrame, fpu: &FxState) -> i64 {
 // mapped until the compositor reaps the client, even if the client exits.
 pub(crate) fn shared_create(bytes: u64) -> i64 {
     if bytes == 0 || bytes > vm::SHARED_STRIDE as u64 {
-        return -22;
+        return Errno::EINVAL.neg();
     }
     let bytes = bytes as usize;
     with_session(|session| {
@@ -715,25 +715,25 @@ pub(crate) fn shared_create(bytes: u64) -> i64 {
         let compositor = session.tasks[0].as_ref().unwrap();
         let task = session.tasks[slot].as_ref().unwrap();
         if task.parent != Some(compositor.pid) || session.foreground == Some(task.pid) {
-            return -13;
+            return Errno::EACCES.neg();
         }
         if let Some(region) = &session.tasks[slot].as_ref().unwrap().shared {
             return if region.bytes == bytes {
                 shared_address(slot) as i64
             } else {
-                -16
+                Errno::EBUSY.neg()
             };
         }
         if compositor.space.is_none() {
-            return -3;
+            return Errno::ESRCH.neg();
         };
         let writer = task.space.as_ref().unwrap();
         let address = shared_address(slot);
         let Ok(pages) = vm::SharedPages::new(bytes) else {
-            return -12;
+            return Errno::ENOMEM.neg();
         };
         if writer.map_shared(address, &pages, true).is_err() {
-            return -12;
+            return Errno::ENOMEM.neg();
         }
         // Install the reader alias on its owning CPU during lookup.
         session.tasks[slot].as_mut().unwrap().shared = Some(SharedRegion {
@@ -747,14 +747,14 @@ pub(crate) fn shared_create(bytes: u64) -> i64 {
 
 pub(crate) fn shared_lookup(pid: u64, bytes: u64) -> i64 {
     let Ok(pid) = u32::try_from(pid) else {
-        return -3;
+        return Errno::ESRCH.neg();
     };
     with_session(|session| {
         if session.current[cpu()] != Some(0) {
-            return -13;
+            return Errno::EACCES.neg();
         }
         let Some(slot) = session.index(pid) else {
-            return -3;
+            return Errno::ESRCH.neg();
         };
         let reader = session.tasks[0]
             .as_ref()
@@ -768,13 +768,13 @@ pub(crate) fn shared_lookup(pid: u64, bytes: u64) -> i64 {
                 let address = shared_address(slot);
                 if !region.mapped {
                     if reader.map_shared(address, &region._pages, false).is_err() {
-                        return -12;
+                        return Errno::ENOMEM.neg();
                     }
                     region.mapped = true;
                 }
                 address as i64
             }
-            _ => -22,
+            _ => Errno::EINVAL.neg(),
         }
     })
 }
@@ -812,7 +812,7 @@ pub(crate) fn snapshot(address: u64, length: u64) -> i64 {
     // array of records and the number needed for a complete sample.
     let stride = size_of::<Snapshot>();
     if length == 0 || !length.is_multiple_of(stride as u64) {
-        return -22;
+        return Errno::EINVAL.neg();
     }
     fs::with_output(address, length, |out| {
         // All fields are integers, including the empty PID sentinel.
@@ -821,7 +821,7 @@ pub(crate) fn snapshot(address: u64, length: u64) -> i64 {
         data.uptime_ns = timer::elapsed_nanos();
         data.disks = fs::mounted_bytes();
         data.frames = crate::mem::MANAGED_FRAMES.load(core::sync::atomic::Ordering::Relaxed) as u32;
-        data.free = crate::mem::free_frame_count().map_err(|_| -5i64)? as u32;
+        data.free = crate::mem::free_frame_count().map_err(|_| Errno::EIO)? as u32;
         data.cpus = crate::smp::online_count().max(1) as u32;
         data.usb = crate::usb::device_count() as u32;
         with_session(|session| {
@@ -872,12 +872,12 @@ pub(crate) fn snapshot(address: u64, length: u64) -> i64 {
             })
         })
     })
-    .unwrap_or_else(|e| e)
+    .unwrap_or_else(Errno::neg)
 }
 
 pub(crate) fn pci_list(address: u64, length: u64) -> i64 {
     if length == 0 || length > 4096 || length % 8 != 0 {
-        return -22;
+        return Errno::EINVAL.neg();
     }
     fs::with_output(address, length, |out| {
         let mut count = 0;
@@ -899,5 +899,5 @@ pub(crate) fn pci_list(address: u64, length: u64) -> i64 {
         });
         Ok((count / 8) as i64)
     })
-    .unwrap_or_else(|e| e)
+    .unwrap_or_else(Errno::neg)
 }

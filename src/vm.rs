@@ -3,6 +3,7 @@
 //! окно размером 1 ГиБ принадлежит конкретному процессу.
 //! Изменения общих таблиц сериализует VmLock. Таблицы процесса
 //! меняет только тот CPU, который выполняет процесс.
+use crate::errno::Errno;
 use alloc::vec::Vec;
 use core::arch::asm;
 use core::hint::spin_loop;
@@ -790,12 +791,12 @@ pub(crate) fn check_user_mappings() -> Result<(), VirtualMemoryError> {
     let space = UserSpace::new()?;
     let page = PAGE_SIZE as u64;
     let start = space.mmap(0, 3 * page, 3, 0x22);
-    assert_eq!(start, MMAP_BASE as i64);
-    assert_eq!(space.munmap(MMAP_BASE + page, page), 0);
+    assert_eq!(start, Ok(MMAP_BASE));
+    assert_eq!(space.munmap(MMAP_BASE + page, page), Ok(()));
     assert_eq!(space.regions.borrow().len(), 2);
-    assert_eq!(space.mmap(0, page, 3, 0x22), (MMAP_BASE + page) as i64);
+    assert_eq!(space.mmap(0, page, 3, 0x22), Ok(MMAP_BASE + page));
     assert_eq!(space.regions.borrow().len(), 1);
-    assert_eq!(space.munmap(MMAP_BASE, 3 * page), 0);
+    assert_eq!(space.munmap(MMAP_BASE, 3 * page), Ok(()));
     assert!(space.regions.borrow().is_empty());
 
     // Соседние стеки освобождаются независимо. Проверяем, что пользователь
@@ -803,8 +804,8 @@ pub(crate) fn check_user_mappings() -> Result<(), VirtualMemoryError> {
     let (base, size) = space.reserve_stack(page).expect("worker stack");
     assert_eq!(size, 2 * page);
     let second = space.reserve_stack(page).expect("second worker stack");
-    assert_eq!(space.munmap(base + page, page), -16);
-    assert_eq!(space.munmap(base, 2 * size), -16);
+    assert_eq!(space.munmap(base + page, page), Err(Errno::EBUSY));
+    assert_eq!(space.munmap(base, 2 * size), Err(Errno::EBUSY));
     space.release_stack(base, size);
     assert_eq!(space.regions.borrow().len(), 1);
     space.release_stack(second.0, second.1);

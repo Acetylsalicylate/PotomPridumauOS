@@ -1,3 +1,4 @@
+use crate::errno::Errno;
 use crate::{ata, usb};
 
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +67,16 @@ impl Disk {
         match self {
             Self::Ide(disk) => Ok(disk.sync()?),
             Self::Usb(disk) => disk.sync(),
+        }
+    }
+}
+
+impl From<Error> for Errno {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::NoDevice => Errno::ENODEV,
+            Error::Io => Errno::EIO,
+            Error::Invalid => Errno::EINVAL,
         }
     }
 }

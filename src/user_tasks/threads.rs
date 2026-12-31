@@ -94,19 +94,19 @@ impl Process {
         woke
     }
 
-    fn start(&mut self, entry: u64, arg: u64, bytes: u64) -> Result<i64, i64> {
+    fn start(&mut self, entry: u64, arg: u64, bytes: u64) -> Result<i64, Errno> {
         let slot = self
             .threads
             .iter()
             .position(Option::is_none)
             .unwrap_or(self.threads.len());
         if slot == self.threads.len() {
-            self.threads.try_reserve(1).map_err(|_| -12i64)?;
+            self.threads.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
             self.threads.push(None);
         }
         let tid = self.next_tid;
         if tid > i64::MAX as u64 {
-            return Err(-11);
+            return Err(Errno::EAGAIN);
         }
         let (base, size) = self.space.as_ref().unwrap().reserve_stack(bytes)?;
         // По ABI SysV при входе в функцию на стеке уже лежит адрес возврата.
@@ -159,7 +159,7 @@ impl Process {
     // Пока он ждёт, забрать результат или отказаться от него больше никто не может.
     fn collect(&mut self, id: u64, release: bool) -> Option<i64> {
         if !release && id == self.running().tid {
-            return Some(-35);
+            return Some(Errno::EDEADLK.neg());
         }
         if self
             .threads
@@ -167,18 +167,18 @@ impl Process {
             .flatten()
             .any(|w| matches!(w.state, State::Join(key) if key == id))
         {
-            return Some(-16);
+            return Some(Errno::EBUSY.neg());
         }
         let Some(slot) = self
             .threads
             .iter_mut()
             .find(|s| s.as_ref().is_some_and(|t| t.tid == id))
         else {
-            return Some(-3);
+            return Some(Errno::ESRCH.neg());
         };
         let t = slot.as_mut().unwrap();
         if t.detached {
-            return Some(-22);
+            return Some(Errno::EINVAL.neg());
         }
         if let State::Done(status) = t.state {
             *slot = None;
@@ -198,9 +198,9 @@ pub(crate) fn thread_call(frame: &mut UserFrame, fpu: &FxState) -> i64 {
     match frame.rax {
         abi::THREAD_START => {
             if !vm::user_entry(a) {
-                return -14;
+                return Errno::EFAULT.neg();
             }
-            with_session(|s| s.current().start(a, b, c)).unwrap_or_else(|e| e)
+            with_session(|s| s.current().start(a, b, c)).unwrap_or_else(Errno::neg)
         }
         abi::THREAD_END => {
             with_session(|s| s.current().end(i64::from(a as u32)));
@@ -221,7 +221,7 @@ pub(crate) fn thread_call(frame: &mut UserFrame, fpu: &FxState) -> i64 {
         }
         abi::WAIT_WORD => {
             if !a.is_multiple_of(4) || !vm::user_buffer(a, 4, false) {
-                return -14;
+                return Errno::EFAULT.neg();
             }
             // No sibling can signal until this CPU relinquishes the process.
             let word = unsafe { &*(a as *const core::sync::atomic::AtomicU32) };
@@ -246,6 +246,6 @@ pub(crate) fn thread_call(frame: &mut UserFrame, fpu: &FxState) -> i64 {
                 b as usize,
             ) as i64
         }),
-        _ => -38,
+        _ => Errno::ENOSYS.neg(),
     }
 }

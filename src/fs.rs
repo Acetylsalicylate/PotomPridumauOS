@@ -1,18 +1,10 @@
+use crate::errno::Errno;
 use core::cell::UnsafeCell;
 use core::sync::atomic::AtomicBool;
 use core::{slice, str};
 
 use crate::{diskfs, fs_abi as abi, vm};
 
-const BAD_FD: i64 = -9;
-const BAD_ADDRESS: i64 = -14;
-const NOT_FOUND: i64 = -2;
-const NOT_DIR: i64 = -20;
-const IS_DIR: i64 = -21;
-const INVALID: i64 = -22;
-const TOO_MANY_FILES: i64 = -24;
-const NAME_TOO_LONG: i64 = -36;
-const RANGE: i64 = -34;
 // Дескрипторы 0, 1 и 2 зарезервированы для стандартных потоков.
 const FIRST_FD: u64 = 3;
 const ARCHIVE_HEADER: usize = 4;
@@ -85,15 +77,17 @@ fn child(parent: usize, name: &[u8]) -> Option<usize> {
     None
 }
 
-fn absolute_path(mut offset: usize, output: &mut [u8]) -> Result<usize, i64> {
+fn absolute_path(mut offset: usize, output: &mut [u8]) -> Result<usize, Errno> {
     let mut start = output.len();
     if offset == 0 {
-        start = start.checked_sub(1).ok_or(RANGE)?;
+        start = start.checked_sub(1).ok_or(Errno::ERANGE)?;
         output[start] = b'/';
     }
     while offset != 0 {
         let node = entry(offset).expect("entry offset from boot filesystem");
-        start = start.checked_sub(node.name.len() + 1).ok_or(RANGE)?;
+        start = start
+            .checked_sub(node.name.len() + 1)
+            .ok_or(Errno::ERANGE)?;
         output[start] = b'/';
         output[start + 1..start + 1 + node.name.len()].copy_from_slice(node.name);
         offset = node.parent;
@@ -135,11 +129,11 @@ impl FatPath {
         self.length = length;
     }
 
-    fn push(&mut self, name: &str) -> Result<(), i64> {
+    fn push(&mut self, name: &str) -> Result<(), Errno> {
         let slash = usize::from(self.length != 0);
         let end = self.length + slash + name.len();
         if end > abi::MAX_PATH - if self.packages { 10 } else { 6 } {
-            return Err(NAME_TOO_LONG);
+            return Err(Errno::ENAMETOOLONG);
         }
         if slash != 0 {
             self.bytes[self.length] = b'/';
@@ -157,7 +151,7 @@ enum Location {
 }
 
 impl Location {
-    fn absolute(&self, output: &mut [u8]) -> Result<usize, i64> {
+    fn absolute(&self, output: &mut [u8]) -> Result<usize, Errno> {
         match self {
             Self::Boot(offset) => absolute_path(*offset, output),
             Self::Fat(path) => {
@@ -173,7 +167,7 @@ impl Location {
                     b"/data/"
                 };
                 let length = prefix.len() + path.length;
-                let target = output.get_mut(..length).ok_or(RANGE)?;
+                let target = output.get_mut(..length).ok_or(Errno::ERANGE)?;
                 target[..prefix.len()].copy_from_slice(prefix);
                 target[prefix.len()..].copy_from_slice(path.as_str().as_bytes());
                 Ok(length)
@@ -192,12 +186,12 @@ fn resolve(
     cwd: &Location,
     path: &[u8],
     allow_missing: bool,
-) -> Result<(Location, Option<u64>), i64> {
+) -> Result<(Location, Option<u64>), Errno> {
     if path.is_empty() {
-        return Err(NOT_FOUND);
+        return Err(Errno::ENOENT);
     }
     if path.contains(&0) {
-        return Err(INVALID);
+        return Err(Errno::EINVAL);
     }
     let mut location = if path.starts_with(b"/") {
         Location::Boot(0)
@@ -211,13 +205,13 @@ fn resolve(
     let mut parts = path.split(|&byte| byte == b'/');
     while let Some(part) = parts.next() {
         if !is_dir(attr) {
-            return Err(NOT_DIR);
+            return Err(Errno::ENOTDIR);
         }
         if matches!(part, b"" | b".") {
             continue;
         }
         if part.len() > abi::MAX_NAME {
-            return Err(NAME_TOO_LONG);
+            return Err(Errno::ENAMETOOLONG);
         }
         match &mut location {
             Location::Boot(offset) if *offset == 0 && part == b"data" && volume.is_some() => {
@@ -234,9 +228,9 @@ fn resolve(
                     part => match child(*offset, part) {
                         Some(child) => child,
                         None if allow_missing && parts.clone().all(|p| p.is_empty()) => {
-                            return Err(-30);
+                            return Err(Errno::EROFS);
                         }
-                        None => return Err(NOT_FOUND),
+                        None => return Err(Errno::ENOENT),
                     },
                 };
                 attr = entry(*offset).unwrap().attributes();
@@ -251,18 +245,18 @@ fn resolve(
                 }
             }
             Location::Fat(path) => {
-                let part = str::from_utf8(part).map_err(|_| INVALID)?;
+                let part = str::from_utf8(part).map_err(|_| Errno::EINVAL)?;
                 let result = if path.packages {
-                    diskfs::lookup(repo.ok_or(-19i64)?, path.as_str(), part)
+                    diskfs::lookup(repo.ok_or(Errno::ENODEV)?, path.as_str(), part)
                 } else {
-                    diskfs::lookup(volume.ok_or(-19i64)?, path.as_str(), part)
+                    diskfs::lookup(volume.ok_or(Errno::ENODEV)?, path.as_str(), part)
                 };
                 match result {
                     Ok((name, found)) => {
                         path.push(str::from_utf8(name.as_bytes()).unwrap())?;
                         attr = found;
                     }
-                    Err(NOT_FOUND)
+                    Err(Errno::ENOENT)
                         if allow_missing && parts.clone().all(|part| part.is_empty()) =>
                     {
                         path.push(part)?;
@@ -302,10 +296,10 @@ impl Process {
         }
     }
 
-    fn index(fd: u64) -> Result<usize, i64> {
-        let index = fd.checked_sub(FIRST_FD).ok_or(BAD_FD)? as usize;
+    fn index(fd: u64) -> Result<usize, Errno> {
+        let index = fd.checked_sub(FIRST_FD).ok_or(Errno::EBADF)? as usize;
         if index >= 32 {
-            return Err(BAD_FD);
+            return Err(Errno::EBADF);
         }
         Ok(index)
     }
@@ -367,10 +361,10 @@ fn reset(process: &mut Process) {
     }
 }
 
-pub(crate) fn prepare_task(slot: usize) -> Result<(), i64> {
+pub(crate) fn prepare_task(slot: usize) -> Result<(), Errno> {
     with_fs(|fs| {
         if FIRST_TASK_SLOT + slot == fs.processes.len() {
-            fs.processes.try_reserve(1).map_err(|_| -12i64)?;
+            fs.processes.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
             fs.processes.push(Process::new());
         }
         fs.processes[FIRST_TASK_SLOT + slot].cwd = fs.processes[fs.active].cwd.clone();
@@ -409,7 +403,7 @@ pub(crate) fn is_terminal(fd: u64) -> i64 {
         let process = &fs.processes[fs.active];
         match Process::index(fd) {
             Ok(index) if process.handles[index].is_some() => 0,
-            _ => BAD_FD,
+            _ => Errno::EBADF.neg(),
         }
     })
 }
@@ -430,33 +424,33 @@ pub(crate) fn begin_child() {
 // No disk-backed buffer or file handle survives the callback.
 pub(crate) fn with_executable<T>(
     path: &[u8],
-    load: impl FnOnce(usize, &mut dyn FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<T, i64>,
-) -> Result<T, i64> {
+    load: impl FnOnce(usize, &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Errno>) -> Result<T, Errno>,
+) -> Result<T, Errno> {
     with_fs(|fs| {
         with_volumes(&mut fs.disk, &mut fs.repo, |volume, repo| {
             let (location, attr) =
                 resolve(repo, volume, &fs.processes[fs.active].cwd, path, false)?;
-            let attr = attr.ok_or(NOT_FOUND)?;
+            let attr = attr.ok_or(Errno::ENOENT)?;
             if is_dir(attr) {
-                return Err(IS_DIR);
+                return Err(Errno::EISDIR);
             }
             match location {
                 Location::Boot(offset) => {
-                    let data = entry(offset).unwrap().data.ok_or(IS_DIR)?;
+                    let data = entry(offset).unwrap().data.ok_or(Errno::EISDIR)?;
                     load(data.len(), &mut |at, out| {
                         out.copy_from_slice(
                             data.get(at..)
                                 .and_then(|s| s.get(..out.len()))
-                                .ok_or(-8i64)?,
+                                .ok_or(Errno::ENOEXEC)?,
                         );
                         Ok(())
                     })
                 }
                 Location::Fat(path) => {
                     if path.packages {
-                        return Err(-13);
+                        return Err(Errno::EACCES);
                     }
-                    let volume = volume.ok_or(-19i64)?;
+                    let volume = volume.ok_or(Errno::ENODEV)?;
                     diskfs::with_reader(volume, path.as_str(), |read| {
                         load(attr as u32 as usize, read)
                     })
@@ -469,16 +463,16 @@ pub(crate) fn with_executable<T>(
 pub(crate) fn with_input<T>(
     address: u64,
     length: u64,
-    f: impl FnOnce(&[u8]) -> Result<T, i64>,
-) -> Result<T, i64> {
+    f: impl FnOnce(&[u8]) -> Result<T, Errno>,
+) -> Result<T, Errno> {
     if length > abi::MAX_PATH as u64 {
-        return Err(NAME_TOO_LONG);
+        return Err(Errno::ENAMETOOLONG);
     }
     if length == 0 {
         return f(&[]);
     }
     if !vm::user_buffer(address, length, false) {
-        return Err(BAD_ADDRESS);
+        return Err(Errno::EFAULT);
     }
     f(unsafe { slice::from_raw_parts(address as *const u8, length as usize) })
 }
@@ -488,13 +482,13 @@ pub(crate) fn with_input<T>(
 pub(crate) fn with_output<T>(
     address: u64,
     length: u64,
-    f: impl FnOnce(&mut [u8]) -> Result<T, i64>,
-) -> Result<T, i64> {
+    f: impl FnOnce(&mut [u8]) -> Result<T, Errno>,
+) -> Result<T, Errno> {
     if length == 0 {
         return f(&mut []);
     }
     if !vm::user_buffer(address, length, true) {
-        return Err(BAD_ADDRESS);
+        return Err(Errno::EFAULT);
     }
     f(unsafe { slice::from_raw_parts_mut(address as *mut u8, length as usize) })
 }
@@ -515,10 +509,10 @@ pub(crate) fn syscall(number: u64, a: u64, b: u64, c: u64, d: u64) -> i64 {
             d,
         )
     })
-    .map_or_else(|error| error, |value| value as i64)
+    .map_or_else(Errno::neg, |value| value as i64)
 }
 
-pub(crate) fn mount_data(from_usb: bool) -> Result<(), i64> {
+pub(crate) fn mount_data(from_usb: bool) -> Result<(), Errno> {
     with_fs(|fs| {
         fs.repo = diskfs::probe_ide(true).ok();
         fs.disk = Some(if from_usb {
@@ -532,8 +526,8 @@ pub(crate) fn mount_data(from_usb: bool) -> Result<(), i64> {
 
 fn with_volume<T>(
     disk: Option<&mut diskfs::MountedDisk>,
-    operation: impl FnOnce(Option<&diskfs::Volume<'_>>) -> Result<T, i64>,
-) -> Result<T, i64> {
+    operation: impl FnOnce(Option<&diskfs::Volume<'_>>) -> Result<T, Errno>,
+) -> Result<T, Errno> {
     match disk {
         Some(disk) => diskfs::access(disk, |volume| operation(Some(volume))),
         None => operation(None),
@@ -543,8 +537,8 @@ fn with_volume<T>(
 fn with_volumes<T>(
     data: &mut Option<diskfs::MountedDisk>,
     packages: &mut Option<diskfs::MountedDisk>,
-    operation: impl FnOnce(Option<&diskfs::Volume<'_>>, Option<&diskfs::Volume<'_>>) -> Result<T, i64>,
-) -> Result<T, i64> {
+    operation: impl FnOnce(Option<&diskfs::Volume<'_>>, Option<&diskfs::Volume<'_>>) -> Result<T, Errno>,
+) -> Result<T, Errno> {
     with_volume(data.as_mut(), |volume| {
         with_volume(packages.as_mut(), |repo| operation(volume, repo))
     })
@@ -560,31 +554,31 @@ fn dispatch(
     b: u64,
     c: u64,
     d: u64,
-) -> Result<u64, i64> {
+) -> Result<u64, Errno> {
     let Process { cwd, handles } = process;
     match number {
         abi::GETCWD => with_output(a, b.min(abi::MAX_PATH as u64), |output| {
             cwd.absolute(output).map(|length| length as u64)
         }),
-        abi::SYNC_VOLUME => diskfs::sync(disk.as_mut().ok_or(-19i64)?).map(|()| 0),
+        abi::SYNC_VOLUME => diskfs::sync(disk.as_mut().ok_or(Errno::ENODEV)?).map(|()| 0),
         abi::COPY_TO_DATA => {
-            let src = handles[Process::index(a)?].as_ref().ok_or(BAD_FD)?;
-            let dst = handles[Process::index(b)?].as_ref().ok_or(BAD_FD)?;
+            let src = handles[Process::index(a)?].as_ref().ok_or(Errno::EBADF)?;
+            let dst = handles[Process::index(b)?].as_ref().ok_or(Errno::EBADF)?;
             let (Location::Fat(from), Location::Fat(to)) = (&src.location, &dst.location) else {
-                return Err(INVALID);
+                return Err(Errno::EINVAL);
             };
             if !from.packages
                 || to.packages
                 || src.flags & abi::OPEN_READ == 0
                 || dst.flags & abi::OPEN_WRITE == 0
             {
-                return Err(BAD_FD);
+                return Err(Errno::EBADF);
             }
             with_volumes(disk, packages, |data, repo| {
                 diskfs::copy_to_data(
-                    repo.ok_or(-19i64)?,
+                    repo.ok_or(Errno::ENODEV)?,
                     from.as_str(),
-                    data.ok_or(-19i64)?,
+                    data.ok_or(Errno::ENODEV)?,
                     to.as_str(),
                 )
             })
@@ -593,7 +587,7 @@ fn dispatch(
             let index = handles
                 .iter()
                 .position(Option::is_none)
-                .ok_or(TOO_MANY_FILES)?;
+                .ok_or(Errno::EMFILE)?;
             let handle = with_volumes(disk, packages, |volume, repo| {
                 let (location, attr) = with_input(a, b, |path| {
                     let create = c & (abi::OPEN_CREATE | abi::OPEN_EXCLUSIVE) != 0;
@@ -608,8 +602,8 @@ fn dispatch(
             let target = with_volumes(disk, packages, |volume, repo| {
                 let (location, attr) =
                     with_input(a, b, |path| resolve(repo, volume, cwd, path, false))?;
-                if !is_dir(attr.ok_or(NOT_FOUND)?) {
-                    return Err(NOT_DIR);
+                if !is_dir(attr.ok_or(Errno::ENOENT)?) {
+                    return Err(Errno::ENOTDIR);
                 }
                 Ok(location)
             })?;
@@ -622,48 +616,48 @@ fn dispatch(
                     resolve(repo, volume, cwd, path, number == abi::MKDIR)
                 })?;
                 match number {
-                    abi::STAT => attr.ok_or(NOT_FOUND),
+                    abi::STAT => attr.ok_or(Errno::ENOENT),
                     abi::CANONICALIZE => with_output(c, d.min(abi::MAX_PATH as u64), |output| {
                         location.absolute(output).map(|length| length as u64)
                     }),
                     abi::MKDIR => {
                         let (volume, path) = writable_path(volume, &location)?;
                         if attr.is_some() {
-                            return Err(-17);
+                            return Err(Errno::EEXIST);
                         }
                         diskfs::mkdir(volume, path.as_str()).map(|()| 0)
                     }
                     abi::UNLINK | abi::RMDIR => {
                         let (volume, path) = writable_path(volume, &location)?;
-                        let attr = attr.ok_or(NOT_FOUND)?;
+                        let attr = attr.ok_or(Errno::ENOENT)?;
                         if number == abi::RMDIR && !is_dir(attr) {
-                            return Err(NOT_DIR);
+                            return Err(Errno::ENOTDIR);
                         }
                         if number == abi::UNLINK && is_dir(attr) {
-                            return Err(IS_DIR);
+                            return Err(Errno::EISDIR);
                         }
                         can_mutate(cwd, handles, other_processes, path, attr)?;
                         diskfs::remove(volume, path.as_str()).map(|()| 0)
                     }
                     _ => {
                         let (disk_volume, from) = writable_path(volume, &location)?;
-                        let attr = attr.ok_or(NOT_FOUND)?;
+                        let attr = attr.ok_or(Errno::ENOENT)?;
                         let (target, exists) =
                             with_input(c, d, |path| resolve(repo, volume, cwd, path, true))?;
                         let Location::Fat(ref to) = target else {
-                            return Err(-18);
+                            return Err(Errno::EXDEV);
                         };
                         if to.packages {
-                            return Err(-18);
+                            return Err(Errno::EXDEV);
                         }
                         if from == to {
                             return Ok(0);
                         }
                         if exists.is_some() {
-                            return Err(-17);
+                            return Err(Errno::EEXIST);
                         }
                         if is_dir(attr) && inside(to, from) {
-                            return Err(INVALID);
+                            return Err(Errno::EINVAL);
                         }
                         can_mutate(cwd, handles, other_processes, from, attr)?;
                         diskfs::rename(disk_volume, from.as_str(), to.as_str()).map(|()| 0)
@@ -673,7 +667,7 @@ fn dispatch(
         }
         abi::CLOSE => {
             let slot = &mut handles[Process::index(a)?];
-            let handle = slot.as_mut().ok_or(BAD_FD)?;
+            let handle = slot.as_mut().ok_or(Errno::EBADF)?;
             handle.references -= 1;
             if handle.references == 0 {
                 *slot = None;
@@ -681,22 +675,22 @@ fn dispatch(
             Ok(0)
         }
         _ => {
-            let handle = handles[Process::index(a)?].as_mut().ok_or(BAD_FD)?;
+            let handle = handles[Process::index(a)?].as_mut().ok_or(Errno::EBADF)?;
             match number {
                 abi::DUP => {
-                    handle.references = handle.references.checked_add(1).ok_or(TOO_MANY_FILES)?;
+                    handle.references = handle.references.checked_add(1).ok_or(Errno::EMFILE)?;
                     Ok(a)
                 }
                 abi::SYNC => {
                     if matches!(&handle.location, Location::Fat(p) if !p.packages) {
-                        diskfs::sync(disk.as_mut().ok_or(-19i64)?)?;
+                        diskfs::sync(disk.as_mut().ok_or(Errno::ENODEV)?)?;
                     }
                     Ok(0)
                 }
                 abi::FSTAT | abi::READ | abi::SEEK | abi::READ_DIR | abi::WRITE | abi::RESIZE => {
                     if let Location::Fat(path) = &handle.location {
                         let device = if path.packages { packages } else { disk };
-                        let device = device.as_mut().ok_or(-19i64)?;
+                        let device = device.as_mut().ok_or(Errno::ENODEV)?;
                         if number == abi::READ
                             && handle.flags & abi::OPEN_READ != 0
                             && handle.attributes as u32 >= 1024 * 1024
@@ -718,7 +712,7 @@ fn dispatch(
                         boot_handle(handle, disk.is_some(), packages.is_some(), number, b, c)
                     }
                 }
-                _ => Err(INVALID),
+                _ => Err(Errno::EINVAL),
             }
         }
     }
@@ -727,12 +721,12 @@ fn dispatch(
 fn writable_path<'a, 'disk, 'path>(
     volume: Option<&'a diskfs::Volume<'disk>>,
     location: &'path Location,
-) -> Result<(&'a diskfs::Volume<'disk>, &'path FatPath), i64> {
+) -> Result<(&'a diskfs::Volume<'disk>, &'path FatPath), Errno> {
     match location {
-        Location::Fat(path) if path.packages => Err(-30),
-        Location::Fat(path) if path.length != 0 => Ok((volume.ok_or(-19i64)?, path)),
-        Location::Fat(_) => Err(-16),
-        Location::Boot(_) => Err(-30),
+        Location::Fat(path) if path.packages => Err(Errno::EROFS),
+        Location::Fat(path) if path.length != 0 => Ok((volume.ok_or(Errno::ENODEV)?, path)),
+        Location::Fat(_) => Err(Errno::EBUSY),
+        Location::Boot(_) => Err(Errno::EROFS),
     }
 }
 
@@ -754,9 +748,9 @@ fn can_mutate(
     other_processes: (&[Process], &[Process]),
     path: &FatPath,
     attr: u64,
-) -> Result<(), i64> {
+) -> Result<(), Errno> {
     if attr & abi::READ_ONLY != 0 {
-        return Err(-13);
+        return Err(Errno::EACCES);
     }
     let in_use = |cwd: &Location, handles: &[Option<Handle>]| {
         matches!(cwd, Location::Fat(current) if inside(current, path))
@@ -772,7 +766,7 @@ fn can_mutate(
             .chain(other_processes.1)
             .any(|process| in_use(&process.cwd, &process.handles))
     {
-        return Err(-16);
+        return Err(Errno::EBUSY);
     }
     Ok(())
 }
@@ -782,7 +776,7 @@ fn open(
     location: Location,
     attr: Option<u64>,
     flags: u64,
-) -> Result<Handle, i64> {
+) -> Result<Handle, Errno> {
     let flags = if flags == 0 { abi::OPEN_READ } else { flags };
     let write = flags & (abi::OPEN_WRITE | abi::OPEN_APPEND) != 0;
     if flags
@@ -797,23 +791,27 @@ fn open(
         || flags != abi::OPEN_DIR
             && (flags & abi::OPEN_DIR != 0 || !write && flags != abi::OPEN_READ)
     {
-        return Err(INVALID);
+        return Err(Errno::EINVAL);
     }
     if flags & abi::OPEN_EXCLUSIVE != 0 && attr.is_some() {
-        return Err(-17);
+        return Err(Errno::EEXIST);
     }
     let create = attr.is_none() && flags & (abi::OPEN_CREATE | abi::OPEN_EXCLUSIVE) != 0;
-    let attr = if create { 0 } else { attr.ok_or(NOT_FOUND)? };
+    let attr = if create {
+        0
+    } else {
+        attr.ok_or(Errno::ENOENT)?
+    };
     if is_dir(attr) && flags != abi::OPEN_DIR {
-        return Err(IS_DIR);
+        return Err(Errno::EISDIR);
     }
     if !is_dir(attr) && flags == abi::OPEN_DIR {
-        return Err(NOT_DIR);
+        return Err(Errno::ENOTDIR);
     }
     if write {
         let (volume, path) = writable_path(volume, &location)?;
         if attr & abi::READ_ONLY != 0 {
-            return Err(-13);
+            return Err(Errno::EACCES);
         }
         diskfs::prepare(
             volume,
@@ -838,7 +836,7 @@ fn open(
     })
 }
 
-fn seek_position(position: u64, size: u64, offset: u64, origin: u64) -> Result<u64, i64> {
+fn seek_position(position: u64, size: u64, offset: u64, origin: u64) -> Result<u64, Errno> {
     match origin {
         abi::SEEK_SET => Some(offset),
         abi::SEEK_CUR => position.checked_add_signed(offset as i64),
@@ -846,13 +844,13 @@ fn seek_position(position: u64, size: u64, offset: u64, origin: u64) -> Result<u
         _ => None,
     }
     .filter(|&position| position <= i64::MAX as u64)
-    .ok_or(INVALID)
+    .ok_or(Errno::EINVAL)
 }
 
-fn dir_record(name: &[u8], attributes: u64, address: u64, capacity: u64) -> Result<u64, i64> {
+fn dir_record(name: &[u8], attributes: u64, address: u64, capacity: u64) -> Result<u64, Errno> {
     let length = (8 + name.len()) as u64;
     if length > capacity {
-        return Err(RANGE);
+        return Err(Errno::ERANGE);
     }
     with_output(address, length, |output| {
         output[..8].copy_from_slice(&attributes.to_le_bytes());
@@ -868,7 +866,7 @@ fn boot_handle(
     number: u64,
     b: u64,
     c: u64,
-) -> Result<u64, i64> {
+) -> Result<u64, Errno> {
     let Location::Boot(offset) = handle.location else {
         unreachable!()
     };
@@ -876,7 +874,7 @@ fn boot_handle(
     match number {
         abi::FSTAT => Ok(node.attributes()),
         abi::READ => {
-            let data = node.data.ok_or(IS_DIR)?;
+            let data = node.data.ok_or(Errno::EISDIR)?;
             let start = handle.position.min(data.len() as u64) as usize;
             let count = c.min(abi::MAX_READ as u64).min((data.len() - start) as u64);
             with_output(b, count, |output| {
@@ -886,13 +884,13 @@ fn boot_handle(
             })
         }
         abi::SEEK => {
-            let length = node.data.ok_or(IS_DIR)?.len() as u64;
+            let length = node.data.ok_or(Errno::EISDIR)?.len() as u64;
             handle.position = seek_position(handle.position, length, b, c)?;
             Ok(handle.position)
         }
         abi::READ_DIR => {
             if node.data.is_some() {
-                return Err(NOT_DIR);
+                return Err(Errno::ENOTDIR);
             }
             if offset == 0 && mounted && handle.mount_listed == 0 {
                 let length = dir_record(b"data", abi::DIRECTORY, b, c)?;
@@ -921,8 +919,8 @@ fn boot_handle(
             handle.position = cursor as u64;
             Ok(0)
         }
-        abi::WRITE | abi::RESIZE => Err(-30),
-        _ => Err(INVALID),
+        abi::WRITE | abi::RESIZE => Err(Errno::EROFS),
+        _ => Err(Errno::EINVAL),
     }
 }
 
@@ -932,7 +930,7 @@ fn disk_handle(
     number: u64,
     b: u64,
     c: u64,
-) -> Result<u64, i64> {
+) -> Result<u64, Errno> {
     let Location::Fat(path) = &handle.location else {
         unreachable!()
     };
@@ -940,7 +938,7 @@ fn disk_handle(
     let directory = is_dir(handle.attributes);
     if number == abi::READ_DIR {
         if !directory {
-            return Err(NOT_DIR);
+            return Err(Errno::ENOTDIR);
         }
         if let Some((name, attr, next)) = diskfs::list(volume, path, handle.position)? {
             let length = dir_record(
@@ -958,7 +956,7 @@ fn disk_handle(
         return if number == abi::FSTAT {
             Ok(handle.attributes)
         } else {
-            Err(IS_DIR)
+            Err(Errno::EISDIR)
         };
     }
     let writable = handle.flags & (abi::OPEN_WRITE | abi::OPEN_APPEND) != 0;
@@ -992,7 +990,7 @@ fn disk_handle(
             })
         }
         abi::RESIZE if writable => diskfs::resize(volume, path, b).map(|()| 0),
-        _ => Err(BAD_FD),
+        _ => Err(Errno::EBADF),
     }
 }
 

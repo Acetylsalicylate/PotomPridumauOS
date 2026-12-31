@@ -1,4 +1,5 @@
 //! FAT32 over a boot-selected block device or partition.
+use crate::errno::Errno;
 use core::{char, str};
 
 use lamfat::{self, IoBase, Read, Seek, SeekFrom, Write};
@@ -43,24 +44,18 @@ impl lamfat::IoError for block::Error {
     }
 }
 
-fn device_error(error: block::Error) -> i64 {
-    match error {
-        block::Error::NoDevice => -19,
-        block::Error::Io => -5,
-        block::Error::Invalid => -22,
-    }
-}
-
-fn errno(error: FatError) -> i64 {
-    match error {
-        FatError::Io(error) => device_error(error),
-        FatError::NotFound => -2,
-        FatError::AlreadyExists => -17,
-        FatError::NotEnoughSpace => -28,
-        FatError::DirectoryIsNotEmpty => -39,
-        FatError::InvalidFileNameLength => -36,
-        FatError::InvalidInput | FatError::UnsupportedFileNameCharacter => -22,
-        _ => -5,
+impl From<FatError> for Errno {
+    fn from(error: FatError) -> Self {
+        match error {
+            FatError::Io(error) => error.into(),
+            FatError::NotFound => Errno::ENOENT,
+            FatError::AlreadyExists => Errno::EEXIST,
+            FatError::NotEnoughSpace => Errno::ENOSPC,
+            FatError::DirectoryIsNotEmpty => Errno::ENOTEMPTY,
+            FatError::InvalidFileNameLength => Errno::ENAMETOOLONG,
+            FatError::InvalidInput | FatError::UnsupportedFileNameCharacter => Errno::EINVAL,
+            _ => Errno::EIO,
+        }
     }
 }
 
@@ -123,12 +118,8 @@ impl Seek for Cursor<'_> {
     }
 }
 
-pub(crate) fn probe_ide(packages: bool) -> Result<MountedDisk, i64> {
-    let disk = block::Disk::Ide(
-        ata::Disk::probe(packages)
-            .map_err(block::Error::from)
-            .map_err(device_error)?,
-    );
+pub(crate) fn probe_ide(packages: bool) -> Result<MountedDisk, Errno> {
+    let disk = block::Disk::Ide(ata::Disk::probe(packages).map_err(block::Error::from)?);
     let mut mounted = MountedDisk {
         generation: 0,
         length: disk.length(),
@@ -139,22 +130,22 @@ pub(crate) fn probe_ide(packages: bool) -> Result<MountedDisk, i64> {
         if volume.fat_type() != lamfat::FatType::Fat32
             || volume.volume_label_as_bytes() != if packages { b"POTOMPKGS" } else { b"POTOMDATA" }
         {
-            return Err(-22);
+            return Err(Errno::EINVAL);
         }
         Ok(())
     })?;
     Ok(mounted)
 }
 
-pub(crate) fn probe_usb() -> Result<MountedDisk, i64> {
-    let mut error = -19;
-    for id in usb::storage_devices().map_err(device_error)? {
+pub(crate) fn probe_usb() -> Result<MountedDisk, Errno> {
+    let mut error = Errno::ENODEV;
+    for id in usb::storage_devices()? {
         match usb::Disk::open(id)
             .map(block::Disk::Usb)
             .and_then(find_fat32)
         {
             Ok(disk) => return Ok(disk),
-            Err(cause) => error = device_error(cause),
+            Err(cause) => error = cause.into(),
         }
     }
     Err(error)
@@ -209,8 +200,8 @@ fn validate_fat32(disk: &mut MountedDisk) -> Result<bool, block::Error> {
         Ok(volume.fat_type() == lamfat::FatType::Fat32)
     }) {
         Ok(valid) => Ok(valid),
-        Err(-19) => Err(block::Error::NoDevice),
-        Err(-5) => Err(block::Error::Io),
+        Err(Errno::ENODEV) => Err(block::Error::NoDevice),
+        Err(Errno::EIO) => Err(block::Error::Io),
         Err(_) => Ok(false),
     }
 }
@@ -234,16 +225,15 @@ fn fat32_boot_sector(boot: &[u8; 512], sector_size: u64, length: u64) -> bool {
 // directory entries in the descriptor table.
 pub(crate) fn access<T>(
     disk: &mut MountedDisk,
-    operation: impl FnOnce(&Volume<'_>) -> Result<T, i64>,
-) -> Result<T, i64> {
+    operation: impl FnOnce(&Volume<'_>) -> Result<T, Errno>,
+) -> Result<T, Errno> {
     let volume = Volume::new(
         Cursor { disk, position: 0 },
         lamfat::FsOptions::new().time_provider(FatClock),
-    )
-    .map_err(errno)?;
+    )?;
     let result = operation(&volume);
-    let unmount = volume.unmount().map_err(errno);
-    let commit = disk.disk.commit().map_err(device_error);
+    let unmount = volume.unmount().map_err(Errno::from);
+    let commit = disk.disk.commit().map_err(Errno::from);
     result.and_then(|value| {
         unmount?;
         commit?;
@@ -251,15 +241,15 @@ pub(crate) fn access<T>(
     })
 }
 
-pub(crate) fn sync(disk: &mut MountedDisk) -> Result<(), i64> {
-    disk.disk.sync().map_err(device_error)
+pub(crate) fn sync(disk: &mut MountedDisk) -> Result<(), Errno> {
+    disk.disk.sync().map_err(Errno::from)
 }
 
-fn directory<'a, 'disk>(volume: &'a Volume<'disk>, path: &str) -> Result<Dir<'a, 'disk>, i64> {
+fn directory<'a, 'disk>(volume: &'a Volume<'disk>, path: &str) -> Result<Dir<'a, 'disk>, Errno> {
     let mut dir = volume.root_dir();
     if !path.is_empty() {
         for name in path.split('/') {
-            dir = dir.open_dir(name).map_err(errno)?;
+            dir = dir.open_dir(name)?;
         }
     }
     Ok(dir)
@@ -268,7 +258,7 @@ fn directory<'a, 'disk>(volume: &'a Volume<'disk>, path: &str) -> Result<Dir<'a,
 fn parent<'a, 'disk, 'p>(
     volume: &'a Volume<'disk>,
     path: &'p str,
-) -> Result<(Dir<'a, 'disk>, &'p str), i64> {
+) -> Result<(Dir<'a, 'disk>, &'p str), Errno> {
     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
     Ok((directory(volume, parent)?, name))
 }
@@ -278,14 +268,18 @@ pub(crate) struct Name {
     length: usize,
 }
 impl Name {
-    fn from_chars(chars: impl Iterator<Item = char>) -> Result<Self, i64> {
+    fn from_chars(chars: impl Iterator<Item = char>) -> Result<Self, Errno> {
         let mut name = Self {
             bytes: [0; abi::MAX_NAME],
             length: 0,
         };
         for character in chars {
             let end = name.length + character.len_utf8();
-            character.encode_utf8(name.bytes.get_mut(name.length..end).ok_or(-36i64)?);
+            character.encode_utf8(
+                name.bytes
+                    .get_mut(name.length..end)
+                    .ok_or(Errno::ENAMETOOLONG)?,
+            );
             name.length = end;
         }
         Ok(name)
@@ -304,7 +298,7 @@ impl Name {
     }
 }
 
-fn short_name(entry: &Entry<'_, '_>) -> Result<Name, i64> {
+fn short_name(entry: &Entry<'_, '_>) -> Result<Name, Errno> {
     Name::from_chars(entry.short_file_name_as_bytes().iter().map(|&byte| {
         if byte.is_ascii() {
             char::from(byte)
@@ -314,7 +308,7 @@ fn short_name(entry: &Entry<'_, '_>) -> Result<Name, i64> {
     }))
 }
 
-fn name(entry: &Entry<'_, '_>) -> Result<Name, i64> {
+fn name(entry: &Entry<'_, '_>) -> Result<Name, Errno> {
     if let Some(units) = entry.long_file_name_as_ucs2_units() {
         return Name::from_chars(
             char::decode_utf16(units.iter().copied())
@@ -340,9 +334,9 @@ fn attributes(entry: &Entry<'_, '_>) -> u64 {
     }
 }
 
-pub(crate) fn lookup(volume: &Volume<'_>, parent: &str, part: &str) -> Result<(Name, u64), i64> {
+pub(crate) fn lookup(volume: &Volume<'_>, parent: &str, part: &str) -> Result<(Name, u64), Errno> {
     for entry in directory(volume, parent)?.iter() {
-        let entry = entry.map_err(errno)?;
+        let entry = entry?;
         let actual = match name(&entry) {
             Ok(actual) => actual,
             Err(error) if short_name(&entry)?.matches(part) => return Err(error),
@@ -352,18 +346,18 @@ pub(crate) fn lookup(volume: &Volume<'_>, parent: &str, part: &str) -> Result<(N
             return Ok((actual, attributes(&entry)));
         }
     }
-    Err(-2)
+    Err(Errno::ENOENT)
 }
 
 pub(crate) fn list(
     volume: &Volume<'_>,
     path: &str,
     mut cursor: u64,
-) -> Result<Option<(Name, u64, u64)>, i64> {
+) -> Result<Option<(Name, u64, u64)>, Errno> {
     // Count bytes in the FAT directory stream, including deleted slots
     // and long names. Removing a child must not skip its successor.
     let mut entries = directory(volume, path)?.iter();
-    while let Some(entry) = entries.next_at(&mut cursor).map_err(errno)? {
+    while let Some(entry) = entries.next_at(&mut cursor)? {
         if matches!(entry.short_file_name_as_bytes(), b"." | b"..") {
             continue;
         }
@@ -372,9 +366,9 @@ pub(crate) fn list(
     Ok(None)
 }
 
-fn file<'a, 'disk>(volume: &'a Volume<'disk>, path: &str) -> Result<File<'a, 'disk>, i64> {
+fn file<'a, 'disk>(volume: &'a Volume<'disk>, path: &str) -> Result<File<'a, 'disk>, Errno> {
     let (dir, name) = parent(volume, path)?;
-    dir.open_file(name).map_err(errno)
+    dir.open_file(name).map_err(Errno::from)
 }
 
 pub(crate) fn prepare(
@@ -382,20 +376,20 @@ pub(crate) fn prepare(
     path: &str,
     create: bool,
     truncate: bool,
-) -> Result<(), i64> {
+) -> Result<(), Errno> {
     if create {
         let (dir, name) = parent(volume, path)?;
-        let mut file = dir.create_file(name).map_err(errno)?;
-        file.flush().map_err(errno)?;
+        let mut file = dir.create_file(name)?;
+        file.flush()?;
     } else if truncate {
         let mut file = file(volume, path)?;
-        file.truncate().map_err(errno)?;
-        file.flush().map_err(errno)?;
+        file.truncate()?;
+        file.flush()?;
     }
     Ok(())
 }
 
-pub(crate) fn size(volume: &Volume<'_>, path: &str) -> Result<u64, i64> {
+pub(crate) fn size(volume: &Volume<'_>, path: &str) -> Result<u64, Errno> {
     let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
     let (_, attributes) = lookup(volume, parent, name)?;
     Ok(attributes & u64::from(u32::MAX))
@@ -404,15 +398,15 @@ pub(crate) fn size(volume: &Volume<'_>, path: &str) -> Result<u64, i64> {
 pub(crate) fn with_reader<T>(
     volume: &Volume<'_>,
     path: &str,
-    f: impl FnOnce(&mut dyn FnMut(usize, &mut [u8]) -> Result<(), i64>) -> Result<T, i64>,
-) -> Result<T, i64> {
+    f: impl FnOnce(&mut dyn FnMut(usize, &mut [u8]) -> Result<(), Errno>) -> Result<T, Errno>,
+) -> Result<T, Errno> {
     let mut file = file(volume, path)?;
     let mut position = 0;
     f(&mut |at, out| {
         if position != at {
-            file.seek(SeekFrom::Start(at as u64)).map_err(errno)?;
+            file.seek(SeekFrom::Start(at as u64))?;
         }
-        file.read_exact(out).map_err(errno)?;
+        file.read_exact(out)?;
         position = at + out.len();
         Ok(())
     })
@@ -423,15 +417,15 @@ pub(crate) fn read(
     path: &str,
     position: u64,
     buffer: &mut [u8],
-) -> Result<u64, i64> {
+) -> Result<u64, Errno> {
     if position > u64::from(u32::MAX) {
         return Ok(0);
     }
     let mut file = file(volume, path)?;
-    file.seek(SeekFrom::Start(position)).map_err(errno)?;
+    file.seek(SeekFrom::Start(position))?;
     let mut count = 0;
     while count < buffer.len() {
-        let part = file.read(&mut buffer[count..]).map_err(errno)?;
+        let part = file.read(&mut buffer[count..])?;
         if part == 0 {
             break;
         }
@@ -440,17 +434,17 @@ pub(crate) fn read(
     Ok(count as u64)
 }
 
-fn extend(file: &mut File<'_, '_>, floor: u64, size: u64) -> Result<(), i64> {
+fn extend(file: &mut File<'_, '_>, floor: u64, size: u64) -> Result<(), Errno> {
     if size > u64::from(u32::MAX) {
-        return Err(-27);
+        return Err(Errno::EFBIG);
     }
     if size > floor {
-        file.seek(SeekFrom::Start(floor)).map_err(errno)?;
+        file.seek(SeekFrom::Start(floor))?;
         let zeros = [0; ata::SECTOR];
         let mut remaining = size - floor;
         while remaining != 0 {
             let count = remaining.min(zeros.len() as u64) as usize;
-            file.write_all(&zeros[..count]).map_err(errno)?;
+            file.write_all(&zeros[..count])?;
             remaining -= count as u64;
         }
     }
@@ -463,46 +457,46 @@ pub(crate) fn write(
     position: u64,
     append: bool,
     bytes: &[u8],
-) -> Result<(u64, u64), i64> {
+) -> Result<(u64, u64), Errno> {
     let mut file = file(volume, path)?;
-    let size = file.seek(SeekFrom::End(0)).map_err(errno)?;
+    let size = file.seek(SeekFrom::End(0))?;
     let position = if append { size } else { position };
     extend(&mut file, size, position)?;
-    file.seek(SeekFrom::Start(position)).map_err(errno)?;
-    let count = file.write(bytes).map_err(errno)? as u64;
-    file.flush().map_err(errno)?;
+    file.seek(SeekFrom::Start(position))?;
+    let count = file.write(bytes)? as u64;
+    file.flush()?;
     if count == 0 && !bytes.is_empty() {
-        return Err(-27);
+        return Err(Errno::EFBIG);
     }
     Ok((count, position + count))
 }
 
-pub(crate) fn resize(volume: &Volume<'_>, path: &str, size: u64) -> Result<(), i64> {
+pub(crate) fn resize(volume: &Volume<'_>, path: &str, size: u64) -> Result<(), Errno> {
     let mut file = file(volume, path)?;
-    let old = file.seek(SeekFrom::End(0)).map_err(errno)?;
+    let old = file.seek(SeekFrom::End(0))?;
     if size < old {
-        file.seek(SeekFrom::Start(size)).map_err(errno)?;
-        file.truncate().map_err(errno)?;
+        file.seek(SeekFrom::Start(size))?;
+        file.truncate()?;
     } else {
         extend(&mut file, old, size)?;
     }
-    file.flush().map_err(errno)
+    file.flush().map_err(Errno::from)
 }
 
-pub(crate) fn mkdir(volume: &Volume<'_>, path: &str) -> Result<(), i64> {
+pub(crate) fn mkdir(volume: &Volume<'_>, path: &str) -> Result<(), Errno> {
     let (dir, name) = parent(volume, path)?;
-    dir.create_dir(name).map(drop).map_err(errno)
+    dir.create_dir(name).map(drop).map_err(Errno::from)
 }
 
-pub(crate) fn remove(volume: &Volume<'_>, path: &str) -> Result<(), i64> {
+pub(crate) fn remove(volume: &Volume<'_>, path: &str) -> Result<(), Errno> {
     let (dir, name) = parent(volume, path)?;
-    dir.remove(name).map_err(errno)
+    dir.remove(name).map_err(Errno::from)
 }
 
-pub(crate) fn rename(volume: &Volume<'_>, from: &str, to: &str) -> Result<(), i64> {
+pub(crate) fn rename(volume: &Volume<'_>, from: &str, to: &str) -> Result<(), Errno> {
     let (source, old) = parent(volume, from)?;
     let (destination, new) = parent(volume, to)?;
-    source.rename(old, &destination, new).map_err(errno)
+    source.rename(old, &destination, new).map_err(Errno::from)
 }
 
 // Keep both FAT cursors open for the whole transfer, including large WADs.
@@ -511,23 +505,23 @@ pub(crate) fn copy_to_data(
     source: &str,
     data: &Volume<'_>,
     target: &str,
-) -> Result<u64, i64> {
+) -> Result<u64, Errno> {
     let mut input = file(repo, source)?;
     let mut output = file(data, target)?;
-    if output.seek(SeekFrom::End(0)).map_err(errno)? != 0 {
-        return Err(-17);
+    if output.seek(SeekFrom::End(0))? != 0 {
+        return Err(Errno::EEXIST);
     }
     let mut bytes = [0; 4096];
     let mut copied = 0;
     loop {
-        let n = input.read(&mut bytes).map_err(errno)?;
+        let n = input.read(&mut bytes)?;
         if n == 0 {
             break;
         }
-        output.write_all(&bytes[..n]).map_err(errno)?;
+        output.write_all(&bytes[..n])?;
         copied += n as u64;
     }
-    output.flush().map_err(errno)?;
+    output.flush()?;
     Ok(copied)
 }
 
@@ -544,7 +538,7 @@ pub(crate) fn read_large(
     position: u64,
     out: &mut [u8],
     cache: &mut Option<ReadMap>,
-) -> Result<u64, i64> {
+) -> Result<u64, Errno> {
     if cache
         .as_ref()
         .is_none_or(|map| map.generation != disk.generation)
@@ -555,7 +549,7 @@ pub(crate) fn read_large(
             let mut start = None;
             let mut total = 0;
             for part in file.extents() {
-                let part = part.map_err(errno)?;
+                let part = part?;
                 if part.size == 0 || *start.get_or_insert(part.offset) + total != part.offset {
                     return Ok(None);
                 }
@@ -575,20 +569,17 @@ pub(crate) fn read_large(
         return access(disk, |volume| read(volume, path, position, out));
     };
     if base > disk.length || length > disk.length - base {
-        return Err(-5);
+        return Err(Errno::EIO);
     }
     let n = length.saturating_sub(position).min(out.len() as u64) as usize;
     let mut copied = 0;
     while copied < n {
-        let count = disk
-            .disk
-            .read(
-                disk.start + base + position + copied as u64,
-                &mut out[copied..n],
-            )
-            .map_err(device_error)?;
+        let count = disk.disk.read(
+            disk.start + base + position + copied as u64,
+            &mut out[copied..n],
+        )?;
         if count == 0 {
-            return Err(-5);
+            return Err(Errno::EIO);
         }
         copied += count;
     }

@@ -11,6 +11,7 @@ mod audio_abi;
 mod block;
 mod debug;
 mod diskfs;
+mod errno;
 mod framebuffer;
 mod fs;
 mod fpu;

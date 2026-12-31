@@ -1,5 +1,6 @@
 //! Intel ICH AC'97 PCM output for the device emulated by QEMU.
 
+use crate::errno::Errno;
 use core::hint::spin_loop;
 use core::ptr;
 use core::sync::atomic::{Ordering, fence};
@@ -34,8 +35,6 @@ const RESET: u8 = 1 << 1;
 const DESCRIPTORS: usize = 32;
 const RING_MASK: u8 = DESCRIPTORS as u8 - 1;
 const PREFILL: u8 = 8;
-const AGAIN: i64 = -11;
-const DEVICE_ERROR: i64 = -5;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -67,16 +66,16 @@ pub(crate) struct Playback {
 }
 
 impl Playback {
-    pub(crate) fn open(rate: u16) -> Result<Self, i64> {
-        let device = pci::find_ac97().ok_or(-19i64)?;
+    pub(crate) fn open(rate: u16) -> Result<Self, Errno> {
+        let device = pci::find_ac97().ok_or(Errno::ENODEV)?;
         let mixer = device
             .read_bar_io(0)
             .filter(|base| base.checked_add(0xff).is_some())
-            .ok_or(DEVICE_ERROR)?;
+            .ok_or(Errno::EIO)?;
         let bus_master = device
             .read_bar_io(1)
             .filter(|base| base.checked_add(0x3f).is_some())
-            .ok_or(DEVICE_ERROR)?;
+            .ok_or(Errno::EIO)?;
         device.enable_bus_master_and_io();
         unsafe { outl(bus_master + GLOBAL_CONTROL, COLD_RESET) };
         wait_for(|| unsafe { inl(bus_master + GLOBAL_STATUS) } & CODEC_READY != 0)?;
@@ -90,7 +89,7 @@ impl Playback {
                 outw(mixer + FRONT_DAC_RATE, rate);
             }
             if inw(mixer + FRONT_DAC_RATE) != rate {
-                return Err(-95);
+                return Err(Errno::EOPNOTSUPP);
             }
             outw(mixer + MASTER_VOLUME, 0);
             outw(mixer + PCM_VOLUME, 0x0808);
@@ -111,20 +110,20 @@ impl Playback {
         })
     }
 
-    fn halted(&self) -> Result<bool, i64> {
+    fn halted(&self) -> Result<bool, Errno> {
         let status = unsafe { inw(self.bus_master + PO_STATUS) };
         if status & FIFO_ERROR != 0 {
-            return Err(DEVICE_ERROR);
+            return Err(Errno::EIO);
         }
         Ok(status & HALTED != 0)
     }
 
-    pub(crate) fn queue(&mut self, bytes: &[u8]) -> Result<i64, i64> {
+    pub(crate) fn queue(&mut self, bytes: &[u8]) -> Result<i64, Errno> {
         if self.running && !self.halted()? {
             let current = unsafe { inb(self.bus_master + PO_CIV) } & RING_MASK;
             // Keep one slot free so wrapping can never overwrite the current buffer.
             if self.next.wrapping_sub(current) & RING_MASK == RING_MASK {
-                return Err(AGAIN);
+                return Err(Errno::EAGAIN);
             }
         }
 
@@ -157,14 +156,18 @@ impl Playback {
         self.running = true;
     }
 
-    pub(crate) fn drain(&mut self) -> Result<i64, i64> {
+    pub(crate) fn drain(&mut self) -> Result<i64, Errno> {
         if !self.running {
             if self.next == 0 {
                 return Ok(0);
             }
             self.start();
         }
-        if self.halted()? { Ok(0) } else { Err(AGAIN) }
+        if self.halted()? {
+            Ok(0)
+        } else {
+            Err(Errno::EAGAIN)
+        }
     }
 
     pub(crate) fn stop(self) {
@@ -175,12 +178,12 @@ impl Playback {
     }
 }
 
-fn wait_for(ready: impl Fn() -> bool) -> Result<(), i64> {
+fn wait_for(ready: impl Fn() -> bool) -> Result<(), Errno> {
     for _ in 0..10_000 {
         if ready() {
             return Ok(());
         }
         spin_loop();
     }
-    Err(DEVICE_ERROR)
+    Err(Errno::EIO)
 }

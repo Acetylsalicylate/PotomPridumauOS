@@ -1,3 +1,4 @@
+use crate::errno::Errno;
 use core::slice;
 
 use crate::gui_abi::{self as abi, MAX_BLIT_PIXELS};
@@ -117,13 +118,13 @@ pub(crate) fn available() -> bool {
 pub(crate) fn info() -> i64 {
     match unsafe { DISPLAY } {
         Some(display) => abi::pair(display.mode.width, display.mode.height) as i64,
-        None => -19,
+        None => Errno::ENODEV.neg(),
     }
 }
 
 pub(crate) fn blit(origin: u64, size: u64, source: u64, pixels: u64) -> i64 {
     let Some(display) = (unsafe { DISPLAY }) else {
-        return -19;
+        return Errno::ENODEV.neg();
     };
     let (x, y) = abi::unpair(origin);
     let (width, height) = abi::unpair(size);
@@ -135,11 +136,11 @@ pub(crate) fn blit(origin: u64, size: u64, source: u64, pixels: u64) -> i64 {
         || u64::from(width) * u64::from(height) != pixels
         || pixels > MAX_BLIT_PIXELS as u64
     {
-        return -22;
+        return Errno::EINVAL.neg();
     }
     let bytes = pixels * 4;
     if !vm::user_buffer(source, bytes, false) {
-        return -14;
+        return Errno::EFAULT.neg();
     }
 
     let source = unsafe { slice::from_raw_parts(source as *const u8, bytes as usize) };

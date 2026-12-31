@@ -1,3 +1,4 @@
+use crate::errno::Errno;
 use core::cell::UnsafeCell;
 
 use crate::debug::{self, Level};
@@ -263,13 +264,13 @@ pub extern "C" fn mouse_handler_inner() {
 pub(crate) fn poll(address: u64, bytes: u64) -> i64 {
     with_input(|input| {
         if !input.enabled {
-            return -19;
+            return Errno::ENODEV.neg();
         }
         if bytes != size_of::<Event>() as u64 {
-            return -22;
+            return Errno::EINVAL.neg();
         }
         if !vm::user_buffer(address, bytes, true) {
-            return -14;
+            return Errno::EFAULT.neg();
         }
         if input.len == 0 {
             return 0;

@@ -1,3 +1,4 @@
+use crate::errno::Errno;
 use core::slice;
 use core::time::Duration;
 
@@ -258,7 +259,7 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
         2 => crate::timer::elapsed_nanos(),
         3 if terminal => tty::read(frame.rdi, frame.rsi) as u64,
         3 => read(frame.rdi, frame.rsi) as u64,
-        4 => crate::rtc::unix_seconds().map_or((-5i64) as u64, |seconds| seconds),
+        4 => crate::rtc::unix_seconds().map_or(Errno::EIO.neg() as u64, |seconds| seconds),
         5 if frame.rsi < 1_000_000_000 => {
             let duration = Duration::new(frame.rdi, frame.rsi as u32);
             if managed && !duration.is_zero() {
@@ -267,7 +268,7 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
             crate::timer::sleep_from_userspace(duration);
             0
         }
-        5 => (-22i64) as u64,
+        5 => Errno::EINVAL.neg() as u64,
         fs_abi::COPY_TO_DATA
         | fs_abi::OPEN..=fs_abi::CHDIR
         | fs_abi::WRITE..=fs_abi::SYNC_VOLUME => {
@@ -281,15 +282,15 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
             };
             audio::syscall(owner, frame.rax, frame.rdi, frame.rsi) as u64
         }
-        audio_abi::START..=audio_abi::STOP => (-95i64) as u64,
+        audio_abi::START..=audio_abi::STOP => Errno::EOPNOTSUPP.neg() as u64,
         process_abi::RUN if !managed => {
             run_child(frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64
         }
-        process_abi::RUN => (-95i64) as u64,
+        process_abi::RUN => Errno::EOPNOTSUPP.neg() as u64,
         process_abi::IS_TERMINAL => fs::is_terminal(frame.rdi) as u64,
         gui_abi::SHARED_CREATE if managed => user_tasks::shared_create(frame.rdi) as u64,
         gui_abi::SHARED_LOOKUP if managed => user_tasks::shared_lookup(frame.rdi, frame.rsi) as u64,
-        gui_abi::SHARED_CREATE | gui_abi::SHARED_LOOKUP => (-13i64) as u64,
+        gui_abi::SHARED_CREATE | gui_abi::SHARED_LOOKUP => Errno::EACCES.neg() as u64,
         gui_abi::DISPLAY_INFO => framebuffer::info() as u64,
         gui_abi::DISPLAY_BLIT if user_tasks::display_owner() => {
             framebuffer::blit(frame.rdi, frame.rsi, frame.rdx, frame.rcx) as u64
@@ -300,18 +301,17 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
             }
             input::poll(frame.rdi, frame.rsi) as u64
         }
-        gui_abi::DISPLAY_BLIT | gui_abi::INPUT_POLL => (-13i64) as u64,
+        gui_abi::DISPLAY_BLIT | gui_abi::INPUT_POLL => Errno::EACCES.neg() as u64,
         process_abi::SPAWN if managed => program(frame.rdi, frame.rsi, frame.rdx, frame.rcx)
-            .map_or_else(|error| error, |image| user_tasks::spawn(image, false))
+            .map_or_else(Errno::neg, |image| user_tasks::spawn(image, false))
             as u64,
         process_abi::SPAWN_FOREGROUND if user_tasks::compositor() => {
             program(frame.rdi, frame.rsi, frame.rdx, frame.rcx)
-                .map_or_else(|error| error, user_tasks::spawn_foreground) as u64
+                .map_or_else(Errno::neg, user_tasks::spawn_foreground) as u64
         }
         process_abi::TTY_SPAWN if user_tasks::compositor() => {
             program(frame.rdi, frame.rsi, frame.rdx, frame.rcx)
-                .map_or_else(|error| error, |image| user_tasks::spawn(image, true))
-                as u64
+                .map_or_else(Errno::neg, |image| user_tasks::spawn(image, true)) as u64
         }
         process_abi::TTY_INPUT if user_tasks::compositor() => {
             tty::feed(frame.rdi, frame.rsi) as u64
@@ -320,9 +320,11 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
             tty::drain(frame.rdi, frame.rsi) as u64
         }
         process_abi::MMAP => {
-            vm::with_active_space(|s| s.mmap(frame.rdi, frame.rsi, frame.rdx, frame.rcx)) as u64
+            vm::with_active_space(|s| s.mmap(frame.rdi, frame.rsi, frame.rdx, frame.rcx))
+                .unwrap_or_else(|e| e.neg() as u64)
         }
-        process_abi::MUNMAP => vm::with_active_space(|s| s.munmap(frame.rdi, frame.rsi)) as u64,
+        process_abi::MUNMAP => vm::with_active_space(|s| s.munmap(frame.rdi, frame.rsi))
+            .map_or_else(|e| e.neg() as u64, |()| 0),
         process_abi::CPU_COUNT => crate::smp::online_count().max(1) as u64,
         process_abi::THREAD_START..=process_abi::THREAD_SLOT if managed => {
             user_tasks::thread_call(frame, fpu) as u64
@@ -337,7 +339,7 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
             user_tasks::send(frame.rdi, frame.rsi, frame.rdx) as u64
         }
         process_abi::IPC_RECEIVE if managed => user_tasks::receive(frame, fpu) as u64,
-        _ => (-38i64) as u64,
+        _ => Errno::ENOSYS.neg() as u64,
     };
     if managed {
         user_tasks::leave_kernel();
@@ -347,7 +349,7 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
 fn run_child(path: u64, path_len: u64, args: u64, args_len: u64) -> i64 {
     let result = (|| {
         if !fs::can_run_child() {
-            return Err(-95);
+            return Err(Errno::EOPNOTSUPP);
         }
         let image = program(path, path_len, args, args_len)?;
 
@@ -359,17 +361,17 @@ fn run_child(path: u64, path_len: u64, args: u64, args_len: u64) -> i64 {
             i64::from(status as u32)
         })
     })();
-    result.unwrap_or_else(|error| error)
+    result.unwrap_or_else(Errno::neg)
 }
 
-fn program(path: u64, path_len: u64, args: u64, args_len: u64) -> Result<Image, i64> {
+fn program(path: u64, path_len: u64, args: u64, args_len: u64) -> Result<Image, Errno> {
     if args_len > process_abi::MAX_ARGUMENT_BYTES as u64 {
-        return Err(-7);
+        return Err(Errno::E2BIG);
     }
     fs::with_input(path, path_len, |path| {
         fs::with_input(args, args_len, |args| {
             if !args.is_empty() && !args.ends_with(&[0]) {
-                return Err(-22);
+                return Err(Errno::EINVAL);
             }
             let arguments = args
                 .split_inclusive(|&byte| byte == 0)
@@ -379,7 +381,7 @@ fn program(path: u64, path_len: u64, args: u64, args_len: u64) -> Result<Image, 
     })
 }
 
-fn load_image<'a>(path: &[u8], arguments: impl Iterator<Item = &'a [u8]>) -> Result<Image, i64> {
+fn load_image<'a>(path: &[u8], arguments: impl Iterator<Item = &'a [u8]>) -> Result<Image, Errno> {
     let loaded = fs::with_executable(path, |size, read| {
         load_elf(size, read).map_err(ElfError::errno)
     })?;
@@ -407,13 +409,13 @@ fn prepare_image<'a>(
 
 fn write(address: u64, length: u64) -> i64 {
     if length > MAX_IO {
-        return -22;
+        return Errno::EINVAL.neg();
     }
     if length == 0 {
         return 0;
     }
     if !vm::user_buffer(address, length, false) {
-        return -14;
+        return Errno::EFAULT.neg();
     }
     let bytes = unsafe { slice::from_raw_parts(address as *const u8, length as usize) };
     let mut serial = SerialWriter;
@@ -428,13 +430,13 @@ fn write(address: u64, length: u64) -> i64 {
 
 fn read(address: u64, length: u64) -> i64 {
     if length > MAX_IO {
-        return -22;
+        return Errno::EINVAL.neg();
     }
     if length == 0 {
         return 0;
     }
     if !vm::user_buffer(address, length, true) {
-        return -14;
+        return Errno::EFAULT.neg();
     }
     let bytes = unsafe { slice::from_raw_parts_mut(address as *mut u8, length as usize) };
     let mut count = 0;
@@ -445,11 +447,15 @@ fn read(address: u64, length: u64) -> i64 {
         *destination = byte;
         count += 1;
     }
-    if count == 0 { -11 } else { count }
+    if count == 0 {
+        Errno::EAGAIN.neg()
+    } else {
+        count
+    }
 }
 
 enum ElfError {
-    Io(i64),
+    Io(Errno),
     InvalidImage,
     TooManyArguments,
     UnsupportedImage,
@@ -457,15 +463,15 @@ enum ElfError {
 }
 
 impl ElfError {
-    fn errno(self) -> i64 {
+    fn errno(self) -> Errno {
         match self {
             Self::Io(code) => code,
-            Self::TooManyArguments => -7,
+            Self::TooManyArguments => Errno::E2BIG,
             Self::Memory(VirtualMemoryError::PhysicalMemory(
                 crate::mem::FrameAllocatorError::OutOfMemory,
-            )) => -12,
-            Self::Memory(_) => -8,
-            Self::InvalidImage | Self::UnsupportedImage => -8,
+            )) => Errno::ENOMEM,
+            Self::Memory(_) => Errno::ENOEXEC,
+            Self::InvalidImage | Self::UnsupportedImage => Errno::ENOEXEC,
         }
     }
 }
@@ -499,7 +505,7 @@ fn field<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], ElfErro
 
 fn load_elf(
     size: usize,
-    read: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), i64>,
+    read: &mut dyn FnMut(usize, &mut [u8]) -> Result<(), Errno>,
 ) -> Result<(UserSpace, u64), ElfError> {
     if size < 64 {
         return Err(ElfError::InvalidImage);

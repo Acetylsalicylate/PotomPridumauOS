@@ -1,3 +1,4 @@
+use crate::errno::Errno;
 use core::cell::UnsafeCell;
 
 use crate::fs::{with_input, with_output};
@@ -86,25 +87,25 @@ fn push<const N: usize>(ring: &mut Ring<N>, address: u64, length: u64) -> i64 {
     with_input(address, length, |bytes| {
         let count = ring.push(bytes);
         if count == 0 && !bytes.is_empty() {
-            Err(-11)
+            Err(Errno::EAGAIN)
         } else {
             Ok(count as i64)
         }
     })
-    .unwrap_or_else(|error| error)
+    .unwrap_or_else(Errno::neg)
 }
 
 fn pop<const N: usize>(ring: &mut Ring<N>, address: u64, length: u64) -> i64 {
     if length > 4096 {
-        return -22;
+        return Errno::EINVAL.neg();
     }
-    with_output(address, length, |bytes| Ok(ring.pop(bytes) as i64)).unwrap_or_else(|error| error)
+    with_output(address, length, |bytes| Ok(ring.pop(bytes) as i64)).unwrap_or_else(Errno::neg)
 }
 
 pub(crate) fn feed(address: u64, length: u64) -> i64 {
     with_tty(|tty| {
         if tty.shell.is_none() {
-            -32
+            Errno::EPIPE.neg()
         } else {
             push(&mut tty.input, address, length)
         }
@@ -119,7 +120,7 @@ pub(crate) fn read(address: u64, length: u64) -> i64 {
     with_tty(|tty| {
         let count = pop(&mut tty.input, address, length);
         if count == 0 && length != 0 && tty.shell.is_some() {
-            -11
+            Errno::EAGAIN.neg()
         } else {
             count
         }

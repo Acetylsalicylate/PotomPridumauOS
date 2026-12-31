@@ -1,4 +1,5 @@
 //! Playback ownership and the PCM syscall ABI shared by the audio drivers.
+use crate::errno::Errno;
 use core::cell::UnsafeCell;
 use core::slice;
 use core::sync::atomic::AtomicBool;
@@ -16,14 +17,14 @@ struct Playback {
 }
 
 impl Playback {
-    fn queue(&mut self, bytes: &[u8]) -> Result<i64, i64> {
+    fn queue(&mut self, bytes: &[u8]) -> Result<i64, Errno> {
         match &mut self.device {
             Device::Usb(output, rate) => output.write(*rate, Some(bytes)),
             Device::Ac97(output) => output.queue(bytes),
         }
     }
 
-    fn drain(&mut self) -> Result<i64, i64> {
+    fn drain(&mut self) -> Result<i64, Errno> {
         match &mut self.device {
             Device::Usb(output, rate) => output.write(*rate, None),
             Device::Ac97(output) => output.drain(),
@@ -75,7 +76,7 @@ pub(crate) fn reset_process(owner: u32) {
 
 pub(crate) fn syscall(owner: u32, number: u64, address: u64, length: u64) -> i64 {
     with_playback(|playback| dispatch(playback, owner, number, address, length))
-        .unwrap_or_else(|error| error)
+        .unwrap_or_else(Errno::neg)
 }
 
 fn dispatch(
@@ -84,18 +85,18 @@ fn dispatch(
     number: u64,
     address: u64,
     length: u64,
-) -> Result<i64, i64> {
+) -> Result<i64, Errno> {
     if number != abi::START
         && playback
             .as_ref()
             .is_some_and(|stream| stream.owner != owner)
     {
-        return Err(-13);
+        return Err(Errno::EACCES);
     }
     match number {
         abi::START => {
             if playback.is_some() {
-                return Err(-16);
+                return Err(Errno::EBUSY);
             }
             let rate = match address {
                 0 => abi::MAX_SAMPLE_RATE as u16,
@@ -104,7 +105,7 @@ fn dispatch(
                 {
                     rate as u16
                 }
-                _ => return Err(-22),
+                _ => return Err(Errno::EINVAL),
             };
             let device = match usb::AudioOutput::find() {
                 Some(output) => Device::Usb(output, rate),
@@ -114,23 +115,23 @@ fn dispatch(
             Ok(0)
         }
         abi::QUEUE => {
-            let stream = playback.as_mut().ok_or(-9i64)?;
+            let stream = playback.as_mut().ok_or(Errno::EBADF)?;
             if length == 0
                 || length > abi::BLOCK_BYTES as u64
                 || !length.is_multiple_of(abi::FRAME_BYTES as u64)
             {
-                return Err(-22);
+                return Err(Errno::EINVAL);
             }
             if !vm::user_buffer(address, length, false) {
-                return Err(-14);
+                return Err(Errno::EFAULT);
             }
             stream.queue(unsafe { slice::from_raw_parts(address as *const u8, length as usize) })
         }
-        abi::DRAIN => playback.as_mut().ok_or(-9i64)?.drain(),
+        abi::DRAIN => playback.as_mut().ok_or(Errno::EBADF)?.drain(),
         abi::STOP => {
             stop(playback);
             Ok(0)
         }
-        _ => Err(-38),
+        _ => Err(Errno::ENOSYS),
     }
 }
