@@ -197,7 +197,7 @@ impl DriveId {
                 Err(xhci::Error::Disconnected) => Err(block::Error::NoDevice),
                 Err(error) => {
                     let stop = match error {
-                        xhci::Error::Host | xhci::Error::Timeout("command") => true,
+                        xhci::Error::Host | xhci::Error::Timeout(xhci::Operation::Command) => true,
                         xhci::Error::StorageRecovery => controller.retire_storage(id.port).is_err(),
                         _ => false,
                     };

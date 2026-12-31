@@ -107,14 +107,8 @@ impl Output {
     }
 
     fn submit(&mut self) {
-        let offset = self.pipe.producer.index * PACKET_STRIDE;
-        unsafe {
-            ptr::copy_nonoverlapping(
-                self.partial.as_ptr(),
-                (self.buffer.address as *mut u8).add(offset),
-                PACKET_BYTES,
-            );
-        }
+        let offset = self.pipe.producer.index() * PACKET_STRIDE;
+        self.buffer.copy_from(offset, &self.partial);
         // One TD per 1 ms service interval, as soon as the endpoint is ready.
         self.pipe.producer.submit(
             &self.pipe.ring,
@@ -278,8 +272,7 @@ impl Controller {
             .audio
             .as_mut()
             .unwrap();
-        let dequeue = (output.pipe.ring.physical() + output.pipe.producer.index as u64 * 16)
-            | u64::from(output.pipe.producer.cycle);
+        let dequeue = output.pipe.producer.dequeue(&output.pipe.ring, 0);
         let result = stopped.and_then(|()| self.command(SET_TR_DEQUEUE, dequeue, flags));
         let output = self.caps.ports[index]
             .device
@@ -289,9 +282,12 @@ impl Controller {
             .as_mut()
             .unwrap();
         output.queued = 0;
-        output.next_completion = output.pipe.producer.index;
+        output.next_completion = output.pipe.producer.index();
         output.failed = result.is_err();
-        if matches!(result, Err(Error::Host | Error::Timeout("command"))) {
+        if matches!(
+            result,
+            Err(Error::Host | Error::Timeout(Operation::Command))
+        ) {
             self.quarantine();
         }
     }

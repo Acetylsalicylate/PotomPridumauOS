@@ -7,7 +7,13 @@ devices=()
 utilities=()
 if [[ ${1:-} == sdl2 ]]; then
     dir=build/sdl2
-    devices=(-audiodev none,id=sound -device AC97,audiodev=sound)
+    devices=(-audiodev none,id=sound)
+    if [[ ${USB_AUDIO:-0} == 1 ]]; then
+        devices+=(-device qemu-xhci,id=xhci -device usb-audio,bus=xhci.0,audiodev=sound
+                  -device usb-kbd,bus=xhci.0 -device usb-mouse,bus=xhci.0)
+    else
+        devices+=(-device AC97,audiodev=sound)
+    fi
 elif [[ ${1:-} == ffmpeg ]]; then
     dir=build/ffmpeg
     utilities=("$dir"/bin/{ffmpeg,ffprobe,ffplay})
@@ -66,6 +72,10 @@ for cpus in "${cpus_to_test[@]}"; do
     tail -n 10 "$log"
     if [[ $dir == build/sdl2 ]]; then
         grep -q 'sdl2: PASS' "$log"
+        if [[ ${USB_AUDIO:-0} == 1 ]]; then
+            grep -q 'USB Audio 48 kHz stereo' "$log"
+            [[ $(grep -c 'HID boot interface' "$log") -ge 2 ]]
+        fi
     elif [[ $dir == build/ffmpeg ]]; then
         grep -q 'ffmpeg: PASS' "$log"
     else

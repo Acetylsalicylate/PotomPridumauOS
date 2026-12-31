@@ -1,5 +1,5 @@
 //! USB Mass Storage Bulk-Only Transport with transparent SCSI, LUN 0.
-use super::xhci::{BulkData, Controller, Endpoint, Error};
+use super::xhci::{BulkData, Controller, Endpoint, Error, Operation};
 use crate::timer;
 
 const STALL: u8 = 6;
@@ -192,11 +192,13 @@ fn run(
     data: Data<'_>,
 ) -> Result<usize, Error> {
     match transact(controller, port, command, data) {
-        Err(error @ (Error::Storage | Error::Transfer(_) | Error::Timeout("bulk transfer"))) => {
+        Err(
+            error @ (Error::Storage | Error::Transfer(_) | Error::Timeout(Operation::BulkTransfer)),
+        ) => {
             recover(controller, port).map_err(|_| Error::StorageRecovery)?;
             Err(error)
         }
-        Err(Error::Timeout("control transfer")) => Err(Error::StorageRecovery),
+        Err(Error::Timeout(Operation::ControlTransfer)) => Err(Error::StorageRecovery),
         other => other,
     }
 }
