@@ -53,31 +53,20 @@ const SHORT_PACKET: u8 = 13;
 const EVENT_TRBS: usize = PAGE / 16;
 const EP0_OFFSET: usize = 2048;
 
-fn deadline(milliseconds: u64) -> u64 {
-    timer::ticks() + (milliseconds * u64::from(timer::DEFAULT_FREQUENCY_HZ)).div_ceil(1000) + 1
-}
-
-fn delay(milliseconds: u64) {
-    let end = deadline(milliseconds);
-    while timer::ticks() < end {
-        timer::wait_for_io_interrupt();
-    }
-}
-
 fn wait(
     milliseconds: u64,
     operation: Operation,
     mut ready: impl FnMut() -> bool,
 ) -> Result<(), Error> {
-    let end = deadline(milliseconds);
+    let end = timer::Deadline::after_millis(milliseconds);
     loop {
         if ready() {
             return Ok(());
         }
-        if timer::ticks() >= end {
+        if end.expired() {
             return Err(Error::Timeout(operation));
         }
-        timer::wait_for_io_interrupt();
+        end.wait_for_interrupt();
     }
 }
 
@@ -262,7 +251,7 @@ impl Controller {
             }
         }
         if powered_on {
-            timer::wait_until_ticks(deadline(20));
+            timer::wait_millis(20);
         }
         self.log(
             Level::Info,

@@ -191,13 +191,12 @@ impl MmioRegion {
     }
 
     pub fn wait32(&self, offset: u64, mask: u32, expected: u32, timeout_ms: u64) -> Result<(), VirtualMemoryError> {
-        let start = crate::timer::elapsed_nanos();
-        let timeout_ns = timeout_ms.saturating_mul(1_000_000);
+        let deadline = crate::timer::Deadline::after_millis(timeout_ms);
         while self.read_masked32(offset, mask)? != expected {
-            if crate::timer::elapsed_nanos().saturating_sub(start) >= timeout_ns {
+            if deadline.expired() {
                 return Err(VirtualMemoryError::Timeout);
             }
-            crate::timer::wait_millis(1);
+            deadline.wait_for_interrupt();
         }
         Ok(())
     }

@@ -220,7 +220,7 @@ pub(super) fn probe(controller: &mut Controller, port: usize) -> Result<Geometry
             Err(Error::Scsi) => {
                 let mut sense = [0; 18];
                 run(controller, port, &[3, 0, 0, 0, 18, 0], Data::In(&mut sense))?;
-                timer::wait_until_ticks(timer::ticks() + 10);
+                timer::wait_millis(100);
             }
             Err(error) => return Err(error),
         }

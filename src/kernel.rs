@@ -121,6 +121,12 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
         halt();
     }
 
+    let hpet = timer::initialize_clock(multiboot_info_addr);
+    debug::log(
+        Level::Info,
+        format_args!("monotonic clock: {}", if hpet { "HPET" } else { "PIT" }),
+    );
+
     let cpu_count = match smp::initialize(multiboot_info_addr) {
         Ok(count) => {
             debug::log(
@@ -220,7 +226,9 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
         asm!("sti", options(nomem, nostack));
     }
 
-    timer::wait_until_ticks(3);
+    while timer::ticks() < 3 {
+        unsafe { asm!("hlt", options(nostack)) };
+    }
     debug::log(
         Level::Info,
         format_args!("PIT timer self-test passed with {} ticks", timer::ticks()),
@@ -275,7 +283,7 @@ fn check_scheduler() {
         scheduler::spawn(probe_a, scheduler::CpuMask::single(0)).expect("spawn scheduler probe A");
     let b =
         scheduler::spawn(probe_b, scheduler::CpuMask::single(0)).expect("spawn scheduler probe B");
-    let deadline = timer::ticks() + 100;
+    let deadline = timer::Deadline::after_millis(1000);
     loop {
         let a_runs = PROBE_A.load(Ordering::Relaxed);
         let b_runs = PROBE_B.load(Ordering::Relaxed);
@@ -289,7 +297,7 @@ fn check_scheduler() {
             return;
         }
         assert!(
-            timer::ticks() < deadline,
+            !deadline.expired(),
             "scheduler probes did not make progress"
         );
         unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) };

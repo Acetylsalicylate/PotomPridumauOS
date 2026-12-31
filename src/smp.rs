@@ -470,98 +470,13 @@ fn write_msr(msr: u32, value: u64) {
 }
 
 fn find_processors(info_addr: usize) -> Result<ProcessorList, SmpError> {
-    let info = unsafe {
-        crate::multiboot2::MultibootInfo::try_from_addr(info_addr)
-            .map_err(|_| SmpError::InvalidAcpi)?
-    };
-    for tag in info.tags() {
-        if tag.typ == 14 || tag.typ == 15 {
-            let payload = tag as *const crate::multiboot2::TagHeader as *const u8;
-            let payload_size =
-                tag.size as usize - core::mem::size_of::<crate::multiboot2::TagHeader>();
-            if let Some(processors) = unsafe { parse_rsdp(payload.add(8), payload_size) } {
-                return Ok(processors);
-            }
-        }
-    }
-    Err(SmpError::AcpiUnavailable)
+    let table = crate::acpi::table(info_addr, b"APIC").ok_or(SmpError::AcpiUnavailable)?;
+    parse_madt(table).ok_or(SmpError::InvalidAcpi)
 }
 
-unsafe fn parse_rsdp(rsdp: *const u8, size: usize) -> Option<ProcessorList> {
-    if size < 20 || unsafe { core::slice::from_raw_parts(rsdp, 8) } != b"RSD PTR " {
-        return None;
-    }
-    if checksum(unsafe { core::slice::from_raw_parts(rsdp, 20) }) != 0 {
-        return None;
-    }
-    let revision = unsafe { rsdp.add(15).read() };
-    let (root_address, xsdt) = if revision >= 2 {
-        if size < 36 {
-            return None;
-        }
-        let length = unsafe { read_u32(rsdp.add(20)) } as usize;
-        if length < 36
-            || length > size
-            || checksum(unsafe { core::slice::from_raw_parts(rsdp, length) }) != 0
-        {
-            return None;
-        }
-        let xsdt_address = unsafe { read_u64(rsdp.add(24)) };
-        if xsdt_address != 0 {
-            (xsdt_address, true)
-        } else {
-            (u64::from(unsafe { read_u32(rsdp.add(16)) }), false)
-        }
-    } else {
-        (u64::from(unsafe { read_u32(rsdp.add(16)) }), false)
-    };
-    let rsdt_address = u64::from(unsafe { read_u32(rsdp.add(16)) });
-    let madt = find_madt(root_address, xsdt).or_else(|| {
-        if xsdt {
-            find_madt(rsdt_address, false)
-        } else {
-            None
-        }
-    })?;
-    parse_madt(madt)
-}
-
-fn find_madt(root_address: u64, xsdt: bool) -> Option<usize> {
-    let root = physical_slice(root_address, 36)?;
-    let root_length = read_u32(root.as_ptr().wrapping_add(4)) as usize;
-    let entry_size = if xsdt { 8 } else { 4 };
-    if root_length < 36 || root_length > 1 << 20 || (root_length - 36) % entry_size != 0 {
-        return None;
-    }
-    let root = physical_slice(root_address, root_length)?;
-    let expected_signature = if xsdt { b"XSDT" } else { b"RSDT" };
-    if &root[..4] != expected_signature || checksum(root) != 0 {
-        return None;
-    }
-    for offset in (36..root_length).step_by(entry_size) {
-        let address = if xsdt {
-            read_u64(root.as_ptr().wrapping_add(offset))
-        } else {
-            u64::from(read_u32(root.as_ptr().wrapping_add(offset)))
-        };
-        let Some(header) = physical_slice(address, 8) else {
-            continue;
-        };
-        if unsafe { core::slice::from_raw_parts(header.as_ptr(), 4) } == b"APIC" {
-            return Some(address as usize);
-        }
-    }
-    None
-}
-
-fn parse_madt(address: usize) -> Option<ProcessorList> {
-    let header = physical_slice(address as u64, 44)?;
-    let length = read_u32(header.as_ptr().wrapping_add(4)) as usize;
-    if length < 44 || length > 1 << 20 {
-        return None;
-    }
-    let table = physical_slice(address as u64, length)?;
-    if &table[..4] != b"APIC" || checksum(table) != 0 {
+fn parse_madt(table: &[u8]) -> Option<ProcessorList> {
+    let length = table.len();
+    if length < 44 {
         return None;
     }
     let mut processors = ProcessorList {
@@ -615,37 +530,6 @@ fn parse_madt(address: usize) -> Option<ProcessorList> {
         offset += entry_length;
     }
     Some(processors)
-}
-
-fn physical_slice(address: u64, size: usize) -> Option<&'static [u8]> {
-    let end = address.checked_add(size as u64)?;
-    if address == 0 || end > crate::mem::MAX_MANAGED_PHYSICAL_ADDRESS {
-        return None;
-    }
-    // ACPI tables can reside in firmware-reserved memory outside the
-    // identity map. Keep their read-only mappings alive for the static slices.
-    let start = if end <= 1 << 30 {
-        address
-    } else {
-        // Несколько таблиц прошивки могут занимать одну страницу. Повторно
-        // используем отображение, только если физический адрес совпадает.
-        const ACPI_BASE: u64 = 0xffff_8001_0000_0000;
-        let page_size = vm::PAGE_SIZE as u64;
-        for page in (address & !(page_size - 1)..end).step_by(vm::PAGE_SIZE) {
-            let va = ACPI_BASE + page;
-            match vm::map_page(va, page, PageFlags::KERNEL_READ_ONLY) {
-                Ok(()) => {}
-                Err(vm::VirtualMemoryError::AlreadyMapped) if vm::translate(va) == Ok(page) => {}
-                _ => return None,
-            }
-        }
-        ACPI_BASE + address
-    };
-    Some(unsafe { core::slice::from_raw_parts(start as *const u8, size) })
-}
-
-fn checksum(bytes: &[u8]) -> u8 {
-    bytes.iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte))
 }
 
 fn read_u32(address: *const u8) -> u32 {

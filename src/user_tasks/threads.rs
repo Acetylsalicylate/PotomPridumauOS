@@ -61,8 +61,8 @@ impl Process {
                 continue;
             };
             match t.state {
-                State::Sleep(end) if now >= end => t.state = State::Ready,
-                State::Word(_, end) if now >= end => {
+                State::Sleep(end) if end.expired_at(now) => t.state = State::Ready,
+                State::Word(_, Some(end)) if end.expired_at(now) => {
                     t.frame.rax = 0;
                     t.state = State::Ready;
                 }
@@ -231,12 +231,8 @@ pub(crate) fn thread_call(frame: &mut UserFrame, fpu: &FxState) -> i64 {
             if c == 0 {
                 return 0;
             }
-            let end = if c == u64::MAX {
-                c
-            } else {
-                timer::ticks()
-                    .saturating_add(timer::sleep_ticks(core::time::Duration::from_nanos(c)))
-            };
+            let end = (c != u64::MAX)
+                .then(|| timer::Deadline::after(core::time::Duration::from_nanos(c)));
             frame.rax = 1;
             suspend(frame, fpu, State::Word(a, end))
         }

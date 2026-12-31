@@ -262,10 +262,11 @@ extern "C" fn user_syscall(frame: &mut UserFrame, fpu: &FxState) {
         4 => crate::rtc::unix_seconds().map_or(Errno::EIO.neg() as u64, |seconds| seconds),
         5 if frame.rsi < 1_000_000_000 => {
             let duration = Duration::new(frame.rdi, frame.rsi as u32);
+            let deadline = crate::timer::Deadline::after(duration);
             if managed && !duration.is_zero() {
-                user_tasks::sleep(frame, fpu, crate::timer::sleep_ticks(duration));
+                user_tasks::sleep(frame, fpu, deadline);
             }
-            crate::timer::sleep_from_userspace(duration);
+            deadline.wait();
             0
         }
         5 => Errno::EINVAL.neg() as u64,

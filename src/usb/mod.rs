@@ -18,21 +18,21 @@ static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 #[unsafe(no_mangle)]
 extern "C" fn xhci_irq_handler() {
     // All xHCI interrupters use one vector. Their event rings stay owned by
-    // the boot CPU's USB service, including during synchronous transfers.
+    // the code holding the USB lock, including during synchronous transfers.
     INTERRUPTS.fetch_add(1, Ordering::Release);
     crate::smp::eoi_local();
 }
 
 struct Usb {
     controllers: Vec<xhci::Controller>,
-    next_poll: u64,
+    next_poll: timer::Deadline,
     seen_interrupts: u64,
 }
 
 pub(crate) fn initialize() {
     let mut usb = Usb {
         controllers: Vec::new(),
-        next_poll: 0,
+        next_poll: timer::Deadline::IMMEDIATE,
         seen_interrupts: INTERRUPTS.load(Ordering::Acquire),
     };
     pci::find_device(|device, interface| {
@@ -67,9 +67,9 @@ impl Usb {
         let interrupts = INTERRUPTS.load(Ordering::Acquire);
         let signaled = interrupts != self.seen_interrupts;
         self.seen_interrupts = interrupts;
-        let polling = timer::ticks() >= self.next_poll;
+        let polling = self.next_poll.expired();
         if polling {
-            self.next_poll = timer::ticks() + 5;
+            self.next_poll = timer::Deadline::after_millis(50);
         }
         if signaled || polling {
             self.service(signaled, polling);

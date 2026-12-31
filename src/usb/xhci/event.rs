@@ -1,9 +1,10 @@
 //! Consume the event ring and match synchronous command and transfer completions.
 use super::{
     Controller, EVENT_TRBS, Error, HALTED, HOST_ERROR, Operation, PAGE, SUCCESS, TRANSFER_EVENT,
-    Trb, deadline,
+    Trb,
 };
 use crate::timer;
+use crate::usb::INTERRUPTS;
 use core::sync::atomic::{Ordering, fence};
 
 const EVENT_INTERRUPT: u32 = 1 << 3;
@@ -64,8 +65,9 @@ impl Controller {
         operation: Operation,
         mut matches: impl FnMut(Trb) -> bool,
     ) -> Result<Trb, Error> {
-        let end = deadline(timeout);
+        let end = timer::Deadline::after_millis(timeout);
         loop {
+            let seen = INTERRUPTS.load(Ordering::Acquire);
             if let Some(event) = self.event()? {
                 // A port event consumed while waiting for a completion may
                 // need another scan even if no further MSI-X message arrives.
@@ -76,13 +78,14 @@ impl Controller {
                 }
             } else {
                 self.finish_events();
-                if timer::ticks() < end {
-                    // An MSI-X notification wakes us immediately. PIT also
-                    // wakes us for polling controllers and bounds the timeout.
-                    timer::wait_for_io_interrupt();
+                if !end.expired() {
+                    // Don't sleep through an MSI-X between reading the ring and HLT.
+                    // Retry the ring on wake even if this was the last timer IRQ.
+                    end.wait_if(|| INTERRUPTS.load(Ordering::Acquire) == seen);
+                    continue;
                 }
             }
-            if timer::ticks() >= end {
+            if end.expired() {
                 self.finish_events();
                 return Err(Error::Timeout(operation));
             }

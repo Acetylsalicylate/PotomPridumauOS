@@ -4,6 +4,11 @@ use core::time::Duration;
 
 use crate::io::outb;
 use crate::pic;
+use crate::scheduler::{MAX_CPUS, SwitchContext};
+
+mod hpet;
+
+static CLOCK: spin::Once<Option<hpet::Hpet>> = spin::Once::new();
 
 pub const DEFAULT_FREQUENCY_HZ: u32 = 100;
 const PIT_INPUT_FREQUENCY_HZ: u32 = 1_193_182;
@@ -13,7 +18,9 @@ const PIT_CHANNEL_0_PORT: u16 = 0x40;
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static DIVISOR: AtomicU64 = AtomicU64::new(0);
-static WAITING_FROM_USERSPACE: AtomicBool = AtomicBool::new(false);
+// A nested timer IRQ must return to this CPU's synchronous syscall or I/O
+// stack. Waiting on an AP must not suppress kernel scheduling on the BSP.
+static WAITING: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TimerError {
@@ -52,117 +59,136 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Acquire)
 }
 
-/// Monotonic time since PIT startup, at timer-tick resolution.
-pub fn elapsed_nanos() -> u64 {
-    let interval = u128::from(DIVISOR.load(Ordering::Relaxed));
-    let nanos = u128::from(ticks()) * interval * 1_000_000_000 / u128::from(PIT_INPUT_FREQUENCY_HZ);
+/// Select the clock once on the bootstrap processor before starting APs.
+pub(crate) fn initialize_clock(info_addr: usize) -> bool {
+    CLOCK
+        .call_once(|| hpet::Hpet::initialize(info_addr))
+        .is_some()
+}
+
+fn pit_nanos(ticks: u64) -> u64 {
+    let divisor = u128::from(DIVISOR.load(Ordering::Relaxed));
+    let nanos = u128::from(ticks) * divisor * 1_000_000_000 / u128::from(PIT_INPUT_FREQUENCY_HZ);
     u64::try_from(nanos).unwrap_or(u64::MAX)
 }
 
-/// Wait with interrupts enabled until at least `target` ticks have elapsed.
-pub fn wait_until_ticks(target: u64) {
-    while ticks() < target {
-        unsafe {
-            asm!("hlt", options(nomem, nostack, preserves_flags));
+pub fn elapsed_nanos() -> u64 {
+    match CLOCK.get().and_then(Option::as_ref) {
+        Some(clock) => clock.nanos(),
+        None => pit_nanos(ticks()),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Deadline(u64);
+
+impl Deadline {
+    pub(crate) const IMMEDIATE: Self = Self(0);
+
+    pub(crate) fn after(duration: Duration) -> Self {
+        if duration.is_zero() {
+            return Self::IMMEDIATE;
+        }
+        if let Some(clock) = CLOCK.get().and_then(Option::as_ref) {
+            let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
+            return Self(clock.nanos().saturating_add(nanos));
+        }
+        // The first PIT interrupt can arrive immediately. Round only on
+        // this coarse fallback, and use the programmed divisor, not nominal Hz.
+        let interval = u128::from(DIVISOR.load(Ordering::Relaxed)) * 1_000_000_000;
+        let periods =
+            (duration.as_nanos() * u128::from(PIT_INPUT_FREQUENCY_HZ)).div_ceil(interval) + 1;
+        Self(pit_nanos(
+            ticks().saturating_add(u64::try_from(periods).unwrap_or(u64::MAX)),
+        ))
+    }
+
+    pub(crate) fn after_millis(ms: u64) -> Self {
+        Self::after(Duration::from_millis(ms))
+    }
+
+    pub(crate) fn expired_at(self, now_ns: u64) -> bool {
+        now_ns >= self.0
+    }
+
+    pub(crate) fn expired(self) -> bool {
+        self.expired_at(elapsed_nanos())
+    }
+
+    pub(crate) fn wait(self) {
+        while !self.expired() {
+            self.wait_for_interrupt();
+        }
+    }
+
+    pub(crate) fn wait_for_interrupt(self) {
+        self.wait_if(|| true)
+    }
+
+    /// Recheck both the deadline and any IRQ notification with IF clear.
+    /// STI defers interrupt delivery until HLT. A nested timer must return
+    /// to this stack, even when the caller entered from an interrupt gate.
+    pub(crate) fn wait_if(self, pending: impl FnOnce() -> bool) {
+        let flags: u64;
+        unsafe { asm!("pushfq; pop {}; cli", out(reg) flags) };
+        if !self.expired() && pending() {
+            let cpu = crate::smp::current_cpu_index().unwrap_or(0);
+            let previous = WAITING[cpu].swap(true, Ordering::Relaxed);
+            unsafe { asm!("sti; hlt; cli", options(nostack)) };
+            WAITING[cpu].store(previous, Ordering::Relaxed);
+        }
+        if flags & (1 << 9) != 0 {
+            unsafe { asm!("sti", options(nostack)) };
         }
     }
 }
 
-/// Wait with interrupts enabled for at least `ms` milliseconds.
 pub fn wait_millis(ms: u64) {
-    if ms == 0 {
-        return;
-    }
-    let target = ticks().saturating_add(sleep_ticks(Duration::from_millis(ms)));
-    wait_until_ticks(target);
+    Deadline::after_millis(ms).wait();
 }
 
-/// Wait for an IRQ during synchronous USB I/O, including from a syscall.
-pub(crate) fn wait_for_io_interrupt() {
-    let flags: u64;
-    unsafe { asm!("pushfq; pop {}", out(reg) flags) };
-    if flags & (1 << 9) != 0 {
-        unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) };
+fn schedule(cpu: usize, saved_stack: usize, fpu_saved: *const u8) -> SwitchContext {
+    let code_segment = unsafe { (saved_stack as *const u64).add(16).read() };
+    let from_user = code_segment & 3 == 3;
+    if from_user && crate::user_tasks::active() {
+        // This abandons the IRQ stack after saving the user registers and FPU.
+        unsafe { crate::user_tasks::preempt(&*(saved_stack as *const _), &*fpu_saved.cast()) };
+    }
+    if from_user || WAITING[cpu].load(Ordering::Relaxed) {
+        SwitchContext {
+            stack: saved_stack,
+            fpu_state: fpu_saved as usize,
+        }
     } else {
-        WAITING_FROM_USERSPACE.store(true, Ordering::Relaxed);
-        unsafe { asm!("sti; hlt; cli", options(nostack)) };
-        WAITING_FROM_USERSPACE.store(false, Ordering::Relaxed);
+        crate::scheduler::timer_switch(cpu, saved_stack, fpu_saved)
     }
-}
-
-/// Sleep on the BSP from a userspace interrupt gate, returning with IRQs disabled.
-pub(crate) fn sleep_from_userspace(duration: Duration) {
-    if duration.is_zero() {
-        return;
-    }
-
-    let target = u128::from(sleep_ticks(duration));
-    let mut elapsed = 0;
-    let mut previous = ticks();
-    WAITING_FROM_USERSPACE.store(true, Ordering::Relaxed);
-    while elapsed < target {
-        // STI defers interrupt delivery until HLT, so a pending IRQ wakes the CPU.
-        unsafe { asm!("sti; hlt; cli", options(nostack)) };
-        let current = ticks();
-        elapsed += u128::from(current.wrapping_sub(previous));
-        previous = current;
-    }
-    WAITING_FROM_USERSPACE.store(false, Ordering::Relaxed);
-}
-
-pub(crate) fn sleep_ticks(duration: Duration) -> u64 {
-    let interval = u128::from(DIVISOR.load(Ordering::Relaxed)) * 1_000_000_000;
-    // The first IRQ can arrive immediately if the current PIT period is ending.
-    let ticks = (duration.as_nanos() * u128::from(PIT_INPUT_FREQUENCY_HZ)).div_ceil(interval) + 1;
-    u64::try_from(ticks).unwrap_or(u64::MAX)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn timer_handler_inner(
     saved_stack: usize,
     fpu_saved: *const u8,
-    output: *mut crate::scheduler::SwitchContext,
+    output: *mut SwitchContext,
 ) {
     TICKS.fetch_add(1, Ordering::Relaxed);
     unsafe { pic::eoi(0) };
     crate::smp::broadcast_schedule_ipi();
-    let code_segment = unsafe { (saved_stack as *const u64).add(16).read() };
-    if code_segment & 3 == 3 && crate::user_tasks::active() {
-        // This abandons the IRQ stack after saving the user registers and FPU.
-        unsafe { crate::user_tasks::preempt(&*(saved_stack as *const _), &*fpu_saved.cast()) };
-    }
-    // Legacy programs remain attached to the boot context.
-    let context = if code_segment & 3 == 3 || WAITING_FROM_USERSPACE.load(Ordering::Relaxed) {
-        crate::scheduler::SwitchContext {
-            stack: saved_stack,
-            fpu_state: fpu_saved as usize,
-        }
-    } else {
-        crate::scheduler::timer_switch(0, saved_stack, fpu_saved)
-    };
-    unsafe { output.write(context) };
+    unsafe { output.write(schedule(0, saved_stack, fpu_saved)) };
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn schedule_handler_inner(
     saved_stack: usize,
     fpu_saved: *const u8,
-    output: *mut crate::scheduler::SwitchContext,
+    output: *mut SwitchContext,
 ) {
-    let Some(cpu) = crate::smp::current_cpu_index() else {
-        crate::smp::eoi_local();
-        unsafe {
-            output.write(crate::scheduler::SwitchContext {
-                stack: saved_stack,
-                fpu_state: fpu_saved as usize,
-            })
-        };
-        return;
-    };
     crate::smp::eoi_local();
-    if unsafe { (saved_stack as *const u64).add(16).read() } & 3 == 3 {
-        unsafe { crate::user_tasks::preempt(&*(saved_stack as *const _), &*fpu_saved.cast()) };
-    }
-    let context = crate::scheduler::timer_switch(cpu, saved_stack, fpu_saved);
+    let context = match crate::smp::current_cpu_index() {
+        Some(cpu) => schedule(cpu, saved_stack, fpu_saved),
+        None => SwitchContext {
+            stack: saved_stack,
+            fpu_state: fpu_saved as usize,
+        },
+    };
     unsafe { output.write(context) };
 }

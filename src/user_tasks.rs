@@ -40,11 +40,11 @@ unsafe extern "C" {
 #[derive(Clone, Copy)]
 enum State {
     Ready,
-    Sleep(u64),
+    Sleep(timer::Deadline),
     Wait(u32),
     Receive,
     Join(u64),
-    Word(u64, u64),
+    Word(u64, Option<timer::Deadline>),
     Done(i64),
 }
 
@@ -370,7 +370,7 @@ pub(crate) fn dispatch(id: usize) {
             if !RUNNING.load(Ordering::Acquire) {
                 return None;
             }
-            let now = timer::ticks();
+            let now = timer::elapsed_nanos();
             let count = s.tasks.len();
             for offset in 0..s.tasks.len() {
                 let slot = (s.next + offset) % count;
@@ -578,13 +578,9 @@ pub(crate) fn preempt(frame: &UserFrame, fpu: &FxState) -> ! {
     suspend(frame, fpu, State::Ready)
 }
 
-pub(crate) fn sleep(frame: &mut UserFrame, fpu: &FxState, ticks: u64) -> ! {
+pub(crate) fn sleep(frame: &mut UserFrame, fpu: &FxState, deadline: timer::Deadline) -> ! {
     frame.rax = 0;
-    suspend(
-        frame,
-        fpu,
-        State::Sleep(timer::ticks().saturating_add(ticks)),
-    )
+    suspend(frame, fpu, State::Sleep(deadline))
 }
 
 pub(crate) fn wait(frame: &mut UserFrame, fpu: &FxState) -> i64 {

@@ -1,9 +1,10 @@
 //! Root port status, hotplug, reset and slot release.
 use super::{
     CONNECT_CHANGE, CONNECTED, Controller, Error, Operation, PORT_ENABLED, PORT_POWER, Protocol,
-    SLOT_NOT_ENABLED, delay, wait,
+    SLOT_NOT_ENABLED, wait,
 };
 use crate::debug::Level;
+use crate::timer;
 
 const PORT_RESET: u32 = 1 << 4;
 const RESET_CHANGE: u32 = 1 << 21;
@@ -32,13 +33,13 @@ impl Controller {
 
     pub(super) fn reset_port(&self, index: usize, protocol: Protocol) -> Result<u16, Error> {
         if protocol.major == 2 {
-            delay(100);
+            timer::wait_millis(100);
             let status = self.port_status(index);
             if status & CONNECTED == 0 || status & CONNECT_CHANGE != 0 {
                 return Err(Error::Disconnected);
             }
             self.reset_and_wait(index, PORT_RESET, RESET_CHANGE)?;
-            delay(10);
+            timer::wait_millis(10);
         } else if self.port_status(index) & PORT_ENABLED == 0 {
             self.reset_and_wait(index, WARM_RESET, WARM_RESET_CHANGE)?;
         }

@@ -2,9 +2,9 @@
 use super::{
     Controller, Device, Dma, EP0_OFFSET, Error, HidPipe, PAGE, Pipe, Producer, Protocol,
     RESET_ENDPOINT, SET_TR_DEQUEUE, SLOT_NOT_ENABLED, StoragePipes, audio, control::ControlData,
-    delay,
 };
 use crate::debug::Level;
+use crate::timer;
 use crate::usb::{hid, msc};
 use alloc::vec::Vec;
 
@@ -66,7 +66,7 @@ impl Controller {
             // Keep the DMA context until shutdown if command execution is unknown.
             Err(error) => return Err(error),
         }
-        delay(2);
+        timer::wait_millis(2);
 
         if protocol.major == 2 && packet == 8 {
             let mut initial = [0; 8];
