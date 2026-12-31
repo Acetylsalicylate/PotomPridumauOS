@@ -5,6 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::debug::{self, Level};
 use crate::keyboard;
+use crate::nvidia::{self, set_gpu};
 use crate::nvidia::error::NvidiaError;
 use crate::nvidia::tu104::probe_rtx2080_super;
 use crate::pic;
@@ -177,6 +178,7 @@ pub extern "C" fn kernel_main(multiboot_info_addr: usize, multiboot_magic: u32) 
         Ok(gpu) => {
             vga.set_color(Color::LightGreen, Color::Black);
             let _ = writeln!(vga, "NVIDIA GPU detected");
+            set_gpu(gpu);
         }
         Err(NvidiaError::DeviceNotFound) => {
             vga.set_color(Color::Yellow, Color::Black);

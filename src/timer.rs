@@ -68,6 +68,15 @@ pub fn wait_until_ticks(target: u64) {
     }
 }
 
+/// Wait with interrupts enabled for at least `ms` milliseconds.
+pub fn wait_millis(ms: u64) {
+    if ms == 0 {
+        return;
+    }
+    let target = ticks().saturating_add(sleep_ticks(Duration::from_millis(ms)));
+    wait_until_ticks(target);
+}
+
 /// Wait for an IRQ during synchronous USB I/O, including from a syscall.
 pub(crate) fn wait_for_io_interrupt() {
     let flags: u64;

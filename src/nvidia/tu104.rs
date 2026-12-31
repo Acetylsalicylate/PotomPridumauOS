@@ -4,6 +4,7 @@ use crate::vga::VgaWriter;
 
 use crate::nvidia::error::NvidiaError;
 use crate::nvidia::device::NvidiaGpu;
+use crate::vm::MmioRegion;
 
 use core::fmt::Write;
 
@@ -65,29 +66,40 @@ pub fn probe_rtx2080_super(vga: &mut VgaWriter) -> Result<NvidiaGpu, NvidiaError
     let (bar0_phys, bar0_size) = gpu.memory_bar(0).ok_or(NvidiaError::InvalidBar0)?;
     let (bar1_phys, bar1_size) = gpu.memory_bar(1).ok_or(NvidiaError::InvalidBar1)?;
 
+    let bar0 = MmioRegion::new(
+        NVIDIA_MMIO_BASE,
+        bar0_phys,
+        bar0_size,
+    ).map_err(|_| NvidiaError::MmioMappingFailed)?;
+
     // Для чтения регистра достаточно Memory Space.
     gpu.update_command(0, 0x02);
 
+    let boot0 = bar0.read32(NV_PMC_BOOT_0).map_err(|_| NvidiaError::InvalidRegister)?;
+
     let bar0_virt: u64 = NVIDIA_MMIO_BASE;
     vm::map_mmio_page(bar0_virt, bar0_phys).map_err(|_| NvidiaError::MmioMappingFailed)?;
-    
-    // 5. Читаем первый регистр PMC_BOOT_0 (проверка жизни GPU)
-    let boot0: u32 = unsafe { core::ptr::read_volatile((bar0_virt + NV_PMC_BOOT_0) as *const u32) };
 
-    // Декодируем архитектуру, ревизию и чипсет
+    if boot0 == u32::MAX || boot0 == 0 {
+        return Err(NvidiaError::DeviceNotResponding);
+    }
+
     let info = GpuInfo::from_boot0(boot0);
+
+    if info.chipset != 0x164 {
+        return Err(NvidiaError::UnsupportedChipset);
+    }
 
     let _ = writeln!(vga, "Chip: {}", info.chip_name());
     let _ = writeln!(vga, "Turing: {}", info.is_turing());
 
-    let ngpu = NvidiaGpu::new(info, bar0_phys, bar0_size, bar1_phys, bar1_size);
-
+    let ngpu = NvidiaGpu::new(
+        info,
+        bar0,
+        bar1_phys,
+        bar1_size,
+    );
     let _ = writeln!(vga, "{:X?}", info);
-
-    if boot0 == 0xFFFF_FFFF || boot0 == 0 {
-        // Ошибка маппинга или устройство не отвечает
-        return Err(NvidiaError::DeviceNotResponding);
-    }
 
     let _ = writeln!(
         vga,

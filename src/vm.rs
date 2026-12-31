@@ -8,7 +8,6 @@ use core::arch::asm;
 use core::hint::spin_loop;
 use core::ops::BitOr;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use core::time;
 
 use crate::mem::{self, FrameAllocatorError};
 
@@ -140,23 +139,47 @@ pub struct MmioRegion {
 }
 
 impl MmioRegion {
-    pub fn new(virt: u64, phys: u64, size: u64) -> Self {
-        Self { virt, phys, size }
+    pub fn new(virt: u64, phys: u64, size: u64) -> Result<Self, VirtualMemoryError> {
+        if virt & PAGE_MASK != 0 {
+            return Err(VirtualMemoryError::UnalignedVirtualAddress);
+        }
+        if phys & PAGE_MASK != 0 {
+            return Err(VirtualMemoryError::UnalignedPhysicalAddress);
+        }
+        let end = size.checked_add(PAGE_MASK).ok_or(VirtualMemoryError::InvalidFlags)? & !PAGE_MASK;
+        let mut mapped = 0;
+        while mapped < end {
+            if let Err(err) = map_mmio_page(virt + mapped, phys + mapped) {
+                while mapped > 0 {
+                    mapped -= PAGE_SIZE as u64;
+                    let _ = unmap_page(virt + mapped);
+                }
+                return Err(err);
+            }
+            mapped += PAGE_SIZE as u64;
+        }
+        Ok(Self { virt, phys, size })
     }
 
     pub fn read32(&self, offset: u64) -> Result<u32, VirtualMemoryError> {
-        if offset & 3 != 0 || offset >= self.size {
+        if offset & 3 != 0 || offset.checked_add(4).is_none_or(|end| end > self.size) {
             return Err(VirtualMemoryError::UnalignedVirtualAddress);
         }
-        let addr = self.virt + offset;
+        let addr = self
+            .virt
+            .checked_add(offset)
+            .ok_or(VirtualMemoryError::InvalidFlags)?;
         unsafe { Ok(core::ptr::read_volatile(addr as *const u32)) }
     }
 
     pub fn write32(&self, offset: u64, value: u32) -> Result<(), VirtualMemoryError> {
-        if offset & 3 != 0 || offset >= self.size {
+        if offset & 3 != 0 || offset.checked_add(4).is_none_or(|end| end > self.size) {
             return Err(VirtualMemoryError::UnalignedVirtualAddress);
         }
-        let addr = self.virt + offset;
+        let addr = self
+            .virt
+            .checked_add(offset)
+            .ok_or(VirtualMemoryError::InvalidFlags)?;
         unsafe { core::ptr::write_volatile(addr as *mut u32, value) };
         Ok(())
     }
@@ -170,10 +193,10 @@ impl MmioRegion {
         let start = crate::timer::elapsed_nanos();
         let timeout_ns = timeout_ms.saturating_mul(1_000_000);
         while self.read_masked32(offset, mask)? != expected {
-            if crate::timer::elapsed_nanos() - start > timeout_ns {
+            if crate::timer::elapsed_nanos().saturating_sub(start) >= timeout_ns {
                 return Err(VirtualMemoryError::Timeout);
             }
-            crate::timer::sleep_ticks(time::Duration::from_millis(1));
+            crate::timer::wait_millis(1);
         }
         Ok(())
     }
