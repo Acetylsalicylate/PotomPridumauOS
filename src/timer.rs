@@ -156,6 +156,36 @@ pub fn wait_millis(ms: u64) {
     Deadline::after_millis(ms).wait();
 }
 
+/// Poll a device after timer startup. Give short PIO handshakes a chance to
+/// finish without sleeping. Longer waits yield to interrupts, with a final
+/// status read on wake even if the deadline has just passed.
+pub(crate) fn wait_until<E>(
+    timeout_ms: u64,
+    timeout: E,
+    mut ready: impl FnMut() -> Result<bool, E>,
+) -> Result<(), E> {
+    if ready()? {
+        return Ok(());
+    }
+    if timeout_ms == 0 {
+        return Err(timeout);
+    }
+    let end = Deadline::after_millis(timeout_ms);
+    for _ in 0..64 {
+        core::hint::spin_loop();
+        if ready()? {
+            return Ok(());
+        }
+    }
+    while !end.expired() {
+        end.wait_for_interrupt();
+        if ready()? {
+            return Ok(());
+        }
+    }
+    Err(timeout)
+}
+
 fn interrupted(saved_stack: usize, fpu_saved: *const u8) -> SwitchContext {
     SwitchContext {
         stack: saved_stack,

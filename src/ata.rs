@@ -11,6 +11,7 @@ const STATUS: u16 = BASE + 7;
 const BUSY: u8 = 0x80;
 const DATA_READY: u8 = 0x08;
 const FAILED: u8 = 0x21;
+const COMMAND_TIMEOUT_MS: u64 = 5000;
 const LBA28_LIMIT: u32 = 1 << 28;
 
 #[derive(Clone, Copy, Debug)]
@@ -294,20 +295,17 @@ fn settle() {
 }
 
 fn wait(data: u8) -> Result<(), Error> {
-    for _ in 0..200_000 {
+    crate::timer::wait_until(COMMAND_TIMEOUT_MS, Error::Io, || {
         let status = unsafe { inb(CONTROL) };
         if status == 0xff {
             return Err(Error::NoDevice);
         }
-        if status & BUSY == 0 {
-            if status & FAILED != 0 {
-                return Err(Error::Io);
-            }
-            if status & DATA_READY == data {
-                return Ok(());
-            }
+        if status & BUSY != 0 {
+            return Ok(false);
         }
-        core::hint::spin_loop();
-    }
-    Err(Error::Io)
+        if status & FAILED != 0 {
+            return Err(Error::Io);
+        }
+        Ok(status & DATA_READY == data)
+    })
 }

@@ -58,16 +58,7 @@ fn wait(
     operation: Operation,
     mut ready: impl FnMut() -> bool,
 ) -> Result<(), Error> {
-    let end = timer::Deadline::after_millis(milliseconds);
-    loop {
-        if ready() {
-            return Ok(());
-        }
-        if end.expired() {
-            return Err(Error::Timeout(operation));
-        }
-        end.wait_for_interrupt();
-    }
+    timer::wait_until(milliseconds, Error::Timeout(operation), || Ok(ready()))
 }
 
 struct Device {

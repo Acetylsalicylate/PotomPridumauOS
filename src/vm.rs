@@ -190,17 +190,17 @@ impl MmioRegion {
         Ok(value & mask)
     }
 
-    pub fn wait32(&self, offset: u64, mask: u32, expected: u32, timeout_ms: u64) -> Result<(), VirtualMemoryError> {
-        let deadline = crate::timer::Deadline::after_millis(timeout_ms);
-        while self.read_masked32(offset, mask)? != expected {
-            if deadline.expired() {
-                return Err(VirtualMemoryError::Timeout);
-            }
-            deadline.wait_for_interrupt();
-        }
-        Ok(())
+    pub fn wait32(
+        &self,
+        offset: u64,
+        mask: u32,
+        expected: u32,
+        timeout_ms: u64,
+    ) -> Result<(), VirtualMemoryError> {
+        crate::timer::wait_until(timeout_ms, VirtualMemoryError::Timeout, || {
+            Ok(self.read_masked32(offset, mask)? == expected)
+        })
     }
-
 }
 
 /// Map a PCI MMIO page, including BARs above the frame allocator's RAM range.

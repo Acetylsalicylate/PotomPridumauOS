@@ -1,7 +1,6 @@
 //! Intel ICH AC'97 PCM output for the device emulated by QEMU.
 
 use crate::errno::Errno;
-use core::hint::spin_loop;
 use core::ptr;
 use core::sync::atomic::{Ordering, fence};
 
@@ -151,7 +150,7 @@ impl Playback {
     }
 
     fn start(&mut self) {
-        // Interrupt enables stay clear. Userspace polls DMA progress with PIT sleeps.
+        // Interrupt enables stay clear. Userspace sleeps between DMA checks.
         unsafe { outb(self.bus_master + PO_CONTROL, RUN) };
         self.running = true;
     }
@@ -179,11 +178,5 @@ impl Playback {
 }
 
 fn wait_for(ready: impl Fn() -> bool) -> Result<(), Errno> {
-    for _ in 0..10_000 {
-        if ready() {
-            return Ok(());
-        }
-        spin_loop();
-    }
-    Err(Errno::EIO)
+    crate::timer::wait_until(500, Errno::EIO, || Ok(ready()))
 }
